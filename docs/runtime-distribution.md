@@ -47,7 +47,7 @@ bin 中的原版依赖及资源与 Assets 同源；自有 bridge、宿主和 Ada
 
 JAR 中的 runtime ZIP 与 SHA-256 位于 META-INF/native/windows-x86_64。RtxptRuntime.binDirectory() 校验并返回 bin，RtxptRuntime.jvmHostExecutable() 返回宿主 EXE；两者不创建设备。打包提取保留摘要校验、进程间锁、安全路径检查和原子 staging；热缓存只复用完整内容。显式 top.ceroxe.rt.rtxpt.runtime 指向 bin，不完整就失败，不回退到旧 build/rtxpt-sdk。
 
-嵌入式 D3D12 compute PSO 缓存在消费者传入的 runtime cache root 下独立写入 `D3D12PipelineCache/pipeline-library.bin`，不会放进 runtime 版本目录、runtime ZIP 或文件摘要清单。每个 cache root 只保留一个总大小不超过 64 MiB 的 GPU pipeline library；文件带格式、GPU 身份和 SHA-256 校验，D3D12 驱动还会验证 library 与当前驱动/runtime 是否兼容。身份不符、损坏、驱动拒绝或显卡不支持 pipeline library 时会丢弃/停用缓存并走原生 PSO 创建；无法保存或超过大小上限只会失去下次启动复用，不影响本次渲染。缓存命中不做 shader 源码编译。首次冷启动仍需驱动生成 PSO；缓存建立后的同机启动才可复用。
+D3D12 compute PSO 缓存在 runtime cache root 下独立写入 `D3D12PipelineCache/pipeline-library.bin`。默认使用 `%LOCALAPPDATA%/RTRendererAPI/RTXPT`（没有 `LOCALAPPDATA` 时使用 JVM 临时目录）；`top.ceroxe.rt.rtxpt.cache` 可替换默认路径的父目录，显式传入 cache root 则直接使用该目录。即使开发者显式指定 runtime bin，PSO 缓存也不写到 bin 或 runtime 版本目录。每个 cache root 只保留一个不超过 64 MiB 的 GPU pipeline library；文件带格式、GPU 身份和 SHA-256 校验，D3D12 驱动还会验证兼容性。缓存损坏、不兼容或不可写时，本次渲染仍可创建 PSO，只会失去相应的启动加速。首次冷启动仍需驱动生成 PSO；缓存建立后的同机启动才可复用。
 
 ## JVM 宿主启动契约
 

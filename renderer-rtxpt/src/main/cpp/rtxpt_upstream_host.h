@@ -550,7 +550,7 @@ public:
             }
         }
         sparse.Ensure(GetDevice());
-        lighting.Prepare(GetDevice(), *m_adapterShaders, m_bindlessLayout, &sparse);
+        lighting.Prepare(GetDevice(), *m_adapterShaders, m_bindlessLayout, &sparse, uint32_t(analytic.records.size()));
         analytic.Upload(GetDevice(),commands);
         if (!m_scene || m_scene->GetSceneGraph()->GetMeshInstances().empty()) {
             lighting.retainedSignals=false;

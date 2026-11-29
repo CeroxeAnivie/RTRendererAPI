@@ -85,6 +85,28 @@ tasks.register<Exec>("rtxptOpticalTriangleEmitterNativeSelfTest") {
         "-MainClass", "top.ceroxe.rt.renderer.rtxpt.RtxptOpticalTriangleEmitterNativeSelfTest",
         "-ApplicationArguments", layout.buildDirectory.dir("reports/optical-triangle-emitter").get().asFile.absolutePath)
 }
+tasks.register<Exec>("rtxptDirectionalThinReceiverNativeSelfTest") {
+    group = "verification"
+    description = "Verify directional flux reaches a receiver missed by the coarse guide"
+    dependsOn("rtxptReleaseValidationClasspath")
+    workingDir(rootProject.projectDir)
+    environment("RTR_RTXPT_BACKGROUND_WINDOW", "1")
+    environment("RTR_RTXPT_REQUIRE_PRECOMPILED", "1")
+    commandLine("pwsh", "-NoProfile", "-CommandWithArgs",
+        "& ./tools/Invoke-RtxptHost.ps1 -MainClass top.ceroxe.rt.renderer.rtxpt.RtxptOpticalTriangleEmitterNativeSelfTest -ApplicationArguments @(\$args[0], '--directional-thin')",
+        layout.buildDirectory.dir("reports/optical-directional-thin").get().asFile.absolutePath)
+}
+tasks.register<Exec>("rtxptDielectricEnvironmentNativeSelfTest") {
+    group = "verification"
+    description = "Verify oblique dielectric transport with a replaced and cleared environment map"
+    dependsOn("rtxptReleaseValidationClasspath")
+    workingDir(rootProject.projectDir)
+    environment("RTR_RTXPT_BACKGROUND_WINDOW", "1")
+    environment("RTR_RTXPT_REQUIRE_PRECOMPILED", "1")
+    commandLine("pwsh", "-NoProfile", "-CommandWithArgs",
+        "& ./tools/Invoke-RtxptHost.ps1 -MainClass top.ceroxe.rt.renderer.rtxpt.RtxptDielectricTransportNativeSelfTest -ApplicationArguments @('bridge-environment', \$args[0])",
+        layout.buildDirectory.dir("reports/dielectric-environment").get().asFile.absolutePath)
+}
 val runtimeRoot = rootProject.layout.buildDirectory.dir("upstream-rtxpt/runtime/rtxpt_v.1.9.0_binaries")
 val buildBridge = tasks.register<Exec>("buildRtxptBridge") {
     group = "build"

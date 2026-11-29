@@ -1,3 +1,4 @@
+#include "../../main/cpp/rtxpt_directional_emission_tiles.h"
 #include "../../main/cpp/rtxpt_directional_flux_grid.h"
 #include <algorithm>
 #include <cmath>
@@ -75,7 +76,22 @@ static void checkBroadBeam(DirectionalFluxGrid finest,float fineAreaRatio){
     require(peakDensity<=1.000001f,"broad beam amplified irradiance by squeezing energy into fewer bins");
 }
 
+static void checkEmissionTiles(){
+    using rtr::optical::DirectionalEmissionBounds;
+    using rtr::optical::PartitionDirectionalEmission;
+    std::array<DirectionalEmissionBounds,3> volumes{{
+        {{0,0,4},{1,1,5}}, {{0,0,8},{1,1,9}}, {{100,100,1},{101,101,2}}
+    }};
+    std::array<DirectionalEmissionBounds,2> tiles;
+    require(PartitionDirectionalEmission(volumes,tiles)==2,"separated media did not receive independent tiles");
+    require(tiles[0].lower[2]==4&&tiles[0].upper[2]==9,"optics along the same beam must share a tile");
+    require(tiles[0].Area()==1&&tiles[1].Area()==1,"empty gap was included in emission area");
+    require(PartitionDirectionalEmission(volumes,std::span(tiles).first(1))==1&&tiles[0].Area()==10201,
+        "partition did not honor the tile limit");
+}
+
 int main(){
+    checkEmissionTiles();
     constexpr auto full=BoundedDirectionalFluxGrid(2560,1494,Budget);
     constexpr auto third=BoundedDirectionalFluxGrid(854,498,Budget);
     static_assert(full.width==427&&full.height==249&&full.width==third.width&&full.height==third.height);

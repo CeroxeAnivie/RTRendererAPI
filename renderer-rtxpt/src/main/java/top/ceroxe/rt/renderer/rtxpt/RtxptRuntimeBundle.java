@@ -25,6 +25,14 @@ final class RtxptRuntimeBundle {
         return RtxptRuntimeBundle.class.getResource(ROOT + "rtxpt-runtime.sha256") != null;
     }
 
+    static Path cacheRoot(Path requested) {
+        if (requested != null) return requested.toAbsolutePath().normalize();
+        var local = System.getenv("LOCALAPPDATA");
+        return Path.of(System.getProperty("top.ceroxe.rt.rtxpt.cache",
+                local == null || local.isBlank() ? System.getProperty("java.io.tmpdir") : local))
+                .resolve("RTRendererAPI/RTXPT").toAbsolutePath().normalize();
+    }
+
     static synchronized Path extract(Path cacheRoot) {
         if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("windows")
                 || !java.util.Set.of("amd64", "x86_64").contains(System.getProperty("os.arch", "").toLowerCase(Locale.ROOT)))
@@ -36,10 +44,7 @@ final class RtxptRuntimeBundle {
                 digest = new String(input.readAllBytes(), US_ASCII).strip();
             }
             if (!digest.matches("[0-9a-f]{64}")) throw new IOException("Invalid RTXPT archive digest");
-            var local = System.getenv("LOCALAPPDATA");
-            var base = (cacheRoot != null ? cacheRoot : Path.of(System.getProperty("top.ceroxe.rt.rtxpt.cache",
-                local == null || local.isBlank() ? System.getProperty("java.io.tmpdir") : local))
-                .resolve("RTRendererAPI/RTXPT")).toAbsolutePath().normalize();
+            var base = cacheRoot(cacheRoot);
             for (var existing = base; existing != null; existing = existing.getParent()) {
                 if (Files.notExists(existing, LinkOption.NOFOLLOW_LINKS)) continue;
                 if (!existing.toRealPath().equals(existing))

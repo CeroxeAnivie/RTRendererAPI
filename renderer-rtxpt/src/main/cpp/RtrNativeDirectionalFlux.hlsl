@@ -13,7 +13,7 @@ struct RtrDirectionalFluxJob {
 struct RtrDirectionalFluxParameters {
     row_major float4x4 worldToClip;
     float4 scale,inverseScale;
-    RtrDirectionalFluxJob jobs[2];
+    RtrDirectionalFluxJob jobs[32]; // two sources, at most 16 emission tiles each
     uint4 finite;
     uint4 grid; // finest bin extent, resolve phase, column packing
 };
@@ -23,6 +23,7 @@ struct RtrOpticalTriangleEmitter {
 };
 ConstantBuffer<RtrDirectionalFluxParameters> f : register(b1);
 RWTexture2DArray<uint> u_Flux : register(u16);
+RWTexture2DArray<uint> u_ExactFlux : register(u17);
 StructuredBuffer<RtrOpticalTriangleEmitter> t_TriangleEmitters : register(t16);
 
 float3 RtrFluxCameraRay(float2 pixel)
@@ -43,22 +44,6 @@ bool RtrFluxProject(float3 world,bool finite,out float2 pixel)
     pixel=grid;return true;
 }
 
-bool RtrSameFluxReceiver(RtrOpticalHit hit,RtrOpticalHit visible,float3 normal,float3 cameraDirection)
-{
-    if(hit.instance!=visible.instance)return false;
-    if(hit.geometry==visible.geometry&&hit.primitive==visible.primitive)return true;
-    const uint first=t_Instances[hit.instance].firstGeometryIndex;
-    const RtrGeometryAttributes a=t_GeometryBaselines[first+hit.geometry];
-    const RtrGeometryAttributes b=t_GeometryBaselines[first+visible.geometry];
-    const uint aSurface=hit.primitive<a.triangles?RtrSurfaceIndex(a,hit.primitive):0;
-    const uint bSurface=visible.primitive<b.triangles?RtrSurfaceIndex(b,visible.primitive):0;
-    if(aSurface!=bSurface||(!aSurface&&t_Geometry[first+hit.geometry].materialIndex!=t_Geometry[first+visible.geometry].materialIndex))
-        return false;
-    float3 planeNormal=RtrOpticalOutward(visible.instance,visible.geometry,visible.primitive);
-    if(dot(planeNormal,cameraDirection)>0)planeNormal=-planeNormal;
-    return dot(normal,planeNormal)>.99999f;
-}
-
 float RtrFluxWorldPixelArea(float2 pixel,float2 pixelSpan,float3 relativePosition,float3 normal)
 {
     float3 corner[4];
@@ -75,14 +60,12 @@ float RtrFluxWorldPixelArea(float2 pixel,float2 pixelSpan,float3 relativePositio
 
 // Three RGB flux slices followed by the receiver-plane guide. The guide is
 // built once per bin instead of tracing a visibility ray per splat tap.
-static const uint RtrFluxGuideArea=3, RtrFluxGuidePlane=4, RtrFluxGuideNormal=5, RtrFluxGuideIdentity=8;
+static const uint RtrFluxGuideArea=3, RtrFluxGuidePlane=4, RtrFluxGuideNormal=5, RtrFluxGuideInstance=8;
+static const uint RtrFluxExactPresent=9;
 
-uint3 RtrFluxReceiverKey(uint instance,uint geometry,uint primitive)
+uint2 RtrFluxExactBin(uint2 pixel)
 {
-    const uint index=t_Instances[instance].firstGeometryIndex+geometry;
-    const RtrGeometryAttributes mapping=t_GeometryBaselines[index];
-    const uint surface=primitive<mapping.triangles?RtrSurfaceIndex(mapping,primitive):0;
-    return uint3(instance,surface,surface==0?t_Geometry[index].materialIndex:0);
+    return pixel*f.grid.xy/g.grid.xy;
 }
 
 float RtrFluxPlaneTolerance(float3 relativePosition)
@@ -102,6 +85,7 @@ void RtrPrepareFluxReceiver(uint2 bin)
 {
     uint2 extent=f.grid.xy,offset=0;
     if(any(bin>=extent)){
+        if(f.finite.x!=0)return;
         [loop]while(RtrFluxAdvanceLevel(extent,offset)){
             if(any(bin<offset))return;
             if(all(bin-offset<extent))break;
@@ -122,71 +106,78 @@ void RtrPrepareFluxReceiver(uint2 bin)
         const float area=RtrFluxWorldPixelArea(float2(local)*pixelSpan,pixelSpan,relativePosition,normal);
         if(area>0&&isfinite(area)){
             inverseArea=rcp(area);
-            const uint3 key=RtrFluxReceiverKey(hit.instance,hit.geometry,hit.primitive);
             u_Flux[uint3(bin,RtrFluxGuidePlane)]=asuint(dot(normal,relativePosition));
-            [unroll]for(uint i=0;i<3;++i){
+            u_Flux[uint3(bin,RtrFluxGuideInstance)]=hit.instance;
+            [unroll]for(uint i=0;i<3;++i)
                 u_Flux[uint3(bin,RtrFluxGuideNormal+i)]=asuint(normal[i]);
-                u_Flux[uint3(bin,RtrFluxGuideIdentity+i)]=key[i];
-            }
         }
     }
     u_Flux[uint3(bin,RtrFluxGuideArea)]=asuint(inverseArea);
+    if(all(bin<f.grid.xy))u_Flux[uint3(bin,RtrFluxExactPresent)]=0;
 }
 
-float RtrMatchFluxGuide(uint2 bin,uint3 key,float3 relativePosition,float3 normal,float tolerance)
+float RtrMatchFluxGuide(uint2 bin,uint instance,float3 relativePosition,float3 normal,float tolerance)
 {
     float inverseArea=asfloat(u_Flux[uint3(bin,RtrFluxGuideArea)]);
-    if(!(inverseArea>0&&isfinite(inverseArea)))return 0;
+    if(!(inverseArea>0&&isfinite(inverseArea))||instance!=u_Flux[uint3(bin,RtrFluxGuideInstance)])return 0;
     float3 binNormal;
-    [unroll]for(uint i=0;i<3;++i){
-        if(key[i]!=u_Flux[uint3(bin,RtrFluxGuideIdentity+i)])return 0;
+    [unroll]for(uint i=0;i<3;++i)
         binNormal[i]=asfloat(u_Flux[uint3(bin,RtrFluxGuideNormal+i)]);
-    }
     const float plane=asfloat(u_Flux[uint3(bin,RtrFluxGuidePlane)]);
     return RtrFluxMatchesPlane(dot(normal,binNormal),dot(binNormal,relativePosition)-plane,tolerance)?inverseArea:0;
 }
 
-void RtrDepositDirectionalFootprint(float2 pixel,uint2 extent,uint2 offset,float halfWidth,
-    uint3 key,float3 relativePosition,float3 normal,float tolerance,float3 power)
+bool RtrDepositFluxFootprint(float2 pixel,uint2 extent,uint2 offset,float halfWidth,
+    uint instance,float3 relativePosition,float3 normal,float tolerance,float3 power)
 {
     const int2 begin=int2(clamp(floor(pixel-halfWidth),0,float2(extent)));
     const int2 end=int2(clamp(ceil(pixel+halfWidth),0,float2(extent)));
     const float inverseWidth=rcp(2.f*halfWidth);
+    bool hasGuide=false;
     [loop]for(int y=begin.y;y<end.y;++y){
         const float wy=RtrFluxPixelWeight(y,pixel.y,halfWidth)*inverseWidth;
         [loop]for(int x=begin.x;x<end.x;++x){
             const float weight=wy*RtrFluxPixelWeight(x,pixel.x,halfWidth)*inverseWidth;
             const uint2 tap=uint2(x,y)+offset;
-            if(weight>0&&RtrMatchFluxGuide(tap,key,relativePosition,normal,tolerance)>0)
+            if(weight>0&&RtrMatchFluxGuide(tap,instance,relativePosition,normal,tolerance)>0){
                 RtrOpticalFluxDeposit(u_Flux,tap,weight*power,f.scale.xyz);
+                hasGuide=true;
+            }
         }
     }
+    return hasGuide;
 }
 
-void RtrDepositFiniteFootprint(float2 pixel,RtrOpticalHit receiver,float3 hitPosition,float3 normal,float3 power)
+// A coarse guide can miss a narrow receiver even when a real output pixel
+// sees it. Recover only the samples with no valid guide. Verify the receiver
+// at the output pixel before storing flux so it cannot cross an occluder.
+void RtrDepositExactFlux(float2 pixel,float halfWidth,uint instance,float3 position,float3 normal,float3 power)
 {
-    const float halfWidth=.5f;
-    const int2 begin=max(0,int2(floor(pixel-halfWidth)));
-    const int2 end=min(int2(f.grid.xy),int2(ceil(pixel+halfWidth)));
+    const int2 begin=int2(clamp(floor(pixel-halfWidth),0,float2(g.grid.xy)));
+    const int2 end=int2(clamp(ceil(pixel+halfWidth),0,float2(g.grid.xy)));
+    const float inverseWidth=rcp(2.f*halfWidth);
+    const float plane=dot(normal,position);
     RayDesc camera;
-    camera.Origin=g.cameraNear.xyz;camera.TMin=g.gi.z;camera.TMax=1e20;
+    camera.Origin=g.cameraNear.xyz;camera.TMin=g.gi.z;
     [loop]for(int y=begin.y;y<end.y;++y){
-        const float wy=RtrFluxPixelWeight(y,pixel.y,halfWidth);
+        const float wy=RtrFluxPixelWeight(y,pixel.y,halfWidth)*inverseWidth;
         [loop]for(int x=begin.x;x<end.x;++x){
-            const int2 tap=int2(x,y);
-            const float weight=wy*RtrFluxPixelWeight(x,pixel.x,halfWidth);
+            const float weight=wy*RtrFluxPixelWeight(x,pixel.x,halfWidth)*inverseWidth;
             if(weight<=0)continue;
+            const uint2 tap=uint2(x,y);
             camera.Direction=RtrFluxCameraRay(float2(tap)+.5f);
-            // Restrict the visibility ray to the proposed receiving plane.
-            // A nearer cutout or a different material must never borrow flux.
-            const float t=dot(hitPosition-camera.Origin,normal)/dot(camera.Direction,normal);
-            if(!(t>camera.TMin&&isfinite(t)))continue;
-            const float tolerance=max(g.gi.z,t*1.9073486e-6f);
-            camera.TMax=t+tolerance;
+            const float distance=plane/dot(normal,camera.Direction);
+            if(!(distance>camera.TMin&&isfinite(distance)))continue;
+            const float tolerance=RtrFluxPlaneTolerance(distance*camera.Direction);
+            camera.TMax=distance+tolerance;
             RtrOpticalHit visible;
-            if(!RtrFindOpticalHit(camera,RtrReceiverRole,visible)||abs(visible.distance-t)>tolerance||
-                !RtrSameFluxReceiver(receiver,visible,normal,camera.Direction))continue;
-            RtrOpticalFluxDeposit(u_Flux,uint2(tap),weight*power,f.scale.xyz);
+            if(!RtrFindOpticalHit(camera,RtrReceiverRole,visible)||visible.instance!=instance||
+                abs(visible.distance-distance)>tolerance)continue;
+            float3 visibleNormal=RtrOpticalOutward(visible.instance,visible.geometry,visible.primitive);
+            if(dot(visibleNormal,camera.Direction)>0)visibleNormal=-visibleNormal;
+            if(!RtrFluxMatchesPlane(dot(normal,visibleNormal),0,tolerance))continue;
+            RtrOpticalFluxDeposit(u_ExactFlux,tap,weight*power,f.scale.xyz);
+            InterlockedOr(u_Flux[uint3(RtrFluxExactBin(tap),RtrFluxExactPresent)],1u);
         }
     }
 }
@@ -195,7 +186,9 @@ void RtrDepositOpticalFlux(RayDesc ray,float3 flux,float projectedArea,RtrDielec
 {
     RtrOpticalHit receiver;
     float3 hitPosition,travel,power;
-    const uint terminalRoles=RtrReceiverRole|(finite?RtrOpticalBlockerRole:0);
+    // Cover blockers along the bent path for both source types. The reverse
+    // directional shadow query only covers the segment before launch.
+    const uint terminalRoles=RtrReceiverRole|RtrOpticalBlockerRole;
     if(!RtrTraceTransmittedLight(ray,stack,terminalRoles,receiver,hitPosition,travel,power))return;
     float2 pixel;
     if(!RtrFluxProject(hitPosition,finite,pixel))return;
@@ -204,8 +197,11 @@ void RtrDepositOpticalFlux(RayDesc ray,float3 flux,float projectedArea,RtrDielec
     if(dot(normal,relativePosition)>0)normal=-normal;
     const float incidence=-dot(normal,travel);
     if(!(incidence>0))return;
+    const float tolerance=RtrFluxPlaneTolerance(relativePosition);
     [branch]if(finite){
-        RtrDepositFiniteFootprint(pixel,receiver,hitPosition,normal,flux*power);
+        const float3 samplePower=flux*power;
+        if(!RtrDepositFluxFootprint(pixel,f.grid.xy,0,.5f,receiver.instance,relativePosition,normal,tolerance,samplePower))
+            RtrDepositExactFlux(pixel*float2(g.grid.xy)/float2(f.grid.xy),.5f,receiver.instance,relativePosition,normal,samplePower);
         return;
     }
 
@@ -219,14 +215,13 @@ void RtrDepositOpticalFlux(RayDesc ray,float3 flux,float projectedArea,RtrDielec
     const float finestArea=float(f.grid.x)*float(f.grid.y);
     float halfWidth=RtrFluxFootprintHalfWidth(projectedArea,projectedReceiverArea);
     if(!(halfWidth>0.f&&isfinite(halfWidth)))return;
+    const float exactHalfWidth=halfWidth*sqrt(pixelSpan.x*pixelSpan.y);
     // The bound limits taps, not energy. The final 1x1 level can represent a
     // still wider beam by depositing only the fraction within the viewport.
     static const float MaxHalfWidth=1.5f;
     [loop]while(halfWidth>MaxHalfWidth&&RtrFluxAdvanceLevel(extent,offset))
         halfWidth=RtrFluxFootprintHalfWidth(projectedArea,projectedReceiverArea*(finestArea/(float(extent.x)*float(extent.y))));
     const float2 center=pixel*(float2(extent)/float2(f.grid.xy));
-    const uint3 key=RtrFluxReceiverKey(receiver.instance,receiver.geometry,receiver.primitive);
-    const float tolerance=RtrFluxPlaneTolerance(relativePosition);
 
     // Blend at the level boundary so tiny view changes do not switch the
     // entire sample's power from a fine footprint to its coarse neighbor.
@@ -245,21 +240,38 @@ void RtrDepositOpticalFlux(RayDesc ray,float3 flux,float projectedArea,RtrDielec
     power*=RtrShadowRay(upstream);
     if(!any(power>0))return;
     const float3 samplePower=flux*(projectedArea*power);
-    if(coarseWeight<1)RtrDepositDirectionalFootprint(center,extent,offset,halfWidth,key,relativePosition,
+    bool hasGuide=false;
+    if(coarseWeight<1)hasGuide=RtrDepositFluxFootprint(center,extent,offset,halfWidth,receiver.instance,relativePosition,
         normal,tolerance,samplePower*(1-coarseWeight));
-    if(coarseWeight>0)RtrDepositDirectionalFootprint(coarseCenter,nextExtent,nextOffset,coarseHalfWidth,key,
-        relativePosition,normal,tolerance,samplePower*coarseWeight);
+    if(coarseWeight>0){
+        bool hasCoarseGuide=RtrDepositFluxFootprint(coarseCenter,nextExtent,nextOffset,coarseHalfWidth,receiver.instance,
+            relativePosition,normal,tolerance,samplePower*coarseWeight);
+        hasGuide=hasGuide||hasCoarseGuide;
+    }
+    // The full-resolution fallback handles a missed receiver with bounded visibility work.
+    if(!hasGuide)RtrDepositExactFlux(pixel*pixelSpan,clamp(exactHalfWidth,.5f,MaxHalfWidth),
+        receiver.instance,relativePosition,normal,samplePower);
 }
 
-void RtrDepositDirectionalFlux(uint2 cell,uint source)
+void RtrDepositDirectionalFlux(uint group,uint2 lane)
 {
-    RtrDirectionalFluxJob job=f.jobs[source];
-    if(any(cell>=job.extentSeed.xy))return;
+    uint source=0,upper=f.finite.z-1;
+    [loop]while(source<upper){
+        uint middle=(source+upper)/2;
+        if(group<f.jobs[middle].extentSeed.w)upper=middle;
+        else source=middle+1;
+    }
+    const uint4 extentSeed=f.jobs[source].extentSeed;
+    const uint localGroup=source>0?group-f.jobs[source-1].extentSeed.w:group;
+    const uint groupsX=(extentSeed.x+7)/8;
+    const uint2 cell=uint2(localGroup%groupsX,localGroup/groupsX)*8+lane;
+    if(any(cell>=extentSeed.xy))return;
+    const float4 originReach=f.jobs[source].originReach,stepXArea=f.jobs[source].stepXArea;
     RtrDirectionalEmissionTile tile;
-    tile.origin=job.originReach.xyz;tile.stepX=job.stepXArea.xyz;tile.stepY=job.stepY.xyz;
-    tile.direction=job.direction.xyz;tile.extent=job.extentSeed.xy;tile.seed=job.extentSeed.z;
-    RayDesc ray=RtrEmitDirectionalFlux(tile,cell,g.gi.z,job.originReach.w);
-    RtrDepositOpticalFlux(ray,job.fluxPerArea.xyz,job.stepXArea.w,RtrDielectricEmptyStack(),false);
+    tile.origin=originReach.xyz;tile.stepX=stepXArea.xyz;tile.stepY=f.jobs[source].stepY.xyz;
+    tile.direction=f.jobs[source].direction.xyz;tile.extent=extentSeed.xy;tile.seed=extentSeed.z;
+    RayDesc ray=RtrEmitDirectionalFlux(tile,cell,g.gi.z,originReach.w);
+    RtrDepositOpticalFlux(ray,f.jobs[source].fluxPerArea.xyz,stepXArea.w,RtrDielectricEmptyStack(),false);
 }
 
 float2 RtrFluxSamplePair(uint seed)
@@ -309,14 +321,14 @@ RtrFluxBilinearTaps RtrLoadFluxTaps(float2 uv,uint2 extent,uint2 offset)
     return taps;
 }
 
-float3 RtrReconstructFlux(RtrFluxBilinearTaps taps,uint3 key,float3 relativePosition,float3 normal,
+float3 RtrReconstructFlux(RtrFluxBilinearTaps taps,uint instance,float3 relativePosition,float3 normal,
     float tolerance,bool merged)
 {
     float weightSum=0;
     float3 flux=0;
     [unroll]for(uint i=0;i<4;++i){
         const float weight=((i&1u)!=0?taps.fraction.x:1-taps.fraction.x)*(i>=2?taps.fraction.y:1-taps.fraction.y);
-        const float inverseArea=RtrMatchFluxGuide(taps.bins[i],key,relativePosition,normal,tolerance);
+        const float inverseArea=RtrMatchFluxGuide(taps.bins[i],instance,relativePosition,normal,tolerance);
         if(inverseArea>0){
             // Zero-energy bins still carry a shadow signal. Only different
             // receivers are excluded from reconstruction.
@@ -334,11 +346,10 @@ void RtrMergeDirectionalLevels(uint2 bin)
     const float inverseArea=asfloat(u_Flux[uint3(bin,RtrFluxGuideArea)]);
     float3 flux=0;
     if(inverseArea>0){
-        float3 normal;uint3 key;
-        [unroll]for(uint i=0;i<3;++i){
+        const uint instance=u_Flux[uint3(bin,RtrFluxGuideInstance)];
+        float3 normal;
+        [unroll]for(uint i=0;i<3;++i)
             normal[i]=asfloat(u_Flux[uint3(bin,RtrFluxGuideNormal+i)]);
-            key[i]=u_Flux[uint3(bin,RtrFluxGuideIdentity+i)];
-        }
         const float2 uv=(float2(bin)+.5f)/float2(f.grid.xy);
         const float3 camera=RtrFluxCameraRay(uv*float2(g.grid.xy));
         const float plane=asfloat(u_Flux[uint3(bin,RtrFluxGuidePlane)]);
@@ -348,7 +359,7 @@ void RtrMergeDirectionalLevels(uint2 bin)
         uint2 extent=f.grid.xy,offset=0;
         [loop]while(RtrFluxAdvanceLevel(extent,offset)){
             const RtrFluxBilinearTaps taps=RtrLoadFluxTaps(uv,extent,offset);
-            if(taps.nonzero!=0)flux+=RtrReconstructFlux(taps,key,position,normal,tolerance,false);
+            if(taps.nonzero!=0)flux+=RtrReconstructFlux(taps,instance,position,normal,tolerance,false);
         }
     }
     // One thread per finest bin. Coarser bins are read-only in this pass,
@@ -363,20 +374,19 @@ void RtrResolveDirectionalFlux(uint2 pixel)
     if(any(pixel>=g.grid.xy))return;
     const float2 center=float2(pixel)+.5f;
     RtrReceiver receiver;
+    const RtrFluxBilinearTaps taps=RtrLoadFluxTaps(center/float2(g.grid.xy),f.grid.xy,0);
+    uint3 exact=0;
+    [branch]if(u_Flux[uint3(RtrFluxExactBin(pixel),RtrFluxExactPresent)]!=0)
+        exact=RtrOpticalFluxLoad(u_ExactFlux,pixel);
+    if((taps.nonzero==0&&!any(exact))||!RtrTrace(g.cameraNear.xyz,RtrFluxCameraRay(center),1e20,RtrReceiverRole,receiver))return;
+    const float3 relativePosition=receiver.position-g.cameraNear.xyz;
+    // Irradiance is independent of albedo. Coplanar triangles in an instance
+    // share incident light, then each output pixel applies its own material.
     float3 flux=0;
-    [branch]if(f.finite.x!=0){
-        const uint3 energy=RtrOpticalFluxLoad(u_Flux,pixel);
-        if(!any(energy)||!RtrTrace(g.cameraNear.xyz,RtrFluxCameraRay(center),1e20,RtrReceiverRole,receiver))return;
-        flux=RtrOpticalFluxResolve(energy,f.inverseScale.xyz,
-            RtrFluxWorldPixelArea(float2(pixel),1,receiver.position-g.cameraNear.xyz,receiver.geometricNormal));
-    }else{
-        const RtrFluxBilinearTaps taps=RtrLoadFluxTaps(center/float2(g.grid.xy),f.grid.xy,0);
-        if(taps.nonzero==0||!RtrTrace(g.cameraNear.xyz,RtrFluxCameraRay(center),1e20,RtrReceiverRole,receiver))return;
-        const uint3 key=RtrFluxReceiverKey(receiver.instance,receiver.geometry,receiver.primitive);
-        const float3 relativePosition=receiver.position-g.cameraNear.xyz;
-        flux=RtrReconstructFlux(taps,key,relativePosition,receiver.geometricNormal,
-            RtrFluxPlaneTolerance(relativePosition),true);
-    }
+    if(taps.nonzero!=0)flux=RtrReconstructFlux(taps,receiver.instance,relativePosition,receiver.geometricNormal,
+        RtrFluxPlaneTolerance(relativePosition),f.finite.x==0);
+    if(any(exact))flux+=RtrOpticalFluxResolve(exact,f.inverseScale.xyz,
+        RtrFluxWorldPixelArea(float2(pixel),float2(1,1),relativePosition,receiver.geometricNormal));
     const float inversePi=0.3183098861837907f;
     float3 radiance=flux*(receiver.albedo*(inversePi*receiver.diffuseWeight))*receiver.visibility*(1-receiver.fog);
     if(!all(isfinite(radiance)))return;

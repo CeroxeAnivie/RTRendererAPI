@@ -14,9 +14,10 @@ bool RtrTraceTransmittedLight(RayDesc ray,RtrDielectricStack stack,uint terminal
     receiver=(RtrOpticalHit)0;position=0;incidentDirection=0;powerFraction=0;
     float3 power=1;
     bool transited=false;
+    uint3 previousBoundary=uint3(RtrNoPreviousBoundary,0,0);
     [loop]for(uint step=0;step<=MaxInterfaces;++step){
         RtrOpticalHit hit;
-        if(!RtrFindOpticalHit(ray,terminalRoles|RtrMediumRole,hit)||hit.blocked)return false;
+        if(!RtrFindOpticalHit(ray,terminalRoles|RtrMediumRole,hit,previousBoundary)||hit.blocked)return false;
         float3 outward=0;
         RtrOpticalEvent event;
         if(hit.surface!=0){
@@ -41,11 +42,11 @@ bool RtrTraceTransmittedLight(RayDesc ray,RtrDielectricStack stack,uint terminal
         const RtrDielectricMedium before=RtrDielectricActiveMedium(stack),after=RtrDielectricActiveMedium(crossed);
         const float3 normal=hit.entering?outward:-outward;
         const RtrDielectricInterface scatter=RtrDielectricEvaluateInterface(ray.Direction,normal,before.ior,after.ior);
-        // Ray t and every interface epsilon must use world distance. Snell's
-        // direction is analytical unit length, but FP32 roundoff plus its
-        // accumulated origin can drift measurably after long crossings.
-        ray.Direction=RtrNormalize(ray.Direction);
+        // Ignore the generating triangle without skipping nearby receivers or
+        // the opposite face of a thin medium. Keep ray t in world units.
+        previousBoundary=uint3(hit.instance,hit.geometry,hit.primitive);
         ray.Origin=hitPosition;
+        ray.TMin=RtrOpticalContinuationMin;
         ray.TMax-=hit.distance;
         if(ray.TMax<=ray.TMin)return false;
         if(scatter.totalInternalReflection){

@@ -122,6 +122,7 @@ public:
     nvrhi::ComputePipelineHandle dielectricClassifyPipeline,dielectricRefinePipeline;
     RtrDielectricProbe dielectricProbe;
     RtrDirectionalFlux directionalFlux;
+    std::vector<dm::box3> directionalVolumes;
     bool compactEncoding=false;
     bool compactResponseEncoding=false;
     nvrhi::TextureHandle compactDirect,compactIndirect,compactDummy;
@@ -132,6 +133,7 @@ public:
     nvrhi::BindingLayoutHandle layout;
     nvrhi::ComputePipelineHandle pipeline;
     nvrhi::ComputePipelineHandle receiverSignalsPipeline;
+    nvrhi::ComputePipelineHandle directionalLightingPipeline;
     nvrhi::ComputePipelineHandle singleGroupPipeline;
     nvrhi::ComputePipelineHandle sparseOnlyPipeline,sparseOnlySingleGroupPipeline,smallGroupPipeline,sparseOnlySmallGroupPipeline;
     nvrhi::ComputePipelineHandle pairGroupPipeline,sparseOnlyPairGroupPipeline;
@@ -141,6 +143,11 @@ public:
     }
     bool UseReceiverSignalsPipeline() const{
         return !(mask&1u)&&UseDirectPipeline(false)&&!workStatisticsEnabled&&!diagnosticDecomposition;
+    }
+    bool UseDirectionalLightingPipeline(const RtrSparseLighting& sources,uint32_t analyticCount) const{
+        // Slot zero in the analytic table is metadata, not a source.
+        return analyticCount<=1&&sources.records.empty()&&UseDirectPipeline(false)&&
+            !workStatisticsEnabled&&!diagnosticDecomposition;
     }
     bool RunMainLighting() const{return (mask&LegacySignalMask)||reconstruction.requested||workStatisticsEnabled||diagnosticDecomposition;}
     std::array<nvrhi::ComputePipelineHandle,16> maxPipelines;
@@ -628,7 +635,8 @@ public:
         std::fflush(stderr);
         return result;
     }
-    void Prepare(nvrhi::IDevice* device,donut::engine::ShaderFactory& factory,nvrhi::IBindingLayout* bindlessLayout,const RtrSparseLighting* sources=nullptr){
+    void Prepare(nvrhi::IDevice* device,donut::engine::ShaderFactory& factory,nvrhi::IBindingLayout* bindlessLayout,
+            const RtrSparseLighting* sources,uint32_t analyticCount){
         dielectricProbe.Poll();
         // Retirement must advance on stable and empty frames too. Polling only
         // from Retire keeps the final replaced buffers alive indefinitely once
@@ -735,8 +743,11 @@ public:
         }
         if(extentChanged||mask!=integers[42])retainedSignals=false;
         width=integers[40];height=integers[41];mask=integers[42];
-        if(directionalFlux.bins&&(extentChanged||!indirect||!mediumTraversalCount)){
-            Retire(device,{}, {directionalFlux.bins});directionalFlux.bins=nullptr;
+        if(extentChanged||!indirect||!mediumTraversalCount){
+            std::vector<nvrhi::TextureHandle> opticalBins;
+            for(auto* bin:{&directionalFlux.bins,&directionalFlux.directionalBins,&directionalFlux.exactBins})
+                if(*bin)opticalBins.push_back(std::exchange(*bin,{}));
+            if(!opticalBins.empty())Retire(device,{},std::move(opticalBins));
         }
         if(indirect&&mediumTraversalCount&&(!directionalFlux.triangles.Empty()||constants.words[47]>0||constants.words[55]>0))
             directionalFlux.Prepare(device,factory,layout,bindlessLayout);
@@ -815,6 +826,15 @@ public:
                 pso.CS=factory.CreateShader("app/ProcessingPasses/RtrNativeReceiverSignals.hlsl","main",nullptr,nvrhi::ShaderType::Compute);
                 receiverSignalsPipeline=CreateLightingPipeline(device,pso,"receiver-signals");
                 if(!receiverSignalsPipeline)throw std::runtime_error("Receiver signals pipeline unavailable");
+            }
+            return;
+        }
+        if(sources&&UseDirectionalLightingPipeline(*sources,analyticCount)){
+            if(!directionalLightingPipeline){
+                nvrhi::ComputePipelineDesc pso;pso.bindingLayouts={layout,bindlessLayout};
+                pso.CS=factory.CreateShader("app/ProcessingPasses/RtrNativeDirectionalLighting.hlsl","main",nullptr,nvrhi::ShaderType::Compute);
+                directionalLightingPipeline=CreateLightingPipeline(device,pso,"directional-direct");
+                if(!directionalLightingPipeline)throw std::runtime_error("Directional direct lighting pipeline unavailable");
             }
             return;
         }
@@ -1521,6 +1541,8 @@ public:
             words[75]=flags;
         }else if(UseReceiverSignalsPipeline()){
             state.pipeline=receiverSignalsPipeline;command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
+        }else if(UseDirectionalLightingPipeline(sources,lightCount)){
+            state.pipeline=directionalLightingPipeline;command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
         }else{if(reconstruction.requested)state.pipeline=lightCount<=1
                 ?(sources.SingleGroup()?reconstruction.sparseOnlySingleGroupPipeline:sources.PairGroups()?reconstruction.sparseOnlyPairGroupPipeline:sources.SmallGroups()?reconstruction.sparseOnlySmallGroupPipeline:reconstruction.sparseOnlyPipeline)
                 :(sources.SingleGroup()?reconstruction.singleGroupPipeline:sources.PairGroups()?reconstruction.pairGroupPipeline:sources.SmallGroups()?reconstruction.smallGroupPipeline:reconstruction.pipeline);
@@ -1554,21 +1576,23 @@ public:
         RtrGpuProfile::End(command,dispatchScope);
         if(runDirectionalFlux){
             const auto& live=scene->GetSceneGraph()->GetMeshInstances();
-            auto bounds=dm::box3::empty();
+            directionalVolumes.clear();
             for(const auto& [name,roles]:traversalRoles)if(roles&MediumTraversalRole){
                 const auto slot=instanceSlots.find(name);
                 if(slot==instanceSlots.end()||slot->second>=live.size())continue;
                 const auto& instance=live[slot->second];
                 const auto local=instance->GetMesh()->objectSpaceBounds;
                 if(!RtrDirectionalFlux::ValidBounds(local))continue;
+                auto bounds=dm::box3::empty();
                 float pose[12];rtr::upstream::ManagedScene::CopyPublishedCurrentPose(instance,pose);
                 for(int i=0;i<dm::box3::numCorners;++i){
                     const auto v=local.getCorner(i);
                     bounds|=dm::float3(v.x*pose[0]+v.y*pose[1]+v.z*pose[2]+pose[3],
                         v.x*pose[4]+v.y*pose[5]+v.z*pose[6]+pose[7],v.x*pose[8]+v.y*pose[9]+v.z*pose[10]+pose[11]);
                 }
+                if(RtrDirectionalFlux::ValidBounds(bounds))directionalVolumes.push_back(bounds);
             }
-            directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),fluxBindings,constants.words.data(),bounds,width,height);
+            directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),fluxBindings,constants.words.data(),directionalVolumes,width,height);
         }
         if(sunPenumbra){
             const auto scope=RtrGpuProfile::Begin(command,"DirectionalEdgePenumbra",-1);
@@ -1581,7 +1605,7 @@ public:
         if(seeded)sourceHistoryRead=1-sourceHistoryRead;
         if(reconstruction.requested)reconstruction.Evaluate(device,command,indirect,constants.words.data(),sequence);
         if(runFiniteFlux)directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),fluxBindings,constants.words.data(),
-            dm::box3::empty(),width,height,reconstruction.requested?reconstruction.result.Get():indirect.Get());
+            {},width,height,reconstruction.requested?reconstruction.result.Get():indirect.Get());
         rememberSignals();
         EncodeOutputs(device,command);++executedFrames;
     }
