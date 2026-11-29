@@ -408,7 +408,11 @@ float3 RtrShadowRay(RayDesc ray,float lightDistance=0)
     rtrUnresolvedCoverage=true;
     const float2 offsets[4]={float2(.125,.375),float2(-.125,-.375),float2(.375,-.125),float2(-.375,.125)};
     float3 sum=0;
+#ifdef RTR_NO_LOCAL_LIGHTS
+    [loop]for(uint i=0;i<4;i++){
+#else
     [unroll]for(uint i=0;i<4;i++){
+#endif
         float3 offset=rtrReceiverDx*offsets[i].x+rtrReceiverDy*offsets[i].y;RayDesc sample=ray;sample.Origin+=offset;
         if(lightDistance>0){float3 delta=ray.Direction*lightDistance-offset;sample.Direction=RtrNormalize(delta);
             sample.TMax=max(.002,length(delta)-(lightDistance-ray.TMax));}
@@ -904,7 +908,11 @@ float3 RtrDiffuseSkyBlocked(RtrReceiver receiver)
     static const float3 directions[2]={float3(.42,.8,.4289522),float3(-.42,.8,-.4289522)};
     float3 blocked=0;
     float weight=0;
+#ifdef RTR_NO_LOCAL_LIGHTS
+    [loop]for(uint i=0;i<2;i++){
+#else
     [unroll]for(uint i=0;i<2;i++){
+#endif
         float cosine=max(0,dot(receiver.geometricNormal,directions[i]));
         if(cosine>0){
             RayDesc ray;ray.Origin=receiver.position+receiver.geometricNormal*g.gi.z;
@@ -1024,11 +1032,28 @@ float3 RtrDirectGain(RtrReceiver receiver)
 #endif
     {
         bool response=g.style.moonAndMode.w>=2,staticCovered;
-        float3 local,dynamic;RtrLocalWithCoverage(receiver,local,dynamic,staticCovered,true,true,response);float3 sunVisibility=1,moonVisibility=1;
+        float3 local=0,dynamic=0;
+        staticCovered=false;
+#ifndef RTR_NO_LOCAL_LIGHTS
+        RtrLocalWithCoverage(receiver,local,dynamic,staticCovered,true,true,response);
+#endif
+        float3 sunVisibility=1,moonVisibility=1;
+#ifdef RTR_NO_LOCAL_LIGHTS
+        // Keep a single copy of the inline ray traversal in the directional
+        // PSO. Unrolling two lights and four coverage taps greatly increases
+        // driver compilation time without changing the set of rays.
+        [loop]for(uint light=0;light<2;++light){
+            const float4 source=light==0?g.sun:g.moon;
+            if(source.w<=0||dot(receiver.normal,source.xyz)<=0)continue;
+            const float3 visibility=RtrShadow(receiver,source.xyz,1e20);
+            if(light==0)sunVisibility=visibility;else moonVisibility=visibility;
+        }
+#else
         if(g.sun.w>0&&dot(receiver.normal,g.sun.xyz)>0){
             sunVisibility=RtrShadow(receiver,g.sun.xyz,1e20);
         }
         if(g.moon.w>0&&dot(receiver.normal,g.moon.xyz)>0)moonVisibility=RtrShadow(receiver,g.moon.xyz,1e20);
+#endif
         if((g.grid.z&32)!=0&&receiver.opacity>=.99&&(g.sun.w>0||g.moon.w>0)){
             bool useSun=RtrSunIsPrimary();
             float3 direction=useSun?g.sun.xyz:g.moon.xyz;

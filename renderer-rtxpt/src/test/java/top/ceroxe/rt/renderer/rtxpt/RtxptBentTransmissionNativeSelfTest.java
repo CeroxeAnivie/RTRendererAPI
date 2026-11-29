@@ -23,18 +23,21 @@ public final class RtxptBentTransmissionNativeSelfTest {
     private static final double VIEW_HALF_WIDTH = CAMERA_Z * CAMERA.tanHalfFovX();
     private static final double VIEW_HALF_HEIGHT = CAMERA_Z * CAMERA.tanHalfFovY();
     private static final double OPTIC_HALF_HEIGHT = .5, MASK_Z = 4.5, PROBE_HALF_HEIGHT = .43;
+    private static final double CLOSE_EXIT_GAP = .001;
+    private static final float FAR_OPTIC_OFFSET = 10_000;
     private static final double FOOTPRINT_HALF_HEIGHT = OPTIC_HALF_HEIGHT + .08;
     private static final double FLOOR_TEXEL_AREA = (2 * VIEW_HALF_WIDTH / SIZE) * (2 * VIEW_HALF_HEIGHT / SIZE);
     // Applies to the integrated spot, not individual sparse bins. Allow sampling at
     // the aperture boundary and rejection of deposits across the floor's triangle seam.
     private static final double FOOTPRINT_FLUX_RELATIVE_TOLERANCE = .10;
     private static final long RECEIVER = 1, OPAQUE = 2, OPTIC = 3, MASK_LEFT = 4, MASK_RIGHT = 5, BLOCKER = 6;
+    private static final long FAR_OPTIC = 7;
     private static final int WHITE_RGBA8 = 0xffffffff, RED_RGBA8 = 0xff0000ff;
     private static final double ZERO_TOLERANCE = .0005;
     private static final Rgb ABSORPTION = new Rgb(.2f, .45f, .85f);
     private static final Set<NativeLightingPlan.Signal> SIGNALS = Set.of(
             NativeLightingPlan.Signal.INDIRECT_DIFFUSE, NativeLightingPlan.Signal.NORMAL_DISTANCE);
-    private enum Occluder { NONE, AFTER_EXIT, BEFORE_ENTRY }
+    private enum Occluder { NONE, AFTER_EXIT, SHADOW_ONLY_AFTER_EXIT, BEFORE_ENTRY, CLOSE_AFTER_EXIT }
 
     public static void main(String[] args) throws Exception {
         if (args.length < 2 || args.length > 3 || (args.length == 3 && !args[2].equals("--pre-entry")))
@@ -66,8 +69,11 @@ public final class RtxptBentTransmissionNativeSelfTest {
             fixture.capture("total-internal-reflection", 6, true, TIR_TILT, IOR, Rgb.ZERO, Occluder.NONE);
             fixture.capture("absorption", 7, true, PRISM_TILT, IOR, ABSORPTION, Occluder.NONE);
             fixture.capture("red-receiver", 8, true, PRISM_TILT, IOR, Rgb.ZERO, Occluder.NONE, RED_RGBA8);
-            if (preEntry) fixture.capture("blocked-before-entry", 9, true, PRISM_TILT, IOR, Rgb.ZERO, Occluder.BEFORE_ENTRY);
-            System.out.println("BENT_TRANSMISSION_NATIVE CAPTURED cases=" + (preEntry ? 9 : 8) + " output=" + output);
+            fixture.capture("shadow-only-after-exit", 9, true, PRISM_TILT, IOR, Rgb.ZERO, Occluder.SHADOW_ONLY_AFTER_EXIT);
+            if (preEntry) fixture.capture("blocked-before-entry", 10, true, PRISM_TILT, IOR, Rgb.ZERO, Occluder.BEFORE_ENTRY);
+            fixture.capture("blocked-close-after-exit", 11, true, 0, IOR, Rgb.ZERO, Occluder.CLOSE_AFTER_EXIT);
+            fixture.capture("disconnected-optic", 12, true, PRISM_TILT, IOR, Rgb.ZERO, Occluder.NONE, WHITE_RGBA8, true);
+            System.out.println("BENT_TRANSMISSION_NATIVE CAPTURED cases=" + (preEntry ? 12 : 11) + " output=" + output);
         }
     }
 
@@ -81,20 +87,25 @@ public final class RtxptBentTransmissionNativeSelfTest {
         Patch redirected = clearPrism.floorPatch(CAMERA_X, bentHalf, aperture);
         // Integrate a padded footprint, not the central strip used for shape and color.
         Patch fullFootprint = clearPrism.floorPatch(CAMERA_X, bentHalf, FOOTPRINT_HALF_HEIGHT, aperture);
+        Patch disconnected = Capture.read(output, "disconnected-optic")
+                .floorPatch(CAMERA_X, bentHalf, FOOTPRINT_HALF_HEIGHT, aperture);
         double expectedFlux = clearPrismFlux(2 * OPTIC_HALF_HEIGHT);
         double[] afterBlocker = Capture.read(output, "blocked-after-exit").floorPatch(CAMERA_X, bentHalf, aperture).mean();
+        double[] afterShadowOnly = Capture.read(output, "shadow-only-after-exit").floorPatch(CAMERA_X, bentHalf, aperture).mean();
         Patch beforeEntry = preEntry ? Capture.read(output, "blocked-before-entry")
                 .floorPatch(CAMERA_X, bentHalf, FOOTPRINT_HALF_HEIGHT, aperture) : null;
         double[] afterTir = Capture.read(output, "total-internal-reflection").floorPatch(CAMERA_X, bentHalf, aperture).mean();
         double[] afterAbsorption = Capture.read(output, "absorption").floorPatch(CAMERA_X, bentHalf, aperture).mean();
         double[] matchedBent = Capture.read(output, "matched-index").floorPatch(CAMERA_X, bentHalf, aperture).mean();
         double[] slabBent = Capture.read(output, "parallel-slab").floorPatch(CAMERA_X, bentHalf, aperture).mean();
+        double[] slabStraight = Capture.read(output, "parallel-slab").floorPatch(0, straightHalf, aperture).mean();
+        double[] blockedClose = Capture.read(output, "blocked-close-after-exit").floorPatch(0, straightHalf, aperture).mean();
         double[] redReceiver = Capture.read(output, "red-receiver").floorPatch(CAMERA_X, bentHalf, aperture).mean();
         double[] sigma = {ABSORPTION.red(), ABSORPTION.green(), ABSORPTION.blue()};
         System.out.printf(Locale.ROOT, "BENT_TRANSMISSION_NATIVE bentX=%.5f apertureBent=%s apertureStraight=%s redirectedDelta=%s"
-                        + " blockedDelta=%s tirDelta=%s absorptionDelta=%s redReceiverDelta=%s%n", redirected.centroidX(),
+                        + " blockedDelta=%s shadowOnlyDelta=%s tirDelta=%s absorptionDelta=%s redReceiverDelta=%s%n", redirected.centroidX(),
                 Arrays.toString(apertureBent), Arrays.toString(apertureStraight),
-                Arrays.toString(redirected.mean()), Arrays.toString(afterBlocker), Arrays.toString(afterTir),
+                Arrays.toString(redirected.mean()), Arrays.toString(afterBlocker), Arrays.toString(afterShadowOnly), Arrays.toString(afterTir),
                 Arrays.toString(afterAbsorption), Arrays.toString(redReceiver));
         System.out.printf(Locale.ROOT, "BENT_TRANSMISSION_FLUX expected=%.6f relativeTolerance=%.2f rgb=%s preEntryRgb=%s%n",
                 expectedFlux, FOOTPRINT_FLUX_RELATIVE_TOLERANCE, Arrays.toString(fullFootprint.incidentFlux()),
@@ -104,12 +115,17 @@ public final class RtxptBentTransmissionNativeSelfTest {
             near("no indirect without an optic, bent", apertureBent[c], 0, ZERO_TOLERANCE);
             near("matched-index bent delta", matchedBent[c], 0, ZERO_TOLERANCE);
             near("parallel slab bent delta", slabBent[c], 0, ZERO_TOLERANCE);
+            require(slabStraight[c] > .005, "Unblocked slab deposited no measurable energy in channel " + c);
+            near("shadow-only blocker within .001 of exit", blockedClose[c], 0, ZERO_TOLERANCE);
             require(redirected.mean()[c] > .005, "Prism deposited no measurable energy in channel " + c);
             near("total clear footprint flux channel " + c, fullFootprint.incidentFlux()[c], expectedFlux,
+                    FOOTPRINT_FLUX_RELATIVE_TOLERANCE * expectedFlux);
+            near("disconnected medium preserves near flux channel " + c, disconnected.incidentFlux()[c], expectedFlux,
                     FOOTPRINT_FLUX_RELATIVE_TOLERANCE * expectedFlux);
             near("clear optic preserves a white source", redirected.mean()[c] / redirected.mean()[0], 1, .02);
             double suppressionLimit = ZERO_TOLERANCE + .05 * redirected.mean()[c];
             near("post-exit blocker delta", afterBlocker[c], 0, suppressionLimit);
+            near("post-exit shadow-only blocker delta", afterShadowOnly[c], 0, suppressionLimit);
             if (beforeEntry != null) near("pre-entry occluder flux channel " + c, beforeEntry.incidentFlux()[c],
                     0, .03 * expectedFlux);
             near("TIR in the redirected footprint", afterTir[c], 0, suppressionLimit);
@@ -119,7 +135,7 @@ public final class RtxptBentTransmissionNativeSelfTest {
                     c == 0 ? ZERO_TOLERANCE + .03 * redirected.mean()[c] : ZERO_TOLERANCE);
         }
         near("redirected delta centroid", redirected.centroidX(), CAMERA_X, .07);
-        System.out.println("BENT_TRANSMISSION_INDIRECT_DIFFUSE PASS cases=" + (preEntry ? 9 : 8) + " output=" + output);
+        System.out.println("BENT_TRANSMISSION_INDIRECT_DIFFUSE PASS cases=" + (preEntry ? 12 : 11) + " output=" + output);
     }
 
     private record Fixture(RtxptRenderer renderer, RtxptAccess access, NativeLightingControl lighting, Path output) {
@@ -130,6 +146,11 @@ public final class RtxptBentTransmissionNativeSelfTest {
 
         void capture(String name, long revision, boolean medium, double tilt, double ior, Rgb sigma,
                      Occluder occluder, int receiverColor) throws Exception {
+            capture(name, revision, medium, tilt, ior, sigma, occluder, receiverColor, false);
+        }
+
+        void capture(String name, long revision, boolean medium, double tilt, double ior, Rgb sigma,
+                     Occluder occluder, int receiverColor, boolean disconnectedOptic) throws Exception {
             var scene = SceneTransaction.builder(revision).resetScene()
                     .upsert(MaterialAsset.builder(RECEIVER).baseColorRgba8(receiverColor).roughness(1).build())
                     .upsert(MaterialAsset.builder(OPAQUE).doubleSided(true).build())
@@ -151,16 +172,30 @@ public final class RtxptBentTransmissionNativeSelfTest {
                 var shadow = NativeLightingPublication.Instance.shadowOnly(OPTIC);
                 roles.add(new NativeLightingPublication.Instance(OPTIC,
                         shadow.roles() | NativeLightingPublication.Instance.DIELECTRIC_BOUNDARY, 1, 0, 0, 0, 0, 0));
+                if (disconnectedOptic) {
+                    var transform = new AffineTransform(new float[]{1,0,0,FAR_OPTIC_OFFSET,
+                            0,1,0,FAR_OPTIC_OFFSET, 0,0,1,0});
+                    scene.upsert(SceneInstance.builder(FAR_OPTIC, OPTIC).transform(transform)
+                            .mediumBoundary(MediumBoundary.surface(new Medium(sigma, (float) ior))).build());
+                    roles.add(new NativeLightingPublication.Instance(FAR_OPTIC,
+                            shadow.roles() | NativeLightingPublication.Instance.DIELECTRIC_BOUNDARY, 1, 0, 0, 0, 0, 0));
+                }
             }
             if (occluder != Occluder.NONE) {
                 // The upstream blocker caps the aperture half a world unit above entry,
                 // well outside the prism bounds; the camera remains below it.
-                double z = occluder == Occluder.BEFORE_ENTRY ? MASK_Z : BLOCKER_Z;
-                double x = occluder == Occluder.BEFORE_ENTRY ? 0 : prismX(z);
+                double z = switch (occluder) {
+                    case BEFORE_ENTRY -> MASK_Z;
+                    case CLOSE_AFTER_EXIT -> EXIT_Z - CLOSE_EXIT_GAP;
+                    default -> BLOCKER_Z;
+                };
+                double x = occluder == Occluder.BEFORE_ENTRY || occluder == Occluder.CLOSE_AFTER_EXIT ? 0 : prismX(z);
                 scene.upsert(quad(BLOCKER, OPAQUE, x - BLOCKER_HALF_WIDTH, x + BLOCKER_HALF_WIDTH, 2, z))
                         .upsert(SceneInstance.builder(BLOCKER, BLOCKER).build());
-                // The opaque receiver intercepts transport without covering the bent-floor probe.
-                roles.add(NativeLightingPublication.Instance.receiver(BLOCKER));
+                // A shadow-only proxy blocks light without becoming a camera receiver.
+                roles.add(occluder == Occluder.SHADOW_ONLY_AFTER_EXIT || occluder == Occluder.CLOSE_AFTER_EXIT
+                        ? new NativeLightingPublication.Instance(BLOCKER, 2 | 16, 1, 0, 0, 0, 0, 0)
+                        : NativeLightingPublication.Instance.receiver(BLOCKER));
             }
             require(renderer.apply(scene.build()).acceptedSceneRevision() == revision, "Scene rejected: " + name);
             lighting.publishLightingAttributes(new NativeLightingPublication(revision, roles, List.of(), null, null));

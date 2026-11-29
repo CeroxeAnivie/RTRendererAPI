@@ -14,7 +14,7 @@ import top.ceroxe.rt.renderer.api.*;
 
 /** GPU readback of frame-scoped Lambertian emission through a retained dielectric. */
 public final class RtxptOpticalTriangleEmitterNativeSelfTest {
-    private static final int SIZE = 96, INDIRECT_CAPTURE = 1, NORMAL_CAPTURE = 2;
+    private static final int SIZE = 256, INDIRECT_CAPTURE = 1, NORMAL_CAPTURE = 2;
     private static final long FLOOR = 1, GLASS = 2, BLOCKER = 3;
     private static final float EXIT_Z = .60f, ENTRY_Z = 1.20f, IOR = 1.5f, EDGE = .16f, REACH = 8f;
     private static final double IMMERSED_Z = .90, EXTERIOR_Z = 1.40, CAMERA_Z = .50, PROBE_RADIUS = .24;
@@ -32,11 +32,13 @@ public final class RtxptOpticalTriangleEmitterNativeSelfTest {
 
     public static void main(String[] args) throws Exception {
         boolean exteriorOnly = args.length == 2 && args[1].equals("--exterior-only");
-        if (args.length != 1 && !exteriorOnly)
-            throw new IllegalArgumentException("Usage: <capture directory> [--exterior-only]");
+        boolean directionalThin = args.length == 2 && args[1].equals("--directional-thin");
+        if (args.length != 1 && !exteriorOnly && !directionalThin)
+            throw new IllegalArgumentException("Usage: <capture directory> [--exterior-only|--directional-thin]");
         var output = Files.createDirectories(Path.of(args[0]).toAbsolutePath());
+        var sun = directionalThin ? new NativeLightingPlan.Directional(0, 0, 1, 1, 1, 1, 1) : null;
         var plan = new NativeLightingPlan(SIZE, SIZE, SIGNALS, 0, REACH, 1,
-                NativeLightingStyle.defaults(), null, null, false);
+                NativeLightingStyle.defaults(), sun, null, false).withSunAngularRadius(0);
         try (var renderer = (RtxptRenderer) RtxptRenderers.openNativeLighting(plan)) {
             var lighting = renderer.extension(NativeLightingControl.class).orElseThrow();
             lighting.lightingReconstruction(NativeLightingReconstruction.NONE);
@@ -52,6 +54,11 @@ public final class RtxptOpticalTriangleEmitterNativeSelfTest {
                             .mediumBoundary(MediumBoundary.surface(new Medium(ABSORPTION, IOR))).build())
                     .build(), false);
 
+            if (directionalThin) {
+                fixture.verifyOpticalReconfiguration(List.of());
+                fixture.verifyThinReceiver(true);
+                return;
+            }
             fixture.capture("empty-baseline", List.of()).expectDark();
             fixture.capture("exterior", List.of(EXTERIOR.emitter(false))).expect(EXTERIOR);
             fixture.capture("empty-clears-exterior", List.of()).expectDark();
@@ -73,6 +80,8 @@ public final class RtxptOpticalTriangleEmitterNativeSelfTest {
             fixture.apply(SceneTransaction.builder(3).removeInstance(BLOCKER).build(), false);
             fixture.capture("blocker-removed", List.of(RIGHT.emitter(false))).expect(RIGHT);
             fixture.capture("empty-after-restore", List.of()).expectDark();
+            fixture.verifyOpticalReconfiguration(List.of(RIGHT.emitter(false)));
+            fixture.verifyThinReceiver(false);
             System.out.println("OPTICAL_TRIANGLE_EMITTER_INDIRECT_DIFFUSE PASS output=" + output);
         }
     }
@@ -102,11 +111,95 @@ public final class RtxptOpticalTriangleEmitterNativeSelfTest {
         }
 
         Capture capture(String name, List<OpticalTriangleEmitter> emitters) throws Exception {
-            renderer.submit(RenderFrameRequest.builder(++sequence, SIZE, SIZE, CAMERA)
-                    .minimumSceneRevision(revision).environment(EnvironmentState.neutral())
-                    .opticalTriangleEmitters(emitters).build());
-            access.awaitIdle();
-            try (var lease = lighting.acquireLightingFrame().orElseThrow()) {
+            submit(name, emitters);
+            var normals = output.resolve(name + "-receiver-normal.pfm");
+            renderer.captureNativeLighting(normals, NORMAL_CAPTURE);
+            float[] normal = readPfm(normals);
+            for (int i = 0; i < normal.length; i += 3) {
+                require(Math.abs(normal[i]) <= .001 && Math.abs(normal[i + 1]) <= .001 && Math.abs(normal[i + 2] - 1) <= .001,
+                        name + ": camera must still see the floor at pixel " + i / 3);
+            }
+            return readIndirect(name);
+        }
+
+        void verifyThinReceiver(boolean directional) throws Exception {
+            // At 256x256 the 128x128 guide has a sample on either side of
+            // the center line. Align a strip with the first output row above it.
+            int receiverRow = SIZE / 2;
+            float rowSpan = 2f * (float) CAMERA_Z * CAMERA.tanHalfFovY() / SIZE;
+            float low = rowSpan * .25f, high = rowSpan * .75f;
+            apply(SceneTransaction.builder(4).upsert(MeshAsset.builder(FLOOR,
+                    new float[]{-1.5f,low,0, 1.5f,low,0, 1.5f,high,0, -1.5f,high,0},
+                    new int[]{0,1,2, 0,2,3}, new long[]{FLOOR,FLOOR}).build()).build(), false);
+            if (!directional) {
+                submit("thin-receiver-dark", List.of());
+                readIndirect("thin-receiver-dark").expectDark();
+            }
+            submit("thin-receiver-lit", directional ? List.of() : List.of(LEFT.emitter(false), RIGHT.emitter(false)));
+            var normals = output.resolve("thin-receiver-normal.pfm");
+            renderer.captureNativeLighting(normals, NORMAL_CAPTURE);
+            var normal = readPfm(normals);
+            var rgb = readIndirect("thin-receiver-lit").rgb();
+            int lit = 0;
+            for (int i = 0; i < SIZE * SIZE; i++) {
+                boolean onStrip = i / SIZE == receiverRow;
+                require((normal[3 * i + 2] > .999f) == onStrip, "Unexpected thin receiver coverage at pixel " + i);
+                if (Math.max(rgb[3 * i], Math.max(rgb[3 * i + 1], rgb[3 * i + 2])) > ZERO_TOLERANCE) {
+                    require(onStrip, "Thin receiver leaked light at pixel " + i);
+                    lit++;
+                }
+            }
+            require(lit > 32, "Thin receiver lost its caustic, lit pixels=" + lit);
+            System.out.printf("OPTICAL_THIN_RECEIVER PASS directional=%s litPixels=%d%n", directional, lit);
+        }
+
+        void verifyOpticalReconfiguration(List<OpticalTriangleEmitter> emitters) throws Exception {
+            var original = lighting.nativeLightingPlan();
+            int resized = SIZE / 2;
+            float before = opticalPeak("before-reconfiguration", emitters);
+            lighting.nativeLightingPlan(new NativeLightingPlan(resized, resized, SIGNALS, 0, REACH, 1,
+                    original.style(), original.sun(), null, false).withSunAngularRadius(0));
+            float afterResize = opticalPeak("after-grid-resize", emitters);
+            lighting.nativeLightingPlan(new NativeLightingPlan(resized, resized,
+                    Set.of(NativeLightingPlan.Signal.NORMAL_DISTANCE), 0, REACH, 1,
+                    original.style(), original.sun(), null, false).withSunAngularRadius(0));
+            try (var lease = submitFrame(emitters)) {
+                var frame = lease.frame();
+                require(frame.width() == resized && frame.height() == resized && frame.planes().size() == 1
+                        && frame.planes().getFirst().signal() == NativeLightingPlan.Signal.NORMAL_DISTANCE,
+                        "Disabling indirect lighting retained its output plane");
+            }
+            lighting.nativeLightingPlan(original);
+            float restored = opticalPeak("after-indirect-restored", emitters);
+            require(before > ZERO_TOLERANCE && afterResize > ZERO_TOLERANCE && Math.abs(before - restored) <= ZERO_TOLERANCE,
+                    "Optical flux changed after reconfiguration: " + before + ", " + afterResize + ", " + restored);
+            System.out.printf("OPTICAL_RECONFIGURATION PASS directional=%s grid=%d/%d/%d%n",
+                    original.sun() != null, SIZE, resized, SIZE);
+        }
+
+        private float opticalPeak(String name, List<OpticalTriangleEmitter> emitters) throws Exception {
+            int size = lighting.nativeLightingPlan().width();
+            try (var lease = submitFrame(emitters)) {
+                var frame = lease.frame();
+                require(frame.width() == size && frame.height() == size && frame.planes().stream()
+                        .anyMatch(plane -> plane.signal() == NativeLightingPlan.Signal.INDIRECT_DIFFUSE),
+                        name + ": missing current indirect plane");
+            }
+            var path = output.resolve(name + "-indirect.pfm");
+            renderer.captureNativeLighting(path, INDIRECT_CAPTURE);
+            float peak = 0;
+            for (float value : readPfm(path, size)) peak = Math.max(peak, value);
+            return peak;
+        }
+
+        private Capture readIndirect(String name) throws Exception {
+            var indirect = output.resolve(name + "-indirect.pfm");
+            renderer.captureNativeLighting(indirect, INDIRECT_CAPTURE);
+            return new Capture(name, readPfm(indirect));
+        }
+
+        private void submit(String name, List<OpticalTriangleEmitter> emitters) {
+            try (var lease = submitFrame(emitters)) {
                 var frame = lease.frame();
                 require(frame.sequence() == sequence && frame.sceneRevision() == revision
                         && frame.attributeGeneration() == revision && frame.width() == SIZE && frame.height() == SIZE,
@@ -118,16 +211,14 @@ public final class RtxptOpticalTriangleEmitterNativeSelfTest {
                                         && p.format() == LightingFrameLease.Format.RGBA32_FLOAT),
                         name + ": missing HDR indirect or receiver geometry plane");
             }
-            var indirect = output.resolve(name + "-indirect.pfm");
-            var normals = output.resolve(name + "-receiver-normal.pfm");
-            renderer.captureNativeLighting(indirect, INDIRECT_CAPTURE);
-            renderer.captureNativeLighting(normals, NORMAL_CAPTURE);
-            float[] normal = readPfm(normals);
-            for (int i = 0; i < normal.length; i += 3) {
-                require(Math.abs(normal[i]) <= .001 && Math.abs(normal[i + 1]) <= .001 && Math.abs(normal[i + 2] - 1) <= .001,
-                        name + ": camera must still see the floor at pixel " + i / 3);
-            }
-            return new Capture(name, readPfm(indirect));
+        }
+
+        private LightingFrameLease submitFrame(List<OpticalTriangleEmitter> emitters) {
+            renderer.submit(RenderFrameRequest.builder(++sequence, SIZE, SIZE, CAMERA)
+                    .minimumSceneRevision(revision).environment(EnvironmentState.neutral())
+                    .opticalTriangleEmitters(emitters).build());
+            access.awaitIdle();
+            return lighting.acquireLightingFrame().orElseThrow();
         }
     }
 
@@ -149,9 +240,13 @@ public final class RtxptOpticalTriangleEmitterNativeSelfTest {
     }
 
     private static float[] readPfm(Path path) throws Exception {
+        return readPfm(path, SIZE);
+    }
+
+    private static float[] readPfm(Path path, int size) throws Exception {
         byte[] bytes = Files.readAllBytes(path);
-        byte[] header = ("PF\n" + SIZE + " " + SIZE + "\n-1.0\n").getBytes(StandardCharsets.US_ASCII);
-        float[] values = new float[SIZE * SIZE * 3];
+        byte[] header = ("PF\n" + size + " " + size + "\n-1.0\n").getBytes(StandardCharsets.US_ASCII);
+        float[] values = new float[size * size * 3];
         require(bytes.length == header.length + values.length * Float.BYTES
                 && Arrays.equals(bytes, 0, header.length, header, 0, header.length), "Unexpected PFM: " + path);
         ByteBuffer.wrap(bytes, header.length, bytes.length - header.length)

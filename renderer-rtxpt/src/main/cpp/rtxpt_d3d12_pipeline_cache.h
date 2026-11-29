@@ -206,16 +206,13 @@ private:
         } handles;
         if (BCryptOpenAlgorithmProvider(&handles.algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
             throw std::runtime_error("Cannot open SHA-256 provider for the D3D12 pipeline cache");
-        DWORD objectSize = 0;
         DWORD resultSize = 0;
         DWORD hashSize = 0;
-        if (BCryptGetProperty(handles.algorithm, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objectSize),
-                sizeof(objectSize), &resultSize, 0) < 0
-            || BCryptGetProperty(handles.algorithm, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hashSize),
+        if (BCryptGetProperty(handles.algorithm, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hashSize),
                 sizeof(hashSize), &resultSize, 0) < 0 || hashSize != 32)
             throw std::runtime_error("Cannot query SHA-256 provider for the D3D12 pipeline cache");
-        std::vector<uint8_t> object(objectSize);
-        if (BCryptCreateHash(handles.algorithm, &handles.hash, object.data(), objectSize, nullptr, 0, 0) < 0
+        // Let CNG keep the hash storage alive until BCryptDestroyHash.
+        if (BCryptCreateHash(handles.algorithm, &handles.hash, nullptr, 0, nullptr, 0, 0) < 0
             || BCryptHashData(handles.hash, const_cast<PUCHAR>(bytes), static_cast<ULONG>(size), 0) < 0)
             throw std::runtime_error("Cannot hash the D3D12 pipeline cache");
         uint8_t digest[32]{};

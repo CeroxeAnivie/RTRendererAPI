@@ -51,6 +51,33 @@ float3 RtrOpticalEscapeRadiance(float3 direction)
     return t_DielectricSky.SampleLevel(s_TexturePolicy2,uv,0).rgb;
 }
 
+RtrDielectricInterface RtrTraceInterface(RayDesc ray,RtrOpticalHit hit,float3 geometric,
+    float incidentIor,float transmittedIor,uint path,uint depth)
+{
+    GeometryData geometry=t_Geometry[t_Instances[hit.instance].firstGeometryIndex+hit.geometry];
+    [branch]if(geometry.normalOffset!=0xffffffffu){
+        ByteAddressBuffer indices=t_Buffers[NonUniformResourceIndex(geometry.indexBufferIndex)];
+        ByteAddressBuffer vertices=t_Buffers[NonUniformResourceIndex(geometry.vertexBufferIndex)];
+        uint3 tri=indices.Load3(geometry.indexOffset+hit.primitive*12);
+        float3 bary=float3(1-hit.barycentrics.x-hit.barycentrics.y,hit.barycentrics);
+        float3 normal=Unpack_RGB8_SNORM(vertices.Load(geometry.normalOffset+tri.x*4))*bary.x
+            +Unpack_RGB8_SNORM(vertices.Load(geometry.normalOffset+tri.y*4))*bary.y
+            +Unpack_RGB8_SNORM(vertices.Load(geometry.normalOffset+tri.z*4))*bary.z;
+        normal=RtrNormalize(mul(normal,(float3x3)hit.worldToObject));
+        if(!hit.entering)normal=-normal;
+        if(dot(normal,geometric)>0.70710678f && dot(normal,ray.Direction)<0){
+            RtrDielectricInterface result=RtrDielectricEvaluateInterface(ray.Direction,normal,incidentIor,transmittedIor);
+            // The geometric volume still owns medium transitions and triangle traversal.
+            if(dot(result.reflectedDirection,geometric)>0 && (result.totalInternalReflection
+                || dot(result.transmittedDirection,geometric)<0)){
+                RTR_PROBE(4,uint3(path,depth,2),float4(normal,hit.distance)); // i2=2 marks the optical normal.
+                return result;
+            }
+        }
+    }
+    return RtrDielectricEvaluateInterface(ray.Direction,geometric,incidentIor,transmittedIor);
+}
+
 float3 RtrOpticalTerminal(RayDesc ray,RtrOpticalHit hit,uint path,uint depth)
 {
     RtrReceiver receiver=RtrLoad(hit.instance,hit.geometry,hit.primitive,hit.barycentrics,
@@ -243,7 +270,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
             }
             if(incident.ior!=transmitted.ior){
                 float3 normal=hit.entering?outward:-outward;
-                RtrDielectricInterface scatter=RtrDielectricEvaluateInterface(ray.Direction,normal,incident.ior,transmitted.ior);
+                RtrDielectricInterface scatter=RtrTraceInterface(ray,hit,normal,incident.ior,transmitted.ior,path,depth);
                 float reflectance=scatter.reflectance,transmittance=1.f-reflectance;
                 bool reflect=reflectance>=transmittance;
                 float3 secondary=power*min(reflectance,transmittance);

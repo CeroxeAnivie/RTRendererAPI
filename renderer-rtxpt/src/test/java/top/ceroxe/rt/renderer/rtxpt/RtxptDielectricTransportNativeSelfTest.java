@@ -389,15 +389,14 @@ public final class RtxptDielectricTransportNativeSelfTest {
             fixture.checkLease(2, Set.of(signal));
             fixture.expectDistance("mapped-green", .5 * Math.sqrt(2));
             var green = fixture.read("mapped-green", BRIDGE_RADIANCE);
-            // Central pixel is a first-interface transmission, and the HDR map
-            // is sampled without fallback color or ambient scaling.
-            int center = ((SIZE / 2) * SIZE + SIZE / 2) * 3;
-            int north = center - SIZE / 4 * SIZE * 3, south = center + SIZE / 4 * SIZE * 3;
-            double etaSquared = (double) ABSORPTION_IOR * ABSORPTION_IOR;
-            double transmitted = 1.5 * etaSquared;
+            int centerX = SIZE / 2, centerY = SIZE / 2;
+            int northY = SIZE / 4, southY = 3 * SIZE / 4;
+            int center = (centerY * SIZE + centerX) * 3;
+            int north = (northY * SIZE + centerX) * 3, south = (southY * SIZE + centerX) * 3;
+            double transmitted = 1.5 * slabSkyWeight(centerX, centerY, true);
             near("refracted green", green[center + 1], transmitted, .001);
-            near("+Y samples upper map rows", green[north + 1], 2 * etaSquared, .001);
-            near("-Y samples lower map rows", green[south + 1], .75 * etaSquared, .001);
+            near("+Y samples upper map rows", green[north + 1], 2 * slabSkyWeight(centerX, northY, true), .001);
+            near("-Y samples lower map rows", green[south + 1], .75 * slabSkyWeight(centerX, southY, true), .001);
             near("no incident red", green[center], 0, .0001);
             near("no constant blue", green[center + 2], 0, .0001);
             var relit = mapped.toBuilder().environmentMap(directionalMap(1)).sunIntensity(.25f).build();
@@ -410,11 +409,32 @@ public final class RtxptDielectricTransportNativeSelfTest {
             near("no stale green", blue[center + 1], 0, .0001);
             fixture.submit(5, 1, List.of(SLAB), constant);
             var fallback = fixture.read("mapped-cleared", BRIDGE_RADIANCE);
-            near("restored constant red", fallback[center], constant.skyRed() * etaSquared, .0001);
-            near("restored constant green", fallback[center + 1], constant.skyGreen() * etaSquared, .0001);
-            near("restored constant blue", fallback[center + 2], constant.skyBlue() * etaSquared, .0001);
+            double bothSides = slabSkyWeight(centerX, centerY, false);
+            near("restored constant red", fallback[center], constant.skyRed() * bothSides, .0001);
+            near("restored constant green", fallback[center + 1], constant.skyGreen() * bothSides, .0001);
+            near("restored constant blue", fallback[center + 2], constant.skyBlue() * bothSides, .0001);
         }
         System.out.printf("DIELECTRIC_BRIDGE_ENVIRONMENT_NATIVE PASS frames=5 output=%s%n", output);
+    }
+
+    /** Closed-form reference for an unabsorbing slab viewed from its interior at 45 degrees. */
+    private static double slabSkyWeight(int pixelX, int pixelY, boolean forwardOnly) {
+        double viewScale = Math.tan(Math.toRadians(FOV_DEGREES / 2));
+        double x = (2 * (pixelX + .5) / SIZE - 1) * viewScale;
+        double y = (1 - 2 * (pixelY + .5) / SIZE) * viewScale;
+        double cosIncident = (1 - x) / Math.sqrt(2 * (1 + x * x + y * y));
+        double eta = ABSORPTION_IOR;
+        double cosTransmitted = Math.sqrt(1 - eta * eta * (1 - cosIncident * cosIncident));
+        double perpendicular = (eta * cosIncident - cosTransmitted) / (eta * cosIncident + cosTransmitted);
+        double parallel = (cosIncident - eta * cosTransmitted) / (cosIncident + eta * cosTransmitted);
+        double reflectance = (perpendicular * perpendicular + parallel * parallel) / 2;
+        double r2 = reflectance * reflectance;
+        // These fixture rays retain paths with up to three internal reflections at the
+        // bridge's 1/512 cutoff. Even reflection counts escape into the lit map sector.
+        require(r2 * reflectance >= 1.0 / 512 && r2 * r2 < 1.0 / 512,
+                "Environment fixture moved outside its expected reflection budget");
+        double exitPower = forwardOnly ? (1 - reflectance) * (1 + r2) : 1 - r2 * r2;
+        return exitPower * eta * eta;
     }
 
     private static final class BridgeFixture {

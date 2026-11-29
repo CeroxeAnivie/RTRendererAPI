@@ -63,8 +63,8 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
     RtxptRenderer(RendererConfig config,boolean externalPresentation,boolean officialOnly,Path runtimeCacheRoot){
         this.externalPresentation=externalPresentation;
         this.officialOnly=officialOnly;
-        this.runtimeCacheRoot=runtimeCacheRoot;
-        runtimeBin=RtxptRuntime.binDirectory(runtimeCacheRoot);
+        this.runtimeCacheRoot=RtxptRuntimeBundle.cacheRoot(runtimeCacheRoot);
+        runtimeBin=RtxptRuntime.binDirectory(this.runtimeCacheRoot);
         if(officialOnly)RtxptOptions.requireOfficial(config);
         resources=config.resources();
         featureProfile=RtxptOptions.profile(config);
@@ -162,7 +162,7 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
         try{
             if(first){
                 sessionRequiresStreamline=nativeLightingPlan==null||lightingReconstruction==NativeLightingReconstruction.DLSS_RR;
-                handle=RtxptNative.createSession(runtimeBin.toString(),runtimeCacheRoot==null?null:runtimeCacheRoot.toAbsolutePath().normalize().toString(),nativeScene==null?null:nativeScene.toString(),nativeWidth,nativeHeight,externalPresentation,sessionRequiresStreamline,options.arguments());
+                handle=RtxptNative.createSession(runtimeBin.toString(),runtimeCacheRoot.toString(),nativeScene==null?null:nativeScene.toString(),nativeWidth,nativeHeight,externalPresentation,sessionRequiresStreamline,options.arguments());
                 if(officialOnly)RtxptNative.officialMode(handle);
                 RtxptNative.diagnosticLevel(handle,recorder.level().ordinal());
                 RtxptNative.presentation(handle,options.maxBounces(),options.diffuseBounces(),options.reflex(),options.generatedFrames());
