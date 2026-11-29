@@ -97,6 +97,7 @@ struct RtrDeferredOpticalRay {
     float3 power;
     RtrDielectricStack stack;
     uint depth;
+    uint3 previousBoundary;
 #if RTR_DIELECTRIC_PROBE
     uint path;
 #endif
@@ -185,7 +186,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
                 RTR_PROBE(4,uint3(path,depth,hit.entering),float4(outward,hit.distance));
                 RtrOpticalHit contact;
                 // An outside primary ray already checked the contact in its front-receiver query.
-                if(!RtrOpticalGather(ray,hit,(immersed||depth>0)?RtrReceiverRole:0,event,contact)){
+                if(!RtrOpticalGather(ray,hit,(immersed||depth>0)?RtrReceiverRole:0,event,contact,immersed)){
                     RTR_PROBE(14,uint3(path,depth,5),float4(power,stack.count));
                     break;
                 }
@@ -227,13 +228,15 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
             RtrDielectricMedium transmitted=RtrDielectricActiveMedium(crossed);
             RTR_PROBE(5,uint3(path,event.entryCount,event.exitCount),float4(incident.ior,transmitted.ior,stack.count,crossed.count));
             ray.Origin+=hit.distance*ray.Direction;
+            ray.TMin=RtrOpticalContinuationMin;
+            uint3 previousBoundary=uint3(hit.instance,hit.geometry,hit.primitive);
             ++depth;
             if(firstDistance==0){
                 straightDistance+=hit.distance;
                 // An identical medium across a section seam doesn't create a visible interface.
                 if(incident.ior==transmitted.ior&&all(incident.absorption==transmitted.absorption)){
                     stack=crossed;
-                    hasHit=RtrFindOpticalHit(ray,RtrReceiverRole|RtrMediumRole,hit);
+                    hasHit=RtrFindOpticalHit(ray,RtrReceiverRole|RtrMediumRole,hit,previousBoundary);
                     continue;
                 }
                 firstDistance=straightDistance;
@@ -267,6 +270,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
                     if(reflect)next.stack=crossed;
                     else next.stack=stack;
                     next.depth=depth;
+                    next.previousBoundary=previousBoundary;
 #if RTR_DIELECTRIC_PROBE
                     next.path=nextPath++;
                     deferredPath=next.path;
@@ -278,7 +282,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
                 RTR_PROBE(9,uint3(path,deferredPath,reflect),float4(power,depth));
                 if(!reflect)stack=crossed;
             }else stack=crossed;
-            hasHit=RtrFindOpticalHit(ray,RtrReceiverRole|RtrMediumRole,hit);
+            hasHit=RtrFindOpticalHit(ray,RtrReceiverRole|RtrMediumRole,hit,previousBoundary);
         }
         if(deferredCount==0||work>=RtrWorkLimit)break;
         RtrDeferredOpticalRay next=deferred[--deferredCount];
@@ -288,7 +292,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
         path=next.path;
         RTR_PROBE(15,uint3(path,depth,stack.count),float4(power,0));
 #endif
-        hasHit=RtrFindOpticalHit(ray,RtrReceiverRole|RtrMediumRole,hit);
+        hasHit=RtrFindOpticalHit(ray,RtrReceiverRole|RtrMediumRole,hit,next.previousBoundary);
     }
     if(work>=RtrWorkLimit||depth>=RtrPathLimit){
         RTR_PROBE(14,uint3(path,depth,8),float4(power,work));
@@ -318,6 +322,7 @@ uint RtrMetadataTexels(){return (g.grid.x*g.grid.y+3)/4;}
 #if RTR_DIELECTRIC_PASS == 2
 Texture2D<float4> t_CoarseDielectric : register(t17);
 RWByteAddressBuffer u_RefinementJobs : register(u18);
+RWByteAddressBuffer u_RefinementDispatch : register(u19);
 
 float3 RtrEdgeMetric(float3 radiance){return sqrt(max(radiance,0)/(1+max(radiance,0)));}
 bool RtrNeedsRefinement(uint2 cell,float4 center){
@@ -339,20 +344,31 @@ bool RtrNeedsRefinement(uint2 cell,float4 center){
 [numthreads(64,1,1)]
 void main(uint2 thread:SV_DispatchThreadID){
     uint header=thread.x+thread.y*65536u;
-    if(header>=RtrMetadataTexels())return;
-    float4 pointers=0;
-    [unroll]for(uint lane=0;lane<4;++lane){
-        uint index=header*4+lane;
-        if(index>=g.grid.x*g.grid.y)break;
-        uint2 cell=RtrAtlasPosition(index);
-        if(!RtrNeedsRefinement(cell,t_CoarseDielectric.Load(int3(cell,0))))continue;
-        uint job;
-        u_RefinementJobs.InterlockedAdd(0,1,job);
-        if(job>=g.opticalViewport.z)continue;
-        u_RefinementJobs.Store(4*(job+1),index);
-        pointers[lane]=float(job+1);
+    uint lastJob=0;
+    if(header<RtrMetadataTexels()){
+        float4 pointers=0;
+        [unroll]for(uint lane=0;lane<4;++lane){
+            uint index=header*4+lane;
+            if(index>=g.grid.x*g.grid.y)break;
+            uint2 cell=RtrAtlasPosition(index);
+            if(!RtrNeedsRefinement(cell,t_CoarseDielectric.Load(int3(cell,0))))continue;
+            uint job;
+            u_RefinementJobs.InterlockedAdd(0,1,job);
+            if(job>=g.opticalViewport.z)continue;
+            lastJob=job+1;
+            u_RefinementJobs.Store(4*lastJob,index);
+            pointers[lane]=float(lastJob);
+        }
+        u_Refinement[RtrAtlasPosition(header)]=pointers;
     }
-    u_Refinement[RtrAtlasPosition(header)]=pointers;
+    // Every accepted job has a dense index. Publish only the largest extent
+    // per wave; zero accepted jobs leave the indirect dispatch empty.
+    uint count=WaveActiveMax(lastJob);
+    if(WaveIsFirstLane()&&count!=0){
+        uint2 stride=RtrRefinementStride();
+        uint unused;
+        u_RefinementDispatch.InterlockedMax(0,(count*stride.x*stride.y+63)/64,unused);
+    }
 }
 #else
 ByteAddressBuffer t_RefinementJobs : register(t16);
