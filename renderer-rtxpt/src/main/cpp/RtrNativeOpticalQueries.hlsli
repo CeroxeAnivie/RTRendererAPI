@@ -8,6 +8,10 @@
 static const uint RtrMediumRole = 32u;
 static const uint RtrReceiverRole = 1u;
 static const uint RtrOpticalBlockerRole = 2u;
+// Secondary optical rays start on a closed interface. Preserve nearby receivers
+// and reject the generating triangle in the query instead of using the GI bias.
+static const float RtrOpticalContinuationMin = 2e-5f;
+static const uint RtrNoPreviousBoundary = 0xffffffffu;
 
 struct RtrOpticalHit {
     uint instance, geometry, primitive, surface;
@@ -37,14 +41,18 @@ bool RtrOpticalAcceptTerminal(uint instance,uint geometry,uint primitive,float2 
     return opaque||!any(transmission>0);
 }
 
-bool RtrFindOpticalHit(RayDesc ray,uint roles,out RtrOpticalHit hit)
+bool RtrFindOpticalHit(RayDesc ray,uint roles,out RtrOpticalHit hit,
+    uint3 previousBoundary=uint3(RtrNoPreviousBoundary,0,0))
 {
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(t_Scene,RAY_FLAG_NONE,RtrQueryMask(roles),ray);
     while(q.Proceed()){
         uint instance=q.CandidateInstanceIndex();
         uint instanceRoles=uint(t_InstanceAttributes[instance].rolesVisibility.x);
-        if((instanceRoles&roles&RtrMediumRole)!=0 ||
+        if((instanceRoles&roles&RtrMediumRole)!=0){
+            if(instance!=previousBoundary.x||q.CandidateGeometryIndex()!=previousBoundary.y||
+                q.CandidatePrimitiveIndex()!=previousBoundary.z)q.CommitNonOpaqueTriangleHit();
+        }else if(
             RtrOpticalAcceptTerminal(instance,q.CandidateGeometryIndex(),q.CandidatePrimitiveIndex(),
                 q.CandidateTriangleBarycentrics(),q.CandidateTriangleFrontFace(),roles))
             q.CommitNonOpaqueTriangleHit();
@@ -112,18 +120,27 @@ float RtrOpticalContactTolerance(float distance)
 // contact takes precedence: transport ends in the incident medium rather than
 // crossing a topology-only cap into a zero-thickness gap behind the receiver.
 bool RtrOpticalGather(RayDesc ray,RtrOpticalHit hit,uint terminalRoles,
-    out RtrOpticalEvent event,out RtrOpticalHit contact)
+    out RtrOpticalEvent event,out RtrOpticalHit contact,bool preserveRayOrigin=false)
 {
     event=(RtrOpticalEvent)0;
     contact=(RtrOpticalHit)0;
     if(hit.entering)event.entries[event.entryCount++]=uint2(hit.surface,hit.instance);
     else event.exits[event.exitCount++]=uint2(hit.surface,hit.instance);
-    // Keep the contact probe close to its origin. A narrow [TMin,TMax]
-    // around a distant hit can lose its opposing cap after instance transforms.
     float tolerance=RtrOpticalContactTolerance(hit.distance);
     float start=max(ray.TMin,hit.distance-tolerance);
-    ray.Origin+=start*ray.Direction;
-    ray.TMin=0;ray.TMax=min(ray.TMax,hit.distance+tolerance)-start;
+    ray.TMax=min(ray.TMax,hit.distance+tolerance);
+    float originShift=0;
+    if(preserveRayOrigin){
+        // Keep the same object-space ray as the primary query. Rebasing can
+        // round the origin onto (or past) the coincident boundary at large
+        // world coordinates, losing the other side of a closed volume seam.
+        ray.TMin=start;
+    }else{
+        // Long light rays use a short local interval for instance transforms.
+        originShift=start;
+        ray.Origin+=originShift*ray.Direction;
+        ray.TMin=0;ray.TMax-=originShift;
+    }
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(t_Scene,RAY_FLAG_NONE,RtrQueryMask(RtrMediumRole|terminalRoles),ray);
     bool valid=true;
@@ -146,7 +163,7 @@ bool RtrOpticalGather(RayDesc ray,RtrOpticalHit hit,uint terminalRoles,
     }
     if(q.CommittedStatus()!=COMMITTED_TRIANGLE_HIT)return valid;
     contact.instance=q.CommittedInstanceIndex();contact.geometry=q.CommittedGeometryIndex();contact.primitive=q.CommittedPrimitiveIndex();
-    contact.distance=start+q.CommittedRayT();contact.barycentrics=q.CommittedTriangleBarycentrics();
+    contact.distance=originShift+q.CommittedRayT();contact.barycentrics=q.CommittedTriangleBarycentrics();
     contact.worldToObject=q.CommittedWorldToObject3x4();
     if((terminalRoles&RtrOpticalBlockerRole)!=0)
         contact.blocked=!RtrAcceptCandidate(contact.instance,contact.geometry,contact.primitive,contact.barycentrics,q.CommittedTriangleFrontFace(),RtrReceiverRole);

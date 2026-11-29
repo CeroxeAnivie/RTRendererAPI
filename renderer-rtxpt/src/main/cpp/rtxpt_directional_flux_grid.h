@@ -4,6 +4,22 @@
 namespace rtr::optical {
 struct DirectionalFluxGrid { uint32_t width,height; };
 
+// Broad footprints are stored in successively quarter-sized grids. Pack
+// their rows in the same texture; the guide for each level is independent.
+constexpr uint32_t DirectionalFluxLevelStride=4;
+constexpr uint32_t DirectionalFluxNextExtent(uint32_t size){return 1+(size-1)/DirectionalFluxLevelStride;}
+constexpr bool DirectionalFluxPackColumns(DirectionalFluxGrid grid){return grid.height>grid.width;}
+constexpr DirectionalFluxGrid DirectionalFluxPyramidExtent(DirectionalFluxGrid grid){
+    const bool columns=DirectionalFluxPackColumns(grid);
+    uint32_t length=columns?grid.width:grid.height;
+    auto level=grid;
+    while(level.width>1||level.height>1){
+        level={DirectionalFluxNextExtent(level.width),DirectionalFluxNextExtent(level.height)};
+        length+=columns?level.width:level.height;
+    }
+    return columns?DirectionalFluxGrid{length,grid.height}:DirectionalFluxGrid{grid.width,length};
+}
+
 // Keep reconstruction tied to the emission budget, not to display resolution.
 // Pick the smallest common divisor that fits; the shader maps both grids over
 // the same NDC extent, including when an axis is not divisible by the divisor.

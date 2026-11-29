@@ -50,6 +50,31 @@ static void checkUniformBeam(DirectionalFluxGrid grid){
     require(*std::max_element(energy.begin(),energy.end())/binArea<4.,"uniform beam produces single-bin spikes");
 }
 
+static void checkBroadBeam(DirectionalFluxGrid finest,float fineAreaRatio){
+    constexpr float center=.5f;
+    float half=RtrFluxFootprintHalfWidth(fineAreaRatio,1.f);
+    auto level=finest;
+    const float fineBins=float(finest.width)*finest.height;
+    while(half>1.5f&&(level.width>1||level.height>1)){
+        level={rtr::optical::DirectionalFluxNextExtent(level.width),rtr::optical::DirectionalFluxNextExtent(level.height)};
+        half=RtrFluxFootprintHalfWidth(fineAreaRatio,fineBins/(float(level.width)*level.height));
+    }
+    const float x=center*level.width,y=center*level.height;
+    float fraction=0,peakDensity=0;
+    unsigned taps=0;
+    for(int j=std::max(0,int(floor(y-half)));j<std::min(int(level.height),int(ceil(y+half)));++j)
+        for(int i=std::max(0,int(floor(x-half)));i<std::min(int(level.width),int(ceil(x+half)));++i){
+            const float weight=(RtrFluxPixelWeight(i,x,half)/(2.f*half))*(RtrFluxPixelWeight(j,y,half)/(2.f*half));
+            fraction+=weight;
+            peakDensity=std::max(peakDensity,weight*fineAreaRatio*(float(level.width)*level.height)/fineBins);
+            ++taps;
+        }
+    const float visible=(std::min(2.f*half,float(level.width))*std::min(2.f*half,float(level.height)))/(4.f*half*half);
+    require(taps<=16,"broad beam exceeded the bounded footprint work");
+    require(abs(fraction-visible)<1e-6f,"broad beam lost energy inside the viewport");
+    require(peakDensity<=1.000001f,"broad beam amplified irradiance by squeezing energy into fewer bins");
+}
+
 int main(){
     constexpr auto full=BoundedDirectionalFluxGrid(2560,1494,Budget);
     constexpr auto third=BoundedDirectionalFluxGrid(854,498,Budget);
@@ -57,6 +82,9 @@ int main(){
     static_assert(BoundedDirectionalFluxGrid(79,17,Budget).width==79);
     constexpr auto irradiance=rtr::optical::DirectionalIrradianceGrid(854,498,65536);
     static_assert(irradiance.width==143&&irradiance.height==83);
+    constexpr auto packed=rtr::optical::DirectionalFluxPyramidExtent(irradiance);
+    static_assert(packed.width==143&&packed.height==113);
+    static_assert(rtr::optical::DirectionalFluxPyramidExtent({1,16384}).height==16384);
     static_assert(rtr::optical::DirectionalIrradianceGrid(64,32,65536).width==64);
     static_assert(rtr::optical::DirectionalIrradianceGrid(1,1,1).width==1);
     for(const auto size:{DirectionalFluxGrid{3840,2160},{7680,4320},{4320,7680},{1,UINT32_MAX}}){
@@ -68,5 +96,6 @@ int main(){
     require(!RtrFluxMatchesPlane(-1.f,0.f,.003f),"back face accepted");
     checkUniformBeam(full);
     checkUniformBeam(irradiance);
+    for(float ratio:{10.f,64.f,256.f,10000.f,1000000.f})checkBroadBeam(irradiance,ratio);
     std::puts("directional flux grid: bounded, flux conserving, plane checked");
 }

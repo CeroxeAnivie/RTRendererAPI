@@ -3,7 +3,7 @@
 
 float RtrFluxFootprintHalfWidth(float emissionArea,float projectedReceiverArea)
 {
-    return projectedReceiverArea>0.f?min(1.5f,max(.5f,.5f*sqrt(emissionArea/projectedReceiverArea))):.5f;
+    return projectedReceiverArea>0.f?max(.5f,.5f*sqrt(emissionArea/projectedReceiverArea)):0.f;
 }
 
 // Overlap of a unit pixel interval and the footprint. Divide the product of

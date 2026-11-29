@@ -29,7 +29,7 @@ public:
     static constexpr uint32_t DielectricMask=1u<<DielectricSignal,LegacySignalMask=DielectricMask-1;
     static constexpr uint32_t RefinementMask=DielectricMask<<1;
     static constexpr uint32_t DielectricUav=15,DielectricSkySrv=15,DielectricSkyFlag=1u<<7;
-    static constexpr uint32_t RefinementUav=17,CoarseDielectricSrv=17,RefinementJobsUav=18,RefinementJobsSrv=16;
+    static constexpr uint32_t RefinementUav=17,CoarseDielectricSrv=17,RefinementJobsUav=18,RefinementJobsSrv=16,RefinementDispatchUav=19;
     struct alignas(16) Constants {std::array<float,96> words{};std::array<uint32_t,4> cameraSlots{},opticalViewport{};};
     std::optional<std::vector<std::string>> cameraVolumes;
     struct InstanceAttributes {float4 rolesVisibility={23,1,0,0};float4 baseline={1,1,0,0};std::array<float4,3> explicitPrevious{};float4 surfaceVisibility={1,0,0,0};};
@@ -112,7 +112,7 @@ public:
     nvrhi::ComputePipelineHandle penumbraPipeline;
     nvrhi::TextureHandle dielectricRadiance;
     nvrhi::TextureHandle dielectricRefinement;
-    nvrhi::BufferHandle dielectricRefinementJobs;
+    nvrhi::BufferHandle dielectricRefinementJobs,dielectricRefinementDispatch;
     uint32_t refinementCapacity=0;
     nvrhi::TextureHandle dielectricSky;
     std::vector<float> pendingDielectricSky;
@@ -725,6 +725,14 @@ public:
             if(dielectricRefinementJobs)Retire(device,{dielectricRefinementJobs});
             dielectricRefinementJobs=std::move(next);refinementCapacity=constants.opticalViewport[2];
         }
+        if(dielectricRefinement&&!dielectricRefinementDispatch){
+            nvrhi::BufferDesc desc;desc.byteSize=sizeof(nvrhi::DispatchIndirectArguments);
+            desc.canHaveUAVs=true;desc.canHaveRawViews=true;desc.isDrawIndirectArgs=true;
+            desc.initialState=nvrhi::ResourceStates::IndirectArgument;desc.keepInitialState=true;
+            desc.debugName="Dielectric refinement indirect dispatch";
+            dielectricRefinementDispatch=device->createBuffer(desc);
+            if(!dielectricRefinementDispatch)throw std::runtime_error("Could not allocate dielectric refinement dispatch arguments");
+        }
         if(extentChanged||mask!=integers[42])retainedSignals=false;
         width=integers[40];height=integers[41];mask=integers[42];
         if(directionalFlux.bins&&(extentChanged||!indirect||!mediumTraversalCount)){
@@ -760,7 +768,8 @@ public:
         if(dielectricRefinement&&!dielectricRefinePipeline){
             nvrhi::BindingLayoutDesc classify;classify.visibility=nvrhi::ShaderType::Compute;
             classify.bindings={nvrhi::BindingLayoutItem::ConstantBuffer(0),nvrhi::BindingLayoutItem::Texture_SRV(CoarseDielectricSrv),
-                nvrhi::BindingLayoutItem::Texture_UAV(RefinementUav),nvrhi::BindingLayoutItem::RawBuffer_UAV(RefinementJobsUav)};
+                nvrhi::BindingLayoutItem::Texture_UAV(RefinementUav),nvrhi::BindingLayoutItem::RawBuffer_UAV(RefinementJobsUav),
+                nvrhi::BindingLayoutItem::RawBuffer_UAV(RefinementDispatchUav)};
             auto classifyLayout=device->createBindingLayout(classify);
             auto refine=*dielectricLayout->getDesc();
             refine.bindings.erase(std::remove_if(refine.bindings.begin(),refine.bindings.end(),[](const auto& item){
@@ -1417,7 +1426,8 @@ public:
                 classify.bindings={nvrhi::BindingSetItem::ConstantBuffer(0,constantBuffer),
                     nvrhi::BindingSetItem::Texture_SRV(CoarseDielectricSrv,dielectricRadiance),
                     nvrhi::BindingSetItem::Texture_UAV(RefinementUav,dielectricRefinement),
-                    nvrhi::BindingSetItem::RawBuffer_UAV(RefinementJobsUav,dielectricRefinementJobs)};
+                    nvrhi::BindingSetItem::RawBuffer_UAV(RefinementJobsUav,dielectricRefinementJobs),
+                    nvrhi::BindingSetItem::RawBuffer_UAV(RefinementDispatchUav,dielectricRefinementDispatch)};
                 classifyBinding=dielectricClassifyBindings.Get(device,classify,dielectricClassifyLayout);
                 auto refine=bindings;
                 refine.bindings.push_back(nvrhi::BindingSetItem::Texture_SRV(DielectricSkySrv,mappedSky?dielectricSky.Get():fallbackSky));
@@ -1448,16 +1458,18 @@ public:
             if(probeFrame)dielectricProbe.End(command);
             if(refineBinding){
                 const auto refineScope=RtrGpuProfile::Begin(command,"DielectricRefinement",-1);
-                command->clearBufferUInt(dielectricRefinementJobs,0);
+                constexpr uint32_t emptyQueue=0;
+                constexpr nvrhi::DispatchIndirectArguments emptyDispatch{0,1,1};
+                command->writeBuffer(dielectricRefinementJobs,&emptyQueue,sizeof(emptyQueue));
+                command->writeBuffer(dielectricRefinementDispatch,&emptyDispatch,sizeof(emptyDispatch));
                 const uint32_t headers=(width*height+3)/4;
-                const uint32_t strideX=(constants.opticalViewport[0]+width-1)/width;
-                const uint32_t strideY=(constants.opticalViewport[1]+height-1)/height;
                 nvrhi::ComputeState classify;classify.pipeline=dielectricClassifyPipeline;classify.bindings={classifyBinding};
                 command->setComputeState(classify);
                 command->dispatch(std::min((headers+63)/64,1024u),(headers+65535)/65536);
                 state.pipeline=dielectricRefinePipeline;state.bindings={refineBinding,scene->GetDescriptorTable()};
+                state.indirectParams=dielectricRefinementDispatch;
                 command->setComputeState(state);
-                command->dispatch((constants.opticalViewport[2]*strideX*strideY+63)/64);
+                command->dispatchIndirect(0);
                 RtrGpuProfile::End(command,refineScope);
             }
         };

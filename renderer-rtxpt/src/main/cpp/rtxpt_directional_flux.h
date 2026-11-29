@@ -15,12 +15,12 @@ class RtrDirectionalFlux {
         dm::float4 scale,inverseScale;
         std::array<Job,2> jobs{};
         std::array<uint32_t,4> finite{}; // source count, sample grid width
-        std::array<uint32_t,4> grid{}; // bin extent, receiver-guide phase
+        std::array<uint32_t,4> grid{}; // finest bin extent, resolve phase, column packing
     };
     static_assert(sizeof(Job)==96&&sizeof(Parameters)==320);
     static constexpr uint32_t BinSlot=16,EmitterSlot=16,ConstantSlot=1,IndirectSlot=1,SampleBudget=65536,MaxAxis=512;
     static constexpr uint32_t FluxSlices=3,GuideSlices=11;
-    enum Pass : size_t { Directional,Finite,ReceiverGuide,PassCount };
+    enum Pass : size_t { Directional,Finite,ReceiverGuide,MergeLevels,PassCount };
     nvrhi::BindingLayoutHandle layout;
     nvrhi::ComputePipelineHandle deposit,resolve;
     std::array<nvrhi::BufferHandle,PassCount> constants;
@@ -141,8 +141,8 @@ public:
         if(!count)return;
         const auto grid=finite?rtr::optical::DirectionalFluxGrid{width,height}:
             rtr::optical::DirectionalIrradianceGrid(width,height,SampleBudget);
-        const bool reconstruct=grid.width!=width||grid.height!=height;
-        params.grid={grid.width,grid.height,0,0};
+        const auto packed=finite?grid:rtr::optical::DirectionalFluxPyramidExtent(grid);
+        params.grid={grid.width,grid.height,0,!finite&&rtr::optical::DirectionalFluxPackColumns(grid)};
         dm::float4x4 inverseClip,cameraToWorld;
         std::memcpy(&inverseClip,words,64);std::memcpy(&cameraToWorld,words+16,64);
         params.worldToClip=dm::inverse(cameraToWorld*inverseClip);
@@ -157,10 +157,10 @@ public:
         // Only directional flux uses the bounded irradiance grid. Finite
         // sources retain their independent receiver-bin extent and lifetime.
         auto& passBins=finite?bins:directionalBins;
-        const uint32_t slices=reconstruct?GuideSlices:FluxSlices;
-        if(!passBins||passBins->getDesc().width!=grid.width||passBins->getDesc().height!=grid.height||passBins->getDesc().arraySize!=slices){
+        const uint32_t slices=finite?FluxSlices:GuideSlices;
+        if(!passBins||passBins->getDesc().width!=packed.width||passBins->getDesc().height!=packed.height||passBins->getDesc().arraySize!=slices){
             auto desc=nvrhi::TextureDesc().setDimension(nvrhi::TextureDimension::Texture2DArray).setArraySize(slices)
-                .setWidth(grid.width).setHeight(grid.height).setFormat(nvrhi::Format::R32_UINT).setIsUAV(true)
+                .setWidth(packed.width).setHeight(packed.height).setFormat(nvrhi::Format::R32_UINT).setIsUAV(true)
                 .setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true);
             desc.debugName=finite?"Finite optical flux bins":"Directional optical flux bins";
             passBins=device->createTexture(desc);
@@ -189,14 +189,14 @@ public:
         const auto scope=RtrGpuProfile::Begin(command,finite?"FiniteOpticalFlux":"DirectionalOpticalFlux",-1);
         command->writeBuffer(constants[pass],&params,sizeof(params));
         command->clearTextureUInt(passBins,nvrhi::TextureSubresourceSet(0,1,0,FluxSlices),0);
-        if(reconstruct){
+        if(!finite){
             params.grid[2]=1;
             command->writeBuffer(constants[ReceiverGuide],&params,sizeof(params));
             desc.bindings[constantIndex]=nvrhi::BindingSetItem::ConstantBuffer(ConstantSlot,constants[ReceiverGuide]);
             auto guide=bindings[ReceiverGuide].Get(device,desc,layout);
             nvrhi::ComputeState state;state.pipeline=resolve;state.bindings={guide,sceneTable};
             command->setTextureState(passBins,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
-            command->setComputeState(state);command->dispatch((grid.width+7)/8,(grid.height+7)/8);
+            command->setComputeState(state);command->dispatch((packed.width+7)/8,(packed.height+7)/8);
         }
         nvrhi::ComputeState state;state.pipeline=deposit;state.bindings={set,sceneTable};
         command->setTextureState(passBins,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
@@ -204,6 +204,17 @@ public:
         // The two passes share a binding set, but the resolve reads other
         // workgroups' atomic writes. Order the bins even when bindings are cached.
         command->setTextureState(passBins,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
+        if(!finite){
+            // Merge at bin resolution so the output pixels do not sample
+            // the entire pyramid, and only illuminated receivers need a ray.
+            params.grid[2]=2;
+            command->writeBuffer(constants[MergeLevels],&params,sizeof(params));
+            desc.bindings[constantIndex]=nvrhi::BindingSetItem::ConstantBuffer(ConstantSlot,constants[MergeLevels]);
+            auto merge=bindings[MergeLevels].Get(device,desc,layout);
+            nvrhi::ComputeState mergeState;mergeState.pipeline=resolve;mergeState.bindings={merge,sceneTable};
+            command->setComputeState(mergeState);command->dispatch((grid.width+7)/8,(grid.height+7)/8);
+            command->setTextureState(passBins,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
+        }
         if(finite)command->setTextureState(finiteOutput,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
         state.pipeline=resolve;command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
         RtrGpuProfile::End(command,scope);
