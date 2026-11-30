@@ -11,6 +11,7 @@ import java.util.List;
  * Half-float lighting is clamped to [0,65504]; nonfinite extension output becomes
  * neutral gain or zero indirect. NORMAL_DISTANCE uses RGBA32_FLOAT, with world
  * normal in xyz and ray distance in w. Identity is only valid when its w is 1.
+ * Interpret INDIRECT_DIFFUSE using the packet's {@link Frame#diffuseOutput()}.
  * DIELECTRIC_RADIANCE is RGBA32_FLOAT regardless of the frame encoding. Its
  * Positive alpha is the first dielectric interface's camera-ray distance in
  * world units; RGB is then scene-linear radiance. Negative alpha encodes the
@@ -35,9 +36,15 @@ public interface LightingFrameLease extends AutoCloseable {
     record Plane(NativeLightingPlan.Signal signal,Format format,long allocationBytes,long memoryHandle) { }
     record Frame(long generation,long sequence,long sceneRevision,long adapterLuid,int width,int height,
             long fenceHandle,long readyValue,long completionValue,long attributeGeneration,FrameClock clock,List<Plane> planes,
-            NativeLightingPlan.Encoding encoding,float maximumGi) {
-        public Frame {planes=List.copyOf(planes);java.util.Objects.requireNonNull(encoding);
+            NativeLightingPlan.Encoding encoding,float maximumGi,NativeLightingPlan.DiffuseOutput diffuseOutput) {
+        public Frame {planes=List.copyOf(planes);java.util.Objects.requireNonNull(encoding);java.util.Objects.requireNonNull(diffuseOutput);
             if(!Float.isFinite(maximumGi)||maximumGi<=0)throw new IllegalArgumentException("Invalid compact GI decode scale");}
+        public Frame(long generation,long sequence,long sceneRevision,long adapterLuid,int width,int height,
+                long fenceHandle,long readyValue,long completionValue,long attributeGeneration,FrameClock clock,List<Plane> planes,
+                NativeLightingPlan.Encoding encoding,float maximumGi){
+            this(generation,sequence,sceneRevision,adapterLuid,width,height,fenceHandle,readyValue,completionValue,
+                attributeGeneration,clock,planes,encoding,maximumGi,NativeLightingPlan.DiffuseOutput.MATERIAL_APPLIED);
+        }
         public Frame(long generation,long sequence,long sceneRevision,long adapterLuid,int width,int height,
                 long fenceHandle,long readyValue,long completionValue,long attributeGeneration,FrameClock clock,List<Plane> planes){
             this(generation,sequence,sceneRevision,adapterLuid,width,height,fenceHandle,readyValue,completionValue,attributeGeneration,

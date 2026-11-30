@@ -240,7 +240,7 @@ final class RtxptMemoryResources {
             w.i(switch(m.pathDecomposition()){case EXCLUDED,AUTOMATIC->-1;case TRANSMISSION->0;case REFLECTION->1;});
             w.i(switch(m.motionVectorBlocking()){case OFF->0;case AUTO_LOW->1;case AUTO_HIGH->2;case FULL->3;});
             w.l(m.baseColorTextureId());w.l(m.normalTextureId());w.l(m.metallicRoughnessTextureId());w.l(m.emissiveTextureId());
-            w.i(v.boundary()==null?0:1);if(v.boundary()!=null){var b=v.boundary();w.f(b.medium().absorption().red());w.f(b.medium().absorption().green());w.f(b.medium().absorption().blue());w.i(b.priority());}}
+            w.i(v.boundary()==null?0:m.mediumContinuation()?2:1);if(v.boundary()!=null){var b=v.boundary();w.f(b.medium().absorption().red());w.f(b.medium().absorption().green());w.f(b.medium().absorption().blue());w.i(b.priority());}}
         w.i(meshes.size());for(int meshIndex=0;meshIndex<meshes.size();meshIndex++){
             var g=meshes.get(meshIndex);w.s(g.name);
             boolean transferred=transferIndices!=null&&transferIndices[meshIndex]>=0;

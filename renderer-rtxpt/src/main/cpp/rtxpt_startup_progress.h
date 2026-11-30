@@ -17,6 +17,7 @@ struct Snapshot {
     uint64_t cacheHits = 0;
     uint64_t cacheMisses = 0;
     std::string terminalState = "not-started";
+    uint64_t sessionGeneration = 0;
 };
 
 namespace detail {
@@ -25,9 +26,11 @@ struct Tracker {
     std::chrono::steady_clock::time_point started{};
     std::string stage = "not-started";
     std::string activePso;
+    std::string namedPso;
     uint64_t cacheHits = 0;
     uint64_t cacheMisses = 0;
     State state = State::NotStarted;
+    uint64_t sessionGeneration = 0;
 };
 
 inline Tracker& tracker() {
@@ -52,10 +55,28 @@ inline void beginSession() {
     value.started = std::chrono::steady_clock::now();
     value.stage = "starting";
     value.activePso.clear();
+    value.namedPso.clear();
     value.cacheHits = 0;
     value.cacheMisses = 0;
     value.state = State::Running;
+    ++value.sessionGeneration;
 }
+
+class NamedPso final {
+public:
+    explicit NamedPso(std::string_view name) {
+        auto& value = detail::tracker();
+        std::lock_guard lock(value.mutex);
+        value.namedPso.assign(name);
+    }
+    ~NamedPso() {
+        auto& value = detail::tracker();
+        std::lock_guard lock(value.mutex);
+        value.namedPso.clear();
+    }
+    NamedPso(const NamedPso&) = delete;
+    NamedPso& operator=(const NamedPso&) = delete;
+};
 
 inline void setStage(std::string_view stage) {
     auto& value = detail::tracker();
@@ -101,8 +122,9 @@ inline Snapshot snapshot() {
         elapsedMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - value.started).count());
     }
-    return {value.stage, value.activePso, elapsedMs, value.cacheHits, value.cacheMisses,
-        detail::stateName(value.state)};
+    return {value.stage, value.namedPso.empty() ? value.activePso : value.namedPso,
+        elapsedMs, value.cacheHits, value.cacheMisses,
+        detail::stateName(value.state), value.sessionGeneration};
 }
 
 } // namespace rtr::upstream::startup

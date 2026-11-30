@@ -84,6 +84,7 @@ final class RtxptNative {
     static native long[] commandWorkState(long handle);
     static native void nativeLightingCapture(long handle,String path,int signal);
     static native boolean nativeLightingCanPublish(long handle);
+    static native void prewarmDirectChannelMaximum(long handle);
     static native boolean nativeLightingConsumersRetired(long handle);
     static native long[] nativeLightingFrame(long handle);
     static native void nativeLightingRelease(long handle,int slot,long generation,long sequence,boolean imported);

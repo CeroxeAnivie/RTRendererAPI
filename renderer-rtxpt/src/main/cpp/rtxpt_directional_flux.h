@@ -12,16 +12,17 @@ class RtrDirectionalFlux {
     struct alignas(16) Job {
         dm::float4 originReach,stepXArea,stepY,direction,fluxPerArea;
         std::array<uint32_t,4> extentSeed{};
+        std::array<int32_t,4> lattice{};
     };
     struct alignas(16) Parameters {
         dm::float4x4 worldToClip;
         dm::float4 scale,inverseScale;
         std::array<Job,MaxJobs> jobs{};
-        std::array<uint32_t,4> finite{}; // source count, sample grid width, directional job count
+        std::array<uint32_t,4> finite{}; // finite emitter count, finite grid width, directional job count, resolve flags and first source's job count
         std::array<uint32_t,4> grid{}; // finest bin extent, resolve phase, column packing
     };
-    static_assert(sizeof(Job)==96&&sizeof(Parameters)==128+MaxJobs*sizeof(Job));
-    static constexpr uint32_t BinSlot=16,ExactBinSlot=17,EmitterSlot=16,ConstantSlot=1,IndirectSlot=1,SampleBudget=65536,MaxAxis=512;
+    static_assert(sizeof(Job)==112&&sizeof(Parameters)==128+MaxJobs*sizeof(Job));
+    static constexpr uint32_t BinSlot=16,ExactBinSlot=17,EmitterSlot=16,ConstantSlot=1,IndirectSlot=1,SampleBudget=65536;
     static constexpr uint32_t FluxSlices=3,GuideSlices=9;
     enum Pass : size_t { Directional,Finite,ReceiverGuide,MergeLevels,PassCount };
     nvrhi::BindingLayoutHandle layout;
@@ -29,7 +30,7 @@ class RtrDirectionalFlux {
     std::array<nvrhi::BufferHandle,PassCount> constants;
     nvrhi::BufferHandle emptyEmitterBuffer,emitterBuffer;
     std::array<RtrCachedBindings,PassCount> bindings;
-    std::vector<rtr::optical::DirectionalEmissionBounds> projectedVolumes;
+    std::vector<rtr::optical::DirectionalEmissionBounds> projectedVolumes,snappedVolumes;
 
     static nvrhi::BufferHandle MakeEmitterBuffer(nvrhi::IDevice* device,size_t rows){
         nvrhi::BufferDesc desc;
@@ -70,33 +71,22 @@ class RtrDirectionalFlux {
                 projectedVolumes.push_back(projected);
         }
         std::array<rtr::optical::DirectionalEmissionBounds,rtr::optical::MaxDirectionalTiles> tiles;
-        const unsigned tileCount=rtr::optical::PartitionDirectionalEmission(projectedVolumes,tiles);
-        if(!tileCount)return;
-        // Reserve half the budget equally so a distant or large optic cannot
-        // starve a small disconnected one. Distribute the rest by sqrt(area).
-        double weightSum=0;
-        for(unsigned i=0;i<tileCount;++i)weightSum+=std::sqrt(tiles[i].Area());
-        uint32_t remaining=SampleBudget;
-        for(unsigned i=0;i<tileCount;++i){
-            const auto& tile=tiles[i];
-            const uint32_t budget=i+1==tileCount?remaining:std::min(remaining,uint32_t(
-                .5*SampleBudget*(1./tileCount+std::sqrt(tile.Area())/weightSum)));
-            remaining-=budget;
-            const float spanX=tile.upper[0]-tile.lower[0],spanY=tile.upper[1]-tile.lower[1];
-            auto axisSamples=[](double estimate){return uint32_t(std::clamp(estimate,8.,double(MaxAxis)));};
-            const uint32_t nx=axisSamples(std::sqrt(double(budget)*spanX/spanY));
-            const uint32_t ny=std::min(axisSamples(std::sqrt(double(budget)*spanY/spanX)),budget/nx);
-            const auto origin=tile.lower[0]*axisX+tile.lower[1]*axisY+tile.lower[2]*direction;
-            const float stepArea=(spanX/float(nx))*(spanY/float(ny));
-            if(!ny||!std::isfinite(stepArea)||!(stepArea>0)||!dm::all(dm::isfinite(origin)))continue;
+        const auto lattice=rtr::optical::BuildDirectionalEmissionGrid(projectedVolumes,snappedVolumes,tiles,SampleBudget);
+        const float stepArea=lattice.spacing*lattice.spacing;
+        if(!(std::isfinite(stepArea)&&stepArea>0))return;
+        for(const auto& tile:std::span(tiles).first(lattice.tileCount)){
+            const uint32_t nx=uint32_t(tile.upper[0]-tile.lower[0]);
+            const uint32_t ny=uint32_t(tile.upper[1]-tile.lower[1]);
+            const auto origin=tile.lower[2]*direction;
             auto& job=params.jobs[count++];
             groups+=((nx+7)/8)*((ny+7)/8);
             job.originReach=dm::float4(origin,1e20f);
-            job.stepXArea=dm::float4(axisX*(spanX/float(nx)),stepArea);
-            job.stepY=dm::float4(axisY*(spanY/float(ny)),0);
+            job.stepXArea=dm::float4(axisX*lattice.spacing,stepArea);
+            job.stepY=dm::float4(axisY*lattice.spacing,0);
             job.direction=dm::float4(direction,0);
             job.fluxPerArea=dm::float4(flux,0);
             job.extentSeed={nx,ny,seed,groups};
+            job.lattice={int32_t(tile.lower[0]),int32_t(tile.lower[1]),0,0};
             for(unsigned c=0;c<3;++c)totalFlux[c]+=double(flux[c])*stepArea*nx*ny;
         }
     }
@@ -150,7 +140,7 @@ public:
 
     void Dispatch(nvrhi::IDevice* device,nvrhi::ICommandList* command,nvrhi::IBindingSet* sceneTable,
             const nvrhi::BindingSetDesc& frameBindings,const float* words,std::span<const dm::box3> volumes,uint32_t width,uint32_t height,
-            nvrhi::ITexture* finiteOutput=nullptr){
+            bool materialIndependent,nvrhi::ITexture* finiteOutput=nullptr){
         const bool finite=finiteOutput!=nullptr;
         if(!Prepared()||(finite?triangles.Empty():volumes.empty()))return;
         Parameters params{};
@@ -162,10 +152,12 @@ public:
             totalFlux=triangles.FluxBound();
         }else{
             AddJobs(words+44,words+48,volumes,words[58],0x45d9f3bu,params,count,groups,totalFlux);
+            params.finite[3]=count<<1;
             AddJobs(words+52,words+64,volumes,words[58],0x9e3779b9u,params,count,groups,totalFlux);
             if(!count)return;
             params.finite[2]=count;
         }
+        if(materialIndependent)params.finite[3]|=1u;
         const auto grid=rtr::optical::DirectionalIrradianceGrid(width,height,
             finite?RtrOpticalTriangleEmitters::SampleAxis*RtrOpticalTriangleEmitters::SampleAxis:SampleBudget);
         const auto packed=finite?grid:rtr::optical::DirectionalFluxPyramidExtent(grid);

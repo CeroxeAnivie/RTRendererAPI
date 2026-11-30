@@ -28,7 +28,7 @@ struct RtrNativeConstants
     float4 gi; // distance,intensity,epsilon,reserved
     RtrLightingStyle style;
     uint4 publication; // app-data bytes,generation low/high,diagnostic counts enabled
-    uint4 clock; // time nanos low/high, delta nanos low/high
+    uint4 clock; // time nanos low/high, whole seconds modulo 65536, fractional second as float bits
     float4 fogRanges; // spherical start/end, cylindrical start/end
     float4 fogControl; // opacity, tangent of sun angular radius, surface wetness, sky luminance
     float4 skyOcclusion; // diffuse obscurance strength, finite reach, reserved
@@ -177,6 +177,28 @@ MaterialConstants RtrMaterial(GeometryData geometry,uint primitive,inout RtrGeom
     float unusedIor;
     return RtrMaterial(geometry,primitive,attributes,unusedIor);
 }
+float3 RtrMappedNormal(ByteAddressBuffer vertices,GeometryData geom,uint3 tri,float3 bary,
+        float3x3 objectToWorld,float3 normal,float2 uv,MaterialConstants mat,uint normalPolicy,uint instance){
+    float4 tangent=Unpack_RGBA8_SNORM(vertices.Load(geom.tangentOffset+tri.x*4))*bary.x
+        +Unpack_RGBA8_SNORM(vertices.Load(geom.tangentOffset+tri.y*4))*bary.y
+        +Unpack_RGBA8_SNORM(vertices.Load(geom.tangentOffset+tri.z*4))*bary.z;
+    float3 t=mul(objectToWorld,tangent.xyz);
+    t-=normal*dot(t,normal);
+    if(dot(t,t)<1e-12||abs(tangent.w)<1e-5)return normal;
+    t=RtrNormalize(t);
+    float2 velocity=t_InstanceAttributes[instance].surfaceVisibility.yz;
+    [branch]if(any(velocity!=0)){
+        uint2 turns=asuint(int2(velocity*65536.f))*g.clock.z;
+        float2 offset=float2(turns&65535u)/65536.f+velocity*asfloat(g.clock.w);
+        // A clamped axis is stationary. Only repeating coordinates have a periodic translation.
+        if((normalPolicy&1)==0)uv.x+=offset.x;
+        if((normalPolicy&2)==0)uv.y+=offset.y;
+    }
+    float3 map=RtrSampleTexture(mat.normalTextureIndex,uv,normalPolicy).xyz*2-1;
+    map.xy*=mat.normalTextureScale;
+    return RtrNormalize(t*map.x+cross(normal,t)*sign(tangent.w)*map.y+normal*map.z);
+}
+
 RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes,float3 origin,float3 direction,float distance,float3x4 worldToObject)
 {
     RtrReceiver r=(RtrReceiver)0;r.instance=instance;r.geometry=geometry;r.primitive=primitive;r.distance=distance;r.barycentrics=attributes;
@@ -244,13 +266,7 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
 #endif
     if((mat.flags&MaterialFlags_UseNormalTexture)!=0&&geom.tangentOffset!=0xffffffff)
     {
-        float4 tangent=Unpack_RGBA8_SNORM(vertices.Load(geom.tangentOffset+tri.x*4))*bary.x
-            +Unpack_RGBA8_SNORM(vertices.Load(geom.tangentOffset+tri.y*4))*bary.y
-            +Unpack_RGBA8_SNORM(vertices.Load(geom.tangentOffset+tri.z*4))*bary.z;
-        float3 t=mul((float3x3)inst.transform,tangent.xyz);t=RtrNormalize(t-r.normal*dot(t,r.normal));
-        float3 map=RtrSampleTexture(mat.normalTextureIndex,r.uv,geometryAttributes.normalPolicy).xyz*2-1;
-        map.xy*=mat.normalTextureScale;
-        r.normal=RtrNormalize(t*map.x+cross(r.normal,t)*sign(tangent.w)*map.y+r.normal*map.z);
+        r.normal=RtrMappedNormal(vertices,geom,tri,bary,(float3x3)inst.transform,r.normal,r.uv,mat,geometryAttributes.normalPolicy,instance);
         if(dot(r.normal,r.geometricNormal)<0)r.normal=-r.normal;
     }
     RtrInstance data=t_InstanceAttributes[instance];r.visibility=data.rolesVisibility.y;r.fog=data.rolesVisibility.z;

@@ -20,6 +20,7 @@ class RtrDielectricProbe {
     struct Selection {
         std::array<double,3> coordinates{};
         uint64_t firstSequence=0;
+        int64_t firstTimeNanos=INT64_MIN;
         uint32_t count=1;
         bool motion=false;
     };
@@ -40,6 +41,11 @@ public:
         // Normal teardown drains the device; do not add a second wait here.
         Poll();
         for(;read<scheduled;++read)ReportFailure(frames[read],"incomplete");
+    }
+
+    bool NeedsPipeline()const{
+        const auto& target=Target();
+        return target&&scheduled<target->count&&(target->motion||!claimed.load());
     }
 
     bool Pending(uint64_t sequence)const{
@@ -73,9 +79,10 @@ public:
         if(scheduled&&scheduled==Target()->count){pipeline=nullptr;layout=nullptr;device=nullptr;}
     }
 
-    bool Select(uint64_t sequence,uint64_t revision,uint32_t width,uint32_t height,const float* camera,bool emptyScene=false){
+    bool Select(uint64_t sequence,uint64_t revision,uint32_t width,uint32_t height,const float* camera,int64_t timeNanos,bool emptyScene=false){
         if(!Pending(sequence))return false;
         const auto& target=*Target();
+        if(timeNanos<target.firstTimeNanos)return false;
         if(!target.motion&&(emptyScene||claimed.exchange(true)))return false;
         auto& frame=frames[scheduled++];
         frame.sequence=sequence;frame.revision=revision;frame.width=width;frame.height=height;
@@ -151,6 +158,14 @@ private:
             if(const char* motion=std::getenv("RTR_DIELECTRIC_PROBE_MOTION")){
                 Selection selected;
                 selected.motion=true;
+                if(const char* time=std::getenv("RTR_DIELECTRIC_PROBE_FIRST_TIME_NS")){
+                    const std::string_view text(time);
+                    const auto result=std::from_chars(text.data(),text.data()+text.size(),selected.firstTimeNanos);
+                    if(result.ec!=std::errc()||result.ptr!=text.data()+text.size()){
+                        std::fputs("RTXPT_DIELECTRIC_PROBE invalid starting FrameClock time in nanoseconds\n",stderr);
+                        return std::nullopt;
+                    }
+                }
                 std::string_view remaining(motion);
                 auto next=[&](){
                     const auto end=remaining.find(',');
@@ -189,7 +204,8 @@ private:
             "terminal-contribution","escape-contribution","path-stop","resume-branch","signal","front-blocker","legacy-first-choice",
             "contact-receiver","terminal-position","terminal-uv","terminal-albedo","terminal-incident",
             "segment-transmittance","segment-power","terminal-texture-nearest","terminal-texture-linear",
-            "terminal-emitter-support","terminal-local-light","terminal-dynamic-light","terminal-sun-visibility","terminal-moon-visibility"};
+            "terminal-emitter-support","terminal-local-light","terminal-dynamic-light","terminal-sun-visibility","terminal-moon-visibility",
+            "medium-continuation"};
         std::fprintf(stderr,"RTXPT_DIELECTRIC_PROBE sequence=%" PRIu64 " revision=%" PRIu64
             " width=%" PRIu32 " height=%" PRIu32 " x=%" PRIu32 " y=%" PRIu32 " count=%" PRIu32 " overflow=%u\n",
             frame.sequence,frame.revision,frame.width,frame.height,words[0],words[1],count,overflow);

@@ -36,7 +36,7 @@ val cpuTests = listOf(
     "NativeLightingStyleSelfTest", "RtxptRuntimeBundleSelfTest", "RtxptApplicationDataSelfTest",
     "RtxptBoundaryDiagnosticsSelfTest", "RtxptBudgetContractSelfTest", "RtxptDynamicResourcesSelfTest",
     "RtxptHighFramerateResourcesSelfTest", "RtxptGeometryInheritanceSelfTest", "RtxptLocalPreparationSelfTest",
-    "RtxptNativeLightingCompactContractSelfTest", "RtxptNativeLightingProjectionSelfTest",
+    "RtxptNativeLightingCompactContractSelfTest", "RtxptNativeLightingDiffuseContractSelfTest", "RtxptNativeLightingProjectionSelfTest",
     "RtxptRetainedDependencySelfTest", "RtxptAnalyticTransportSelfTest", "RtxptMaterialLifetimeSelfTest",
     "RtxptMeshDefinitionLifetimeSelfTest")
 cpuTests.forEach { name ->

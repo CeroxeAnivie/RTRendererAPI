@@ -90,8 +90,63 @@ static void checkEmissionTiles(){
         "partition did not honor the tile limit");
 }
 
+static void checkWorldAnchoredEmission(){
+    using rtr::optical::BuildDirectionalEmissionGrid;
+    using rtr::optical::DirectionalEmissionBounds;
+    constexpr uint32_t budget=65536;
+    std::vector<DirectionalEmissionBounds> scratch;
+    std::array<DirectionalEmissionBounds,16> firstTiles,expandedTiles;
+    std::array<DirectionalEmissionBounds,1> first{{{{111.94f,511.75f,-67},{368.07f,768.13f,-52}}}};
+    std::array<DirectionalEmissionBounds,1> expanded{{{{95.94f,495.75f,-67},{368.07f,768.13f,-52}}}};
+    const auto firstGrid=BuildDirectionalEmissionGrid(first,scratch,firstTiles,budget);
+    const auto expandedGrid=BuildDirectionalEmissionGrid(expanded,scratch,expandedTiles,budget);
+    require(firstGrid.tileCount==1&&expandedGrid.tileCount==1&&firstGrid.spacing>0&&
+        firstGrid.spacing==expandedGrid.spacing,"adding perimeter coverage changed interior sample spacing");
+    for(unsigned axis=0;axis<2;++axis){
+        require(firstTiles[0].lower[axis]>expandedTiles[0].lower[axis]&&
+            firstTiles[0].upper[axis]==expandedTiles[0].upper[axis],"aperture growth must only add edge cells");
+    }
+    require(expandedTiles[0].Area()<=budget,"world lattice exceeded its ray budget");
+
+    std::array<DirectionalEmissionBounds,2> aligned{{
+        {{-3,-7,4},{2,1,5}},{{-1,-4,8},{4,3,9}}
+    }};
+    const auto grid=BuildDirectionalEmissionGrid(aligned,scratch,firstTiles,budget);
+    require(grid.tileCount==1&&firstTiles[0].lower[2]==4&&firstTiles[0].upper[2]==9,
+        "overlapping media must launch a lattice cell only once");
+    require(firstTiles[0].lower[0]<0&&firstTiles[0].Area()<=budget,"negative cells or ray budget invalid");
+}
+
+static void checkDisjointSourceCoverage(){
+    using namespace rtr::optical;
+    std::array<DirectionalEmissionBounds,3> volumes{{
+        {{-24,-5,9},{-12,5,12}},{{-20,-4,15},{-14,4,17}},{{12,-5,19},{24,5,24}}
+    }};
+    std::array<DirectionalEmissionBounds,MaxDirectionalTiles> storage;
+    std::vector<DirectionalEmissionBounds> scratch;
+    const auto grid=BuildDirectionalEmissionGrid(volumes,scratch,storage,65536);
+    require(grid.tileCount==2,"separated apertures must keep distinct launch depths");
+    const auto tiles=std::span(storage).first(grid.tileCount);
+    auto sourceCoverage=[&](float x,float y){
+        unsigned covered=0;
+        for(const auto& tile:tiles)
+            covered+=x>=tile.lower[0]&&x<tile.upper[0]&&y>=tile.lower[1]&&y<tile.upper[1];
+        return covered;
+    };
+    for(const auto& a:tiles)for(const auto& b:tiles)if(&a!=&b)
+        require(a.upper[0]<=b.lower[0]||b.upper[0]<=a.lower[0]||a.upper[1]<=b.lower[1]||b.upper[1]<=a.lower[1],
+            "one receiver must resolve at most one tile per directional source");
+    require(sourceCoverage(-16/grid.spacing,0)==1&&sourceCoverage(16/grid.spacing,0)==1&&sourceCoverage(0,0)==0,
+        "per-source coverage must retain both apertures without filling the gap");
+    for(const auto& tile:tiles)
+        require(sourceCoverage(tile.lower[0],tile.lower[1])==1&&sourceCoverage(tile.upper[0],tile.lower[1])==0,
+            "source coverage uses half-open snapped lattice bounds");
+}
+
 int main(){
     checkEmissionTiles();
+    checkWorldAnchoredEmission();
+    checkDisjointSourceCoverage();
     constexpr auto full=BoundedDirectionalFluxGrid(2560,1494,Budget);
     constexpr auto third=BoundedDirectionalFluxGrid(854,498,Budget);
     static_assert(full.width==427&&full.height==249&&full.width==third.width&&full.height==third.height);

@@ -562,7 +562,7 @@ public:
                 commands->clearTextureFloat(lighting.dielectricRadiance, nvrhi::AllSubresources, nvrhi::Color(0));
                 if(lighting.dielectricRefinement) commands->clearTextureFloat(lighting.dielectricRefinement,nvrhi::AllSubresources,nvrhi::Color(0));
                 lighting.dielectricProbe.Select(lighting.sequence,lighting.sceneRevision,lighting.width,lighting.height,
-                    lighting.constants.words.data(),true);
+                    lighting.constants.words.data(),lighting.timeNanos,true);
             }
             if (lighting.geometry) commands->clearTextureFloat(lighting.geometry, nvrhi::AllSubresources, nvrhi::Color(0));
             if (lighting.identity) commands->clearTextureUInt(lighting.identity, nvrhi::AllSubresources, 0);
@@ -815,6 +815,14 @@ private:
             ||m_ui.ExperimentalPhotoModeScreenshot||m_captureScriptManager->IsDoingWork())return false;
         return true;
     }
+public:
+    void PrewarmDirectChannelMaximum() {
+        if (!m_adapterShaders || !lighting.layout)
+            throw std::logic_error("Submit a native lighting frame before prewarming variants");
+        lighting.PrewarmDirectChannelMaximum(GetDevice(), *m_adapterShaders, m_bindlessLayout);
+    }
+
+private:
     void RenderNativeLightingLean(nvrhi::IFramebuffer* framebuffer){
         // Compose only exposed original lifecycle methods: no copied scene/AS,
         // camera, material, shader or post-processing implementation lives here.

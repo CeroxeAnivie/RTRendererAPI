@@ -21,6 +21,7 @@ class RtrSignalFrameRing {
         uint64_t generation=0,completion=0,sequence=0,revision=0;
         uint64_t attributes=0;int64_t time=0,delta=0;
         uint32_t encoding=0,maximumGiBits=0x3f800000;
+        bool materialIndependentDiffuse=false;
         std::array<jlong,4> provenance{};
         uint32_t width=0,height=0,mask=0;
         bool published=false,leased=false,returned=false,consumerImported=false;
@@ -53,7 +54,7 @@ public:
     bool Outstanding() const {std::lock_guard lock(mutex);for(auto& slot:slots)if(slot.published)return true;return false;}
     bool ConsumersRetired(){std::lock_guard lock(mutex);for(auto& slot:slots)if(slot.leased&&(!slot.returned||(slot.consumerImported&&RtrCompletedFence(slot.fence.Get())<slot.completion)))return false;return true;}
     void Record(nvrhi::IDevice* device,nvrhi::ICommandList* commands,
-        const std::array<nvrhi::TextureHandle,PlaneCount>& sources,uint64_t sequence,uint64_t revision,uint64_t attributes,int64_t time,int64_t delta,uint32_t encoding=0,float maximumGi=1,const std::array<jlong,4>& provenance={}){
+        const std::array<nvrhi::TextureHandle,PlaneCount>& sources,uint64_t sequence,uint64_t revision,uint64_t attributes,int64_t time,int64_t delta,uint32_t encoding=0,float maximumGi=1,const std::array<jlong,4>& provenance={},bool materialIndependentDiffuse=false){
         std::lock_guard lock(mutex);
         RtrRequireHealthy();
         if(recording>=0)throw std::logic_error("A shared signal recording is already pending");
@@ -112,6 +113,7 @@ public:
         commands->commitBarriers();RtrGpuProfile::End(commands,copyScope);
         slot.sequence=sequence;slot.revision=revision;slot.attributes=attributes;slot.time=time;slot.delta=delta;
         slot.encoding=encoding;std::memcpy(&slot.maximumGiBits,&maximumGi,sizeof(maximumGi));
+        slot.materialIndependentDiffuse=materialIndependentDiffuse;
         slot.provenance=provenance;
         // Until SignalSubmitted, Acquire must not return this generation. The
         // old slot was unleased or its consumer already signalled completion.
@@ -130,10 +132,10 @@ public:
         RtrProtocolTrace::Record(2,adapter,0,latest,slot.generation,slot.sequence,slot.revision,completion-1,completion,0,1);
     }
     void Publish(nvrhi::IDevice* device,const std::array<nvrhi::TextureHandle,PlaneCount>& sources,uint64_t sequence,uint64_t revision,
-        uint64_t attributes,int64_t time,int64_t delta,uint32_t encoding=0,float maximumGi=1,const std::array<jlong,4>& provenance={}){
+        uint64_t attributes,int64_t time,int64_t delta,uint32_t encoding=0,float maximumGi=1,const std::array<jlong,4>& provenance={},bool materialIndependentDiffuse=false){
         if(!copy)copy=device->createCommandList();
         if(!copy)throw std::runtime_error("Could not allocate shared signal command list");
-        copy->open();Record(device,copy,sources,sequence,revision,attributes,time,delta,encoding,maximumGi,provenance);
+        copy->open();Record(device,copy,sources,sequence,revision,attributes,time,delta,encoding,maximumGi,provenance,materialIndependentDiffuse);
         copy->close();const auto submitted=device->executeCommandList(copy);
         // The complete renderer can launch its next compute prefix against
         // these source planes. Its graphics submit did not include this copy.
@@ -152,7 +154,11 @@ public:
         for(unsigned i=0;i<PlaneCount;i++)if(slot.textures[i]){
             result.insert(result.end(),{jlong(i),slot.formats[i],jlong(slot.allocation[i]),slot.handles[i]});++result[15];
         }
-        if constexpr(LightingPacket){result[0]=2;result.push_back(slot.encoding);result.push_back(slot.maximumGiBits);}
+        if constexpr(LightingPacket){
+            result[0]=slot.materialIndependentDiffuse?3:2;
+            result.push_back(slot.encoding);result.push_back(slot.maximumGiBits);
+            if(slot.materialIndependentDiffuse)result.push_back(1);
+        }
         else result.insert(result.end(),slot.provenance.begin(),slot.provenance.end());
         slot.leased=true;RtrProtocolTrace::Record(5,adapter,0,latest,slot.generation,slot.sequence,slot.revision,slot.completion-1,slot.completion,0,3);return result;
     }

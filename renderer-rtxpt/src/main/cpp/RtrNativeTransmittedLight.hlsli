@@ -8,12 +8,13 @@
 // multiplies it by the Fresnel power fraction, not by a radiance eta squared.
 // A reflected branch is excluded here except at total internal reflection.
 bool RtrTraceTransmittedLight(RayDesc ray,RtrDielectricStack stack,uint terminalRoles,out RtrOpticalHit receiver,out float3 position,
-    out float3 incidentDirection,out float3 powerFraction)
+    out float3 incidentDirection,out float3 powerFraction,out bool straight,bool classifyStraight,bool requireStraight)
 {
     static const uint MaxInterfaces=24u;
     receiver=(RtrOpticalHit)0;position=0;incidentDirection=0;powerFraction=0;
     float3 power=1;
     bool transited=false;
+    straight=true;
     uint3 previousBoundary=uint3(RtrNoPreviousBoundary,0,0);
     [loop]for(uint step=0;step<=MaxInterfaces;++step){
         RtrOpticalHit hit;
@@ -36,12 +37,21 @@ bool RtrTraceTransmittedLight(RayDesc ray,RtrDielectricStack stack,uint terminal
             receiver=hit;position=hitPosition;incidentDirection=ray.Direction;powerFraction=power;
             return true;
         }
-        if(step==MaxInterfaces)return false;
+        if(step==MaxInterfaces||RtrUnpairedContinuation(hit.surface,event))return false;
         RtrDielectricStack crossed;
         if(!RtrOpticalCross(stack,event,crossed))return false;
         const RtrDielectricMedium before=RtrDielectricActiveMedium(stack),after=RtrDielectricActiveMedium(crossed);
         const float3 normal=hit.entering?outward:-outward;
         const RtrDielectricInterface scatter=RtrDielectricEvaluateInterface(ray.Direction,normal,before.ior,after.ior);
+        // A bundle remains eligible for the analytic receiver query only if
+        // no interface changed its direction, even if a later exit undoes a bend.
+        if(classifyStraight&&straight){
+            const float3 sine=cross(normal,ray.Direction);
+            if(scatter.totalInternalReflection||(before.ior!=after.ior&&dot(sine,sine)>1e-12f)){
+                straight=false;
+                if(requireStraight)return false;
+            }
+        }
         // Ignore the generating triangle without skipping nearby receivers or
         // the opposite face of a thin medium. Keep ray t in world units.
         previousBoundary=uint3(hit.instance,hit.geometry,hit.primitive);

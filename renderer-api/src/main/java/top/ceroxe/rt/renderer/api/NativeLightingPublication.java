@@ -15,13 +15,28 @@ public record NativeLightingPublication(long generation,List<Instance> instances
     }
     /** Roles: receiver=1, shadow=2, bounce=4, cull receiver backfaces=8, double-sided shadow=16, dielectric boundary=32.
      * Dielectric boundary instances participate in optical queries and must carry a closed medium boundary. */
-    public record Instance(long id,int roles,float visibility,float fog,float localScale,float skyScale,float localBias,float skyBias) {
+    public record Instance(long id,int roles,float visibility,float fog,float localScale,float skyScale,float localBias,float skyBias,
+            float normalScrollU,float normalScrollV) {
         public static final int DIELECTRIC_BOUNDARY=32;
+        /** Static normal coordinates, including for hosts that do not supply a frame timeline. */
+        public Instance(long id,int roles,float visibility,float fog,float localScale,float skyScale,float localBias,float skyBias){
+            this(id,roles,visibility,fog,localScale,skyScale,localBias,skyBias,0,0);
+        }
         public Instance {
             if(id<0||roles<0||roles>63)throw new IllegalArgumentException("Invalid instance identity or lighting roles");
             for(float v:new float[]{visibility,fog})if(!Float.isFinite(v)||v<0||v>1)throw new IllegalArgumentException("Visibility and fog must be in [0,1]");
             for(float v:new float[]{localScale,skyScale,localBias,skyBias})if(!Float.isFinite(v))throw new IllegalArgumentException("Nonfinite baseline transform");
+            normalScrollU=repeatRate(normalScrollU);
+            normalScrollV=repeatRate(normalScrollV);
         }
+        // Q8.16 lets the GPU evaluate a periodic offset exactly at whole seconds even on long-running timelines.
+        private static float repeatRate(float rate){
+            if(!Float.isFinite(rate)||Math.abs(rate)>128)throw new IllegalArgumentException("Normal scroll rate must be within +/-128 repeats per second");
+            return Math.round(rate*65536f)/65536f;
+        }
+        /** Scrolls repeating normal maps in UV repeats per FrameClock second, rounded to 1/65536 repeat/s.
+         * Zero leaves that axis stationary. Base color, geometry and medium membership remain fixed. */
+        public Instance withNormalScroll(float u,float v){return new Instance(id,roles,visibility,fog,localScale,skyScale,localBias,skyBias,u,v);}
         public static Instance receiver(long id){return new Instance(id,23,1,0,1,1,0,0);}
         public static Instance shadowOnly(long id){return new Instance(id,22,1,0,1,1,0,0);}
     }

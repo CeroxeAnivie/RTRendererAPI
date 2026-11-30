@@ -27,6 +27,7 @@ final class RtxptLightingRoles {
         packed[offset]=restrict(value.roles(),mask,shadow);packed[offset+1]=value.visibility();packed[offset+2]=value.fog();
         packed[offset+4]=value.localScale();packed[offset+5]=value.skyScale();
         packed[offset+6]=value.localBias();packed[offset+7]=value.skyBias();
+        packed[offset+21]=value.normalScrollU();packed[offset+22]=value.normalScrollV();
     }
     static void packHistory(float[] packed,int offset,PrimitiveInstance primitive) {
         packed[offset+3]=3; // Dynamic coverage, with an authoritative previous object-to-world transform.
