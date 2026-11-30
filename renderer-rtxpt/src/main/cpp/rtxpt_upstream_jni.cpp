@@ -444,8 +444,12 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_allocateMeshInputs(JNIEnv* env,jcl
         if(count<=0||count>1000000)throw std::invalid_argument("Invalid mesh input count");
         std::vector<jint> sizes(count);env->GetIntArrayRegion(extents,0,count,sizes.data());
         if(env->ExceptionCheck())throw std::runtime_error("Cannot read mesh input extents");
-        size_t total=0;
-        for(auto bytes:sizes){if(bytes<=0||size_t(bytes)>512ull*1024*1024-total)throw std::invalid_argument("Mesh input transfers exceed capacity");total+=size_t(bytes);}
+        // Validate all extents before allocating. The ticket owns separate
+        // blocks, so the metadata packet limit never applies to their sum.
+        for(auto bytes:sizes){
+            if(bytes<=0||size_t(bytes)>rtr::upstream::MeshInputBlock::MaxBytes)
+                throw std::invalid_argument("Invalid mesh input block size");
+        }
         auto blocks=std::make_shared<rtr::upstream::MeshInputBlocks>();blocks->reserve(count);
         for(auto bytes:sizes)blocks->push_back(std::make_shared<const rtr::upstream::MeshInputBlock>(size_t(bytes)));
         std::lock_guard lock(meshTransferMutex);

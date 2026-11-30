@@ -8,13 +8,15 @@
 // multiplies it by the Fresnel power fraction, not by a radiance eta squared.
 // A reflected branch is excluded here except at total internal reflection.
 bool RtrTraceTransmittedLight(RayDesc ray,RtrDielectricStack stack,uint terminalRoles,out RtrOpticalHit receiver,out float3 position,
-    out float3 incidentDirection,out float3 powerFraction,out bool straight,bool classifyStraight,bool requireStraight)
+    out float3 incidentDirection,out float3 powerFraction,out bool straight,out float3 planarEntry,
+    bool classifyStraight,bool requireStraight)
 {
     static const uint MaxInterfaces=24u;
     receiver=(RtrOpticalHit)0;position=0;incidentDirection=0;powerFraction=0;
     float3 power=1;
     bool transited=false;
     straight=true;
+    planarEntry=0;
     uint3 previousBoundary=uint3(RtrNoPreviousBoundary,0,0);
     [loop]for(uint step=0;step<=MaxInterfaces;++step){
         RtrOpticalHit hit;
@@ -43,6 +45,13 @@ bool RtrTraceTransmittedLight(RayDesc ray,RtrDielectricStack stack,uint terminal
         const RtrDielectricMedium before=RtrDielectricActiveMedium(stack),after=RtrDielectricActiveMedium(crossed);
         const float3 normal=hit.entering?outward:-outward;
         const RtrDielectricInterface scatter=RtrDielectricEvaluateInterface(ray.Direction,normal,before.ior,after.ior);
+        const bool changed=before.ior!=after.ior||any(before.absorption!=after.absorption);
+        if(classifyStraight&&(changed||scatter.totalInternalReflection)){
+            // A single entry from vacuum followed by unchanged media has a
+            // unique inverse on a parallel receiver. Other paths still splat.
+            planarEntry=!transited&&straight&&!scatter.totalInternalReflection&&hit.entering&&
+                before.ior==1.f&&!any(before.absorption)&&after.ior!=1.f ? normal : 0;
+        }
         // A bundle remains eligible for the analytic receiver query only if
         // no interface changed its direction, even if a later exit undoes a bend.
         if(classifyStraight&&straight){
@@ -65,7 +74,7 @@ bool RtrTraceTransmittedLight(RayDesc ray,RtrDielectricStack stack,uint terminal
             power*=1-scatter.reflectance;
             ray.Direction=RtrNormalize(scatter.transmittedDirection);
             stack=crossed;
-            transited|=before.ior!=after.ior||any(before.absorption!=after.absorption);
+            transited|=changed;
         }
     }
     return false;

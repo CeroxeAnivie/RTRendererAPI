@@ -15,9 +15,13 @@ namespace rtr::upstream {
 // Each block contains one privately serialized geometry generation. Java writes it
 // before handoff; a retained mesh owns only this allocation, never its transaction.
 struct MeshInputBlock {
+    static constexpr size_t MaxBytes=512ull*1024*1024;
     const std::unique_ptr<uint8_t[]> data;const size_t size;
-    explicit MeshInputBlock(size_t bytes):data(std::make_unique_for_overwrite<uint8_t[]>(bytes)),size(bytes){
-        if(!bytes||bytes>512ull*1024*1024)throw std::invalid_argument("Invalid mesh input block size");
+    explicit MeshInputBlock(size_t bytes):data(Allocate(bytes)),size(bytes){}
+private:
+    static std::unique_ptr<uint8_t[]> Allocate(size_t bytes){
+        if(!bytes||bytes>MaxBytes)throw std::invalid_argument("Invalid mesh input block size");
+        return std::make_unique_for_overwrite<uint8_t[]>(bytes);
     }
 };
 using MeshInputBlocks=std::vector<std::shared_ptr<const MeshInputBlock>>;

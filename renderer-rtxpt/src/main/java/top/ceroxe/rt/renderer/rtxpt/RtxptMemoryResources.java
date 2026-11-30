@@ -9,11 +9,16 @@ import top.ceroxe.rt.renderer.api.*;
 
 /** Java owns the direct packet and pins it while the native owner consumes it. */
 final class RtxptMemoryResources {
-    private static final long MAX_PACKET_BYTES=512L*1024*1024;
+    private static final int MAX_PACKET_BYTES=512*1024*1024;
+    private static final int MAX_MESH_INPUT_BLOCK_BYTES=512*1024*1024;
     static final int PROTOCOL=0x5244525d; // Native generation of missing flat normals from canonical indexed input.
-    static void validatePacketSizes(long packetBytes,long transferBytes){
+    static void validatePacketSize(long packetBytes){
         if(packetBytes<=0||packetBytes>MAX_PACKET_BYTES)throw new IllegalArgumentException("Resource packet exceeds 512 MiB capacity");
-        if(transferBytes<0||transferBytes>MAX_PACKET_BYTES)throw new IllegalArgumentException("Mesh input transfers exceed 512 MiB capacity");
+    }
+    private static int meshInputBlockSize(long bytes){
+        if(bytes<=0||bytes>MAX_MESH_INPUT_BLOCK_BYTES)
+            throw new IllegalArgumentException("Mesh input block exceeds capacity: bytes="+bytes+", limit="+MAX_MESH_INPUT_BLOCK_BYTES);
+        return (int)bytes;
     }
     static final class PacketPool implements AutoCloseable {
         private Arena arena;
@@ -35,9 +40,14 @@ final class RtxptMemoryResources {
         }
         synchronized void diagnostics(boolean enabled){diagnostics=enabled;}
         private void report(String action,int released){
+            report(action,released,0,0,0);
+        }
+        private void report(String action,int released,long meshInputBytes,int meshInputBlocks,int inheritedMeshes){
             if(!diagnostics)return;var event=new RtxptResourcePacketEvent();
             if(!event.isEnabled())return;event.action=action;event.pool=Integer.toUnsignedLong(System.identityHashCode(this));
-            event.usedBytes=used;event.capacityBytes=buffer==null?0:buffer.capacity();event.releasedBytes=released;event.commit();
+            event.usedBytes=used;event.capacityBytes=buffer==null?0:buffer.capacity();event.releasedBytes=released;
+            event.meshInputBytes=meshInputBytes;event.meshInputBlocks=meshInputBlocks;event.inheritedMeshes=inheritedMeshes;
+            event.commit();
         }
         // A submitted native prefix borrows this storage through frame completion.
         // Replacement and renderer close explicitly release it without GC.
@@ -50,7 +60,7 @@ final class RtxptMemoryResources {
         @Override public void close(){clear();}
         synchronized int capacity(){return buffer==null?0:buffer.capacity();}
         static int storageCapacity(int size){
-            if(size<0||size>512*1024*1024)throw new IllegalArgumentException("Invalid resource packet capacity");
+            if(size<0||size>MAX_PACKET_BYTES)throw new IllegalArgumentException("Invalid resource packet capacity");
             return size<=1024*1024?Math.max(4096,Integer.highestOneBit(Math.max(1,size-1))<<1)
                     :Math.toIntExact(((long)size+65535)&~65535L);
         }
@@ -71,7 +81,9 @@ final class RtxptMemoryResources {
             }
             used=size;return buffer.clear().limit(size);
         }
-        synchronized void packed(){report("PACK",0);}
+        synchronized void packed(long meshInputBytes,int meshInputBlocks,int inheritedMeshes){
+            report("PACK",0,meshInputBytes,meshInputBlocks,inheritedMeshes);
+        }
         synchronized Borrow borrow(ByteBuffer packet){
             if(buffer==null||packet==null||!packet.isDirect()||!MemorySegment.ofBuffer(packet).scope().isAlive()
                     ||MemorySegment.ofBuffer(packet).address()!=MemorySegment.ofBuffer(buffer).address()
@@ -193,19 +205,22 @@ final class RtxptMemoryResources {
         var removedMaterialNames=removedMaterials.stream().map(RtxptMemoryResources::name).toList();
         var removedMeshNames=removedMeshes.stream().map(RtxptMemoryResources::name).toList();
         int[] transferIndices=null;int[] transferSizes=null;
+        int inheritedMeshes=0;
+        long transferBytes=0;
         if(receiverBaselines!=null&&pool.meshTransfers()){
             transferIndices=new int[geometry.size()];Arrays.fill(transferIndices,-1);var sizes=new ArrayList<Integer>();
-            for(int i=0;i<geometry.size();i++)if(geometry.get(i).inheritedFrom==null){
+            for(int i=0;i<geometry.size();i++){
+                if(geometry.get(i).inheritedFrom!=null){inheritedMeshes++;continue;}
                 var size=new Writer(null);writeMeshInput(size,geometry.get(i));
-                transferIndices[i]=sizes.size();sizes.add(Math.toIntExact(size.offset));
+                transferIndices[i]=sizes.size();sizes.add(meshInputBlockSize(size.offset));
+                transferBytes+=size.offset;
             }
             if(!sizes.isEmpty())transferSizes=sizes.stream().mapToInt(Integer::intValue).toArray();else transferIndices=null;
         }
         var size=new Writer(null);write(size,transfers,materialTransfers,geometry,nodeTransfers,removedNames,coverageNames,removedTextures,removedMaterialNames,removedMeshNames,receiverBaselines!=null,transferIndices);
-        long transferBytes=0;if(transferSizes!=null)for(int bytes:transferSizes)transferBytes=Math.addExact(transferBytes,bytes);
-        // JNI owns these in separate allocations: the direct metadata packet
-        // and native mesh-input blocks each have their own 512 MiB bound.
-        validatePacketSizes(size.offset,transferBytes);
+        // The committed scene already passed its asset budget. The metadata
+        // packet and each independently owned input block have separate limits.
+        validatePacketSize(size.offset);
         var packet=pool.acquire(Math.toIntExact(size.offset));long ticket=0;
         try{
             if(transferSizes!=null){
@@ -220,7 +235,8 @@ final class RtxptMemoryResources {
             }
             write(new Writer(packet),transfers,materialTransfers,geometry,nodeTransfers,removedNames,coverageNames,removedTextures,removedMaterialNames,removedMeshNames,receiverBaselines!=null,transferIndices);
             if(ticket!=0){pool.retainMeshTransfer(ticket);ticket=0;}
-            pool.packed();return packet.flip().slice().asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN);
+            pool.packed(transferBytes,transferSizes==null?0:transferSizes.length,inheritedMeshes);
+            return packet.flip().slice().asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN);
         }finally{if(ticket!=0)RtxptNative.releaseMeshInputs(ticket);}
     }
     private static void write(Writer w,List<TextureTransfer> textures,List<MaterialTransfer> materials,
