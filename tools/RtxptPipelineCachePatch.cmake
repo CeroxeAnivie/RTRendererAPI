@@ -61,7 +61,12 @@ function(rtr_apply_authorized_pipeline_cache_patch adapter_root)
         endif()
 
         set(variant "${variant_root}/${name}")
-        file(WRITE "${variant}" "${content}")
+        # Unchanged generated sources must not make the upstream target rebuild.
+        # Compare the serialized bytes so Windows newline conversion is accounted for.
+        set(staged_variant "${variant}.configure-tmp")
+        file(WRITE "${staged_variant}" "${content}")
+        file(COPY_FILE "${staged_variant}" "${variant}" ONLY_IF_DIFFERENT)
+        file(REMOVE "${staged_variant}")
         file(SHA256 "${variant}" variant_hash)
         list(APPEND variants "${variant}")
         string(APPEND manifest_files "  \"${name}\": {\"officialSha256\": \"${original_hash}\", \"variantSha256\": \"${variant_hash}\"},\n")

@@ -11,7 +11,8 @@ final class RtxptLightingFrameLease implements LightingFrameLease {
     private final Frame frame;
     private boolean imported,returned,closed;
     RtxptLightingFrameLease(long handle,long[] data){
-        if(data.length<16||(data[0]!=1&&data[0]!=2)||data[15]<1||data[15]>SIGNALS.length||data.length!=(data[0]==2?18:16)+data[15]*4)
+        int metadataWords=data.length<16?-1:data[0]==1?0:data[0]==2?2:data[0]==3?3:-1;
+        if(metadataWords<0||data[15]<1||data[15]>SIGNALS.length||data.length!=16+metadataWords+data[15]*4)
             throw new IllegalStateException("Invalid native HDR signal-packet ABI");
         this.handle=handle;slot=Math.toIntExact(data[1]);var planes=new ArrayList<Plane>(Math.toIntExact(data[15]));
         int tail=16+Math.toIntExact(data[15])*4;
@@ -28,11 +29,15 @@ final class RtxptLightingFrameLease implements LightingFrameLease {
             planes.add(new Plane(signal,format,data[i+2],data[i+3]));
         }
         if(planeMask!=data[8])throw new IllegalStateException("Native lighting planes do not match the packet mask");
-        int encoding=data[0]==2?Math.toIntExact(data[tail]):0;
+        int encoding=metadataWords>=2?Math.toIntExact(data[tail]):0;
         if(encoding<0||encoding>=NativeLightingPlan.Encoding.values().length)throw new IllegalStateException("Unknown lighting output encoding");
-        float maximumGi=data[0]==2?Float.intBitsToFloat((int)data[tail+1]):1;
+        float maximumGi=metadataWords>=2?Float.intBitsToFloat((int)data[tail+1]):1;
+        long diffuseOutput=metadataWords==3?data[tail+2]:0;
+        if(diffuseOutput<0||diffuseOutput>1||diffuseOutput==1&&(planeMask&(1<<NativeLightingPlan.Signal.INDIRECT_DIFFUSE.ordinal()))==0)
+            throw new IllegalStateException("Invalid native diffuse output contract");
         frame=new Frame(data[2],data[3],data[4],data[5],Math.toIntExact(data[6]),Math.toIntExact(data[7]),data[9],data[10],data[11],data[12],FrameClock.of(data[13],data[14]),planes,
-            NativeLightingPlan.Encoding.values()[encoding],maximumGi);
+            NativeLightingPlan.Encoding.values()[encoding],maximumGi,diffuseOutput==1
+                ?NativeLightingPlan.DiffuseOutput.MATERIAL_INDEPENDENT:NativeLightingPlan.DiffuseOutput.MATERIAL_APPLIED);
     }
     private void owner(){if(Thread.currentThread()!=owner)throw new IllegalStateException("Access lighting leases on their current owner thread");}
     private void active(){owner();if(closed||returned)throw new IllegalStateException("Lighting lease is no longer active");}

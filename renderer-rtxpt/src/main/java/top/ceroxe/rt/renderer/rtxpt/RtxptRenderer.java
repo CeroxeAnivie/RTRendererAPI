@@ -294,6 +294,11 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
         environment=nextEnvironment;
     }
     private NativeLightingPlan lightingPublicationPlan(){return nativeLightingPlan();}
+    void prewarmDirectChannelMaximum() {
+        nativeLightingPlan();
+        if (handle == 0) throw new IllegalStateException("Submit a native lighting frame before prewarming variants");
+        RtxptNative.prewarmDirectChannelMaximum(handle);
+    }
     @Override public NativeLightingPlan nativeLightingPlan(){ready();if(nativeLightingPlan==null)throw new IllegalStateException("Select native lighting first");return nativeLightingPlan;}
     @Override public void nativeLightingPlan(NativeLightingPlan plan){
         ready();Objects.requireNonNull(plan);
@@ -301,6 +306,7 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
         if(options.quality().beautyTransport()!=PathTracingQualityOptions.BeautyTransport.NATIVE)
             throw new IllegalArgumentException("Analytic beauty and independent lighting signals are separate output modes");
         if(!externalPresentation||nativeScene!=null||options.reconstruction()!=Reconstruction.NONE||options.standaloneDenoiser()||options.restirDi()||options.restirGi()||options.sharc())throw new IllegalArgumentException("Native lighting requires an external finite-signal configuration");
+        validateDiffuseReconstruction(plan,lightingReconstruction);
         nativeLightingPlan=plan;
         scene.selectNativeLighting();
     }
@@ -420,9 +426,15 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
     @Override public Optional<LightingFrameLease> acquireLightingFrame(){ready();nativeLightingPlan();if(handle==0)return Optional.empty();var packet=RtxptNative.nativeLightingFrame(handle);return packet.length==0?Optional.empty():Optional.of(new RtxptLightingFrameLease(handle,packet));}
     @Override public void lightingReconstruction(NativeLightingReconstruction value){
         ready();Objects.requireNonNull(value);
+        validateDiffuseReconstruction(nativeLightingPlan,value);
         if(handle!=0&&!sessionRequiresStreamline&&value==NativeLightingReconstruction.DLSS_RR)
             throw new IllegalStateException("Select DLSS_RR before the first submit, or reopen the renderer to enable Streamline");
         lightingReconstruction=value;
+    }
+    static void validateDiffuseReconstruction(NativeLightingPlan plan,NativeLightingReconstruction reconstruction){
+        if(plan!=null&&plan.diffuseOutput()==NativeLightingPlan.DiffuseOutput.MATERIAL_INDEPENDENT
+                &&reconstruction!=NativeLightingReconstruction.NONE)
+            throw new IllegalArgumentException("Material-independent diffuse output requires reconstruction NONE");
     }
     @Override public void resetLightingReconstruction(){ready();nativeLightingPlan();if(handle!=0)RtxptNative.nativeLightingReconstruction(handle,lightingReconstruction==NativeLightingReconstruction.DLSS_RR,true);}
     @Override public void lightingReconstructionScale(int divisor){ready();if(divisor!=1&&divisor!=2&&divisor!=4)throw new IllegalArgumentException("Reconstruction divisor must be 1, 2 or 4");lightingReconstructionDivisor=divisor;}

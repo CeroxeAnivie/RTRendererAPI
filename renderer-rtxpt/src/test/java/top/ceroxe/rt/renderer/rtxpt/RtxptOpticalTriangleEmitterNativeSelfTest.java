@@ -55,6 +55,7 @@ public final class RtxptOpticalTriangleEmitterNativeSelfTest {
                     .build(), false);
 
             if (directionalThin) {
+                fixture.verifyDirectionalDiffuseOutput();
                 fixture.verifyOpticalReconfiguration(List.of());
                 fixture.verifyThinReceiver(true);
                 return;
@@ -151,6 +152,31 @@ public final class RtxptOpticalTriangleEmitterNativeSelfTest {
             }
             require(lit > 32, "Thin receiver lost its caustic, lit pixels=" + lit);
             System.out.printf("OPTICAL_THIN_RECEIVER PASS directional=%s litPixels=%d%n", directional, lit);
+        }
+
+        void verifyDirectionalDiffuseOutput() throws Exception {
+            var original = lighting.nativeLightingPlan();
+            var applied = capture("directional-material-applied", List.of()).rgb();
+            lighting.nativeLightingPlan(original.withDiffuseOutput(NativeLightingPlan.DiffuseOutput.MATERIAL_INDEPENDENT));
+            var independent = capture("directional-material-independent", List.of()).rgb();
+            lighting.nativeLightingPlan(original);
+
+            // The center sees a white receiver under a normally lit planar slab.
+            // Comparing each pixel catches an uneven deposit even when its mean is correct.
+            int center = SIZE / 2;
+            for (int row = center - 16; row <= center + 16; row++) {
+                for (int col = center - 16; col <= center + 16; col++) {
+                    int offset = (row * SIZE + col) * 3;
+                    for (int channel = 0; channel < 3; channel++) {
+                        float expected = independent[offset + channel];
+                        float actual = applied[offset + channel];
+                        require(expected > .05f && Math.abs(actual - expected) < .001f,
+                                "Directional diffuse output differs at (" + col + "," + row + ") channel "
+                                        + channel + ": " + actual + " vs " + expected);
+                    }
+                }
+            }
+            System.out.println("OPTICAL_DIRECTIONAL_DIFFUSE_OUTPUT PASS");
         }
 
         void verifyOpticalReconfiguration(List<OpticalTriangleEmitter> emitters) throws Exception {

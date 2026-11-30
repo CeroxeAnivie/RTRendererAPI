@@ -35,7 +35,11 @@ public:
     bool PairGroups()const{return (groupMask&~3u)==0;}
     bool VisibleMax()const{return !records.empty()&&visibleMaxCount==records.size();}
     bool ChannelMax()const{return !records.empty()&&channelMaxCount==records.size();}
-    bool ChannelExecutor()const{const char* disabled=std::getenv("RTR_RTXPT_DISABLE_SPARSE_CHANNEL_EXECUTOR");return ChannelMax()&&(!disabled||std::string(disabled)!="1");}
+    static bool ChannelExecutorEnabled() {
+        const char* disabled = std::getenv("RTR_RTXPT_DISABLE_SPARSE_CHANNEL_EXECUTOR");
+        return !disabled || std::string_view(disabled) != "1";
+    }
+    bool ChannelExecutor() const { return ChannelMax() && ChannelExecutorEnabled(); }
     bool SingleGroup()const{return (groupMask&(groupMask-1))==0;}
     uint32_t recordCapacity=0,nodeCapacity=0,regionCapacity=0;
     nvrhi::BufferHandle sourceBuffer,treeBuffer;

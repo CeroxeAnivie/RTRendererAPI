@@ -83,7 +83,7 @@ New-Item -ItemType Directory -Force -Path $output | Out-Null
 $expectedBlobs=@{}
 foreach($name in $shaderLines.Keys){$expectedBlobs[$name+'.bin']=$true}
 $processing=Join-Path $output 'app/ProcessingPasses'
-if(Test-Path -LiteralPath $processing){
+if(!$ShaderName -and (Test-Path -LiteralPath $processing)){
     foreach($binary in Get-ChildItem -LiteralPath $processing -Filter 'Rtr*.bin' -File){
         if(-not $expectedBlobs.ContainsKey($binary.Name)){Remove-Item -LiteralPath $binary.FullName}
     }

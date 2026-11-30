@@ -32,4 +32,18 @@ RayDesc RtrEmitDirectionalFlux(RtrDirectionalEmissionTile tile,uint2 cell,float 
     return ray;
 }
 
+RayDesc RtrEmitDirectionalLatticeFlux(float3 origin,float3 stepX,float3 stepY,float3 direction,
+    int2 cell,uint seed,float epsilon,float reach)
+{
+    const uint sample=RtrOpticalEmissionHash(asuint(cell.x)^RtrOpticalEmissionHash(asuint(cell.y)^seed));
+    const float2 offset=(float2(sample&0xffffu,sample>>16u)+.5f)*(1.f/65536.f);
+    const float2 coordinate=float2(cell)+offset;
+    RayDesc ray;
+    ray.Origin=origin+coordinate.x*stepX+coordinate.y*stepY;
+    ray.Direction=direction;
+    ray.TMin=epsilon;
+    ray.TMax=reach;
+    return ray;
+}
+
 #endif

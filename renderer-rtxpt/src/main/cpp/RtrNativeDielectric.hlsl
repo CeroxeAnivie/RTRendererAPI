@@ -51,6 +51,24 @@ float3 RtrOpticalEscapeRadiance(float3 direction)
     return t_DielectricSky.SampleLevel(s_TexturePolicy2,uv,0).rgb;
 }
 
+// Scale tangent slope continuously until the reflected ray is above the geometric
+// horizon. Dropping the normal map at that horizon creates a step in Fresnel power.
+float3 RtrLimitReflectionSlope(float3 view,float3 geometric,float3 mapped,float alignment)
+{
+    float incidence=dot(view,geometric);
+    // Cycles' valid-specular-reflection bound keeps a mapped normal from sending a
+    // bundle along a coplanar silhouette. Preserve true grazing incidence as it goes to zero.
+    float minElevation=min(0.9f*incidence,0.01f);
+    if(2*dot(view,mapped)*alignment-incidence>=minElevation)return mapped;
+    float3 slope=mapped/alignment-geometric;
+    float tilt=dot(view,slope);
+    // Solve dot(reflect(-view, normalize(geometric + t*slope)), geometric)=minElevation.
+    float distanceToLimit=incidence-minElevation;
+    float root=sqrt(tilt*tilt+dot(slope,slope)*(incidence+minElevation)*distanceToLimit);
+    float scale=saturate(distanceToLimit/max(root-tilt,1e-12f));
+    return normalize(geometric+scale*slope);
+}
+
 RtrDielectricInterface RtrTraceInterface(RayDesc ray,RtrOpticalHit hit,float3 geometric,
     float incidentIor,float transmittedIor,uint path,uint depth)
 {
@@ -64,8 +82,19 @@ RtrDielectricInterface RtrTraceInterface(RayDesc ray,RtrOpticalHit hit,float3 ge
             +Unpack_RGB8_SNORM(vertices.Load(geometry.normalOffset+tri.y*4))*bary.y
             +Unpack_RGB8_SNORM(vertices.Load(geometry.normalOffset+tri.z*4))*bary.z;
         normal=RtrNormalize(mul(normal,(float3x3)hit.worldToObject));
+        [branch]if(geometry.tangentOffset!=0xffffffffu&&geometry.texCoord1Offset!=0xffffffffu){
+            RtrSurfaceMaterial surface=t_SurfaceMaterials[hit.surface-1];
+            if((surface.material.flags&MaterialFlags_UseNormalTexture)!=0){
+                float2 uv=RtrUv(vertices,geometry,tri.x)*bary.x+RtrUv(vertices,geometry,tri.y)*bary.y
+                    +RtrUv(vertices,geometry,tri.z)*bary.z;
+                normal=RtrMappedNormal(vertices,geometry,tri,bary,(float3x3)t_Instances[hit.instance].transform,
+                    normal,uv,surface.material,surface.policies.y,hit.instance);
+            }
+        }
         if(!hit.entering)normal=-normal;
-        if(dot(normal,geometric)>0.70710678f && dot(normal,ray.Direction)<0){
+        float alignment=dot(normal,geometric);
+        if(alignment>0.70710678f){
+            normal=RtrLimitReflectionSlope(-ray.Direction,geometric,normal,alignment);
             RtrDielectricInterface result=RtrDielectricEvaluateInterface(ray.Direction,normal,incidentIor,transmittedIor);
             // The geometric volume still owns medium transitions and triangle traversal.
             if(dot(result.reflectedDirection,geometric)>0 && (result.totalInternalReflection
@@ -213,7 +242,9 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
                 RTR_PROBE(4,uint3(path,depth,hit.entering),float4(outward,hit.distance));
                 RtrOpticalHit contact;
                 // An outside primary ray already checked the contact in its front-receiver query.
-                if(!RtrOpticalGather(ray,hit,(immersed||depth>0)?RtrReceiverRole:0,event,contact,immersed)){
+                // Match the ray used to identify the boundary. Rebasing the
+                // short contact interval can round past an opaque face at a seam.
+                if(!RtrOpticalGather(ray,hit,(immersed||depth>0)?RtrReceiverRole:0,event,contact,true)){
                     RTR_PROBE(14,uint3(path,depth,5),float4(power,stack.count));
                     break;
                 }
@@ -247,6 +278,16 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
                 cameraIor=incident.ior;
             }
             power=RtrOpticalAttenuate(incident,hit.distance,path,depth,power);
+            if(RtrUnpairedContinuation(hit.surface,event)){
+                RTR_PROBE(33,uint3(path,depth,hit.entering),float4(ray.Origin+ray.Direction*hit.distance,hit.distance));
+                if(firstDistance==0)return float4(power,-(straightDistance+hit.distance));
+                // Environment at infinity survives only in unabsorbed wavelength bands.
+                float3 extinction=t_SurfaceMaterials[hit.surface-1].extinction;
+                float3 clearBands=float3(extinction.x==0,extinction.y==0,extinction.z==0);
+                if(any(clearBands))radiance+=power*(eta*eta)*clearBands*RtrOpticalEscapeRadiance(ray.Direction);
+                resolved=true;
+                break;
+            }
             RtrDielectricStack crossed;
             if(!RtrOpticalCross(stack,event,crossed)){
                 RTR_PROBE(14,uint3(path,depth,7),float4(power,stack.count));
@@ -352,6 +393,7 @@ RWByteAddressBuffer u_RefinementJobs : register(u18);
 RWByteAddressBuffer u_RefinementDispatch : register(u19);
 
 float3 RtrEdgeMetric(float3 radiance){return sqrt(max(radiance,0)/(1+max(radiance,0)));}
+static const float RtrRefinementRadianceThreshold=0.075f;
 bool RtrNeedsRefinement(uint2 cell,float4 center){
     if(center.a<0)return false; // Straight opaque receivers have a separate resolve.
     float3 reference=RtrEdgeMetric(center.rgb);
@@ -362,7 +404,7 @@ bool RtrNeedsRefinement(uint2 cell,float4 center){
             if(any(neighbor<0)||any(neighbor>=int2(g.grid.xy)))continue;
             float4 other=t_CoarseDielectric.Load(int3(neighbor,0));
             if((center.a>0)!=(other.a>0))return true;
-            if(center.a>0&&any(abs(reference-RtrEdgeMetric(other.rgb))>0.035))return true;
+            if(center.a>0&&any(abs(reference-RtrEdgeMetric(other.rgb))>RtrRefinementRadianceThreshold))return true;
         }
     }
     return false;

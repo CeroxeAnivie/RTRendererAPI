@@ -5,6 +5,7 @@
 #include <jni.h>
 #include "rtxpt_upstream_session.h"
 #include "rtxpt_startup_progress.h"
+#include "rtxpt_d3d12_pipeline_cache.h"
 #include "rtxpt_signal_frames.h"
 #include <donut/engine/TextureCache.h>
 #include <filesystem>
@@ -188,10 +189,10 @@ extern "C" JNIEXPORT jobjectArray JNICALL
 Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_startupProgress(JNIEnv* env, jclass) {
     try {
         const auto progress = rtr::upstream::startup::snapshot();
-        const std::array<std::string, 6> values{
+        const std::array<std::string, 7> values{
             progress.stage, progress.activePso, std::to_string(progress.elapsedMs),
             std::to_string(progress.cacheHits), std::to_string(progress.cacheMisses),
-            progress.terminalState};
+            progress.terminalState, std::to_string(progress.sessionGeneration)};
         auto result = env->NewObjectArray(jsize(values.size()), env->FindClass("java/lang/String"), nullptr);
         if (!result) return nullptr;
         for (jsize index = 0; index < jsize(values.size()); ++index) {
@@ -287,7 +288,7 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_createSession(JNIEnv* env, jclass,
                 auto& pass=path->lighting;
                 owner->signals.Record(device,commands,pass.Outputs(),owner->sequence,owner->revision,
                     pass.publication,pass.timeNanos,pass.deltaNanos,
-                    pass.compactEncoding?(pass.compactResponseEncoding?2:1):0,pass.maximumGi());
+                    pass.compactEncoding?(pass.compactResponseEncoding?2:1):0,pass.maximumGi(),{},pass.materialIndependentDiffuse);
             },[owner,device]{owner->signals.SignalSubmitted(device);});
         });
         std::lock_guard lock(rendererMutex);
@@ -562,6 +563,8 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingAttributes(JNIEnv* e
                     throw std::invalid_argument("Invalid explicit previous-transform flags");
                 if(stride==24&&(!std::isfinite(words[20])||words[20]<0||words[20]>1))
                     throw std::invalid_argument("Invalid surface visibility attribute");
+                if(stride==24&&(!std::isfinite(words[21])||!std::isfinite(words[22])||std::abs(words[21])>128||std::abs(words[22])>128))
+                    throw std::invalid_argument("Invalid normal scroll velocity");
             }
             for(size_t i=0;i<keys.size();++i) {
                 RtrNativeLightingPass::InstanceAttributes value; std::memcpy(&value,values.data()+i*stride,stride*sizeof(float));
@@ -622,7 +625,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingClearAttributes(JNIEnv* env,jclass,jlong handle) {
     try {Get(handle)->session->Enqueue([](auto& app){auto& pass=app.Renderer().lighting;
         pass.ClearTraversalMasks();pass.instanceAttributes.clear();pass.meshBaselines.clear();pass.meshColors.clear();pass.meshReceivers.clear();pass.alphaMeshes.clear();
-        pass.dirtyInstances.clear();pass.dirtyBaselines.clear();pass.dirtyColors.clear();pass.specialInstances.clear();pass.specialRoleCount=0;
+        pass.dirtyInstances.clear();pass.dirtyBaselines.clear();pass.dirtyColors.clear();pass.specialInstances.clear();pass.scrollingNormals.clear();pass.specialRoleCount=0;
         pass.metadataDirty=true;pass.metadataInitialized=false;
     });}catch(const std::exception& error){Throw(env,error);}
 }
@@ -743,10 +746,19 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_frame(JNIEnv* env,jclass,jlong han
             auto& pass = app.Renderer().lighting;
             if (!app.Renderer().FinishLeanSignal()&&pass.active) renderer->signals.Publish(app.DeviceManager().GetDevice(), pass.Outputs(),
                 renderer->sequence, renderer->revision, pass.publication, pass.timeNanos, pass.deltaNanos,
-                pass.compactEncoding ? (pass.compactResponseEncoding ? 2 : 1) : 0, pass.maximumGi());
+                pass.compactEncoding ? (pass.compactResponseEncoding ? 2 : 1) : 0, pass.maximumGi(),{},pass.materialIndependentDiffuse);
         },[](auto& app){app.Renderer().ArmLeanSignal();});
         return completed ? 1 : 0;
     } catch (const std::exception& error) { Throw(env, error); return 0; }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_prewarmDirectChannelMaximum(JNIEnv* env, jclass, jlong handle) {
+    try {
+        Get(handle)->session->Invoke([](auto& app) {
+            app.Renderer().PrewarmDirectChannelMaximum();
+            rtr::upstream::D3D12PipelineCache::CheckpointOwnerCache();
+        });
+    } catch (const std::exception& error) { Throw(env, error); }
 }
 extern "C" JNIEXPORT jboolean JNICALL
 Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingCanPublish(JNIEnv* env, jclass, jlong handle) {

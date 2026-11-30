@@ -14,21 +14,22 @@ public final class RtxptRenderers {
      * @param cacheHits number of compute pipelines loaded from the D3D12 library
      * @param cacheMisses number of compute pipelines created by the driver
      * @param terminalState native startup state
+     * @param sessionGeneration per-process generation, zero before a native session starts
      */
     public record StartupProgress(String stage, String activePso, long elapsedMillis,
-            long cacheHits, long cacheMisses, String terminalState) { }
+            long cacheHits, long cacheMisses, String terminalState, long sessionGeneration) { }
 
     /** Reads the current native startup snapshot without filesystem polling.
      * @return a point-in-time startup snapshot
      */
     public static StartupProgress startupProgress() {
-        if (!RtxptNative.loaded()) return new StartupProgress("waiting", "", 0, 0, 0, "not-started");
+        if (!RtxptNative.loaded()) return new StartupProgress("waiting", "", 0, 0, 0, "not-started", 0);
         String[] values = RtxptNative.startupProgress();
         if (values == null || values.length < 6) {
-            return new StartupProgress("unknown", "", 0, 0, 0, "unknown");
+            return new StartupProgress("unknown", "", 0, 0, 0, "unknown", 0);
         }
         return new StartupProgress(values[0], values[1], parse(values[2]), parse(values[3]),
-                parse(values[4]), values[5]);
+                parse(values[4]), values[5], values.length >= 7 ? parse(values[6]) : 0);
     }
 
     private static long parse(String value) {
@@ -122,6 +123,18 @@ public final class RtxptRenderers {
         try{renderer.nativeLightingPlan(plan);return renderer;}
         catch(RuntimeException|Error failure){try{renderer.close();}catch(RuntimeException|Error cleanup){failure.addSuppressed(cleanup);}throw failure;}
     }
+    /**
+     * Prepares the production direct CHANNEL_MAX variants for a native lighting session.
+     * Call on the renderer owner thread after its first native lighting frame to warm both
+     * single-group CHANNEL_MAX direct variants. Larger groups are prepared on demand.
+     * This can block for pipeline creation and does not submit a frame.
+     */
+    public static void prewarmDirectChannelMaximum(Renderer renderer) {
+        if (!(renderer instanceof RtxptRenderer rtxpt))
+            throw new IllegalArgumentException("Expected an RTXPT renderer");
+        rtxpt.prewarmDirectChannelMaximum();
+    }
+
     /**
      * Opens native lighting with DLSS Ray Reconstruction enabled.
      * @param plan initial native lighting plan

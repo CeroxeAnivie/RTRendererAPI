@@ -887,7 +887,7 @@ public:
                 if(users!=m_materialMeshes.end()&&!users->second.empty())next.indexOfRefraction=entry.ior;
                 if(entry.boundary){
                     next.extinction={entry.absorption.x,entry.absorption.y,entry.absorption.z};
-                    next.mediumPriorityPlusOne=uint32_t(entry.priority)+1;
+                    next.mediumPriorityPlusOne=(uint32_t(entry.priority)+1) | (entry.continuation?0x100u:0u);
                 }
             }
             if(std::memcmp(&row,&next,sizeof(row))!=0){row=next;dirty.push_back(slot);}
@@ -1630,6 +1630,7 @@ private:
         int psdDominant = -1;
         int psdBlockMotionVectors = 0;
         bool boundary = false;
+        bool continuation = false;
         donut::math::float3 absorption = 0.f;
         int priority = 0;
     };
@@ -1750,7 +1751,7 @@ private:
     static bool SameMaterial(const MaterialEntry& a,const MaterialEntry& b){
         const auto& x=*a.material;const auto& y=*b.material;
         return a.textures==b.textures&&a.ior==b.ior&&a.psdExclude==b.psdExclude&&a.psdDominant==b.psdDominant
-            &&a.psdBlockMotionVectors==b.psdBlockMotionVectors&&a.boundary==b.boundary&&a.priority==b.priority
+            &&a.psdBlockMotionVectors==b.psdBlockMotionVectors&&a.boundary==b.boundary&&a.continuation==b.continuation&&a.priority==b.priority
             &&std::memcmp(&a.absorption,&b.absorption,sizeof(a.absorption))==0
             &&std::memcmp(&x.baseOrDiffuseColor,&y.baseOrDiffuseColor,sizeof(x.baseOrDiffuseColor))==0
             &&std::memcmp(&x.emissiveColor,&y.emissiveColor,sizeof(x.emissiveColor))==0
@@ -2194,8 +2195,9 @@ private:
             material.domain = donut::engine::MaterialDomain(blend + (material.transmissionFactor > 0 ? 3 : 0));
             for (auto& id : entry.textures) id = reader.value<int64_t>();
             const auto boundary = reader.value<uint32_t>();
-            if (boundary > 1) throw std::invalid_argument("Invalid medium boundary flag");
+            if (boundary > 2) throw std::invalid_argument("Invalid medium boundary flag");
             entry.boundary = boundary != 0;
+            entry.continuation = boundary == 2;
             if (entry.boundary) {
                 entry.absorption.x = reader.value<float>(); entry.absorption.y = reader.value<float>();
                 entry.absorption.z = reader.value<float>(); entry.priority = reader.value<int32_t>();

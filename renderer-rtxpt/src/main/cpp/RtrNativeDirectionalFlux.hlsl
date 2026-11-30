@@ -9,6 +9,7 @@ struct RtrDirectionalFluxJob {
     float4 originReach,stepXArea,stepY,direction;
     float4 fluxPerArea;
     uint4 extentSeed;
+    int4 lattice;
 };
 struct RtrDirectionalFluxParameters {
     row_major float4x4 worldToClip;
@@ -22,6 +23,7 @@ struct RtrOpticalTriangleEmitter {
     uint4 volumeSlots;
 };
 ConstantBuffer<RtrDirectionalFluxParameters> f : register(b1);
+bool RtrMaterialIndependentDiffuse(){return (f.finite.w&1u)!=0;}
 RWTexture2DArray<uint> u_Flux : register(u16);
 RWTexture2DArray<uint> u_ExactFlux : register(u17);
 StructuredBuffer<RtrOpticalTriangleEmitter> t_TriangleEmitters : register(t16);
@@ -185,11 +187,15 @@ void RtrDepositExactFlux(float2 pixel,float halfWidth,uint instance,float3 posit
 void RtrDepositOpticalFlux(RayDesc ray,float3 flux,float projectedArea,RtrDielectricStack stack,bool finite)
 {
     RtrOpticalHit receiver;
-    float3 hitPosition,travel,power;
+    float3 hitPosition,travel,power;bool straight;
     // Cover blockers along the bent path for both source types. The reverse
     // directional shadow query only covers the segment before launch.
     const uint terminalRoles=RtrReceiverRole|RtrOpticalBlockerRole;
-    if(!RtrTraceTransmittedLight(ray,stack,terminalRoles,receiver,hitPosition,travel,power))return;
+    // Directional straight paths are evaluated at the receiver. Diffuse
+    // output mode only selects whether to apply albedo after resolving flux.
+    const bool separateStraight=!finite;
+    if(!RtrTraceTransmittedLight(ray,stack,terminalRoles,receiver,hitPosition,travel,power,straight,separateStraight,false))return;
+    if(separateStraight&&straight)return;
     float2 pixel;
     if(!RtrFluxProject(hitPosition,finite,pixel))return;
     const float3 relativePosition=hitPosition-g.cameraNear.xyz;
@@ -249,8 +255,14 @@ void RtrDepositOpticalFlux(RayDesc ray,float3 flux,float projectedArea,RtrDielec
         hasGuide=hasGuide||hasCoarseGuide;
     }
     // The full-resolution fallback handles a missed receiver with bounded visibility work.
-    if(!hasGuide)RtrDepositExactFlux(pixel*pixelSpan,clamp(exactHalfWidth,.5f,MaxHalfWidth),
-        receiver.instance,relativePosition,normal,samplePower);
+    if(!hasGuide){
+        // Restrict visibility work to the central patch. Keep the original beam's
+        // flux density when clipping its support to this smaller receiver footprint.
+        const float halfWidthChecked=clamp(exactHalfWidth,.5f,MaxHalfWidth);
+        const float spanFraction=min(1.f,halfWidthChecked/exactHalfWidth);
+        RtrDepositExactFlux(pixel*pixelSpan,halfWidthChecked,receiver.instance,relativePosition,normal,
+            samplePower*(spanFraction*spanFraction));
+    }
 }
 
 void RtrDepositDirectionalFlux(uint group,uint2 lane)
@@ -267,10 +279,9 @@ void RtrDepositDirectionalFlux(uint group,uint2 lane)
     const uint2 cell=uint2(localGroup%groupsX,localGroup/groupsX)*8+lane;
     if(any(cell>=extentSeed.xy))return;
     const float4 originReach=f.jobs[source].originReach,stepXArea=f.jobs[source].stepXArea;
-    RtrDirectionalEmissionTile tile;
-    tile.origin=originReach.xyz;tile.stepX=stepXArea.xyz;tile.stepY=f.jobs[source].stepY.xyz;
-    tile.direction=f.jobs[source].direction.xyz;tile.extent=extentSeed.xy;tile.seed=extentSeed.z;
-    RayDesc ray=RtrEmitDirectionalFlux(tile,cell,g.gi.z,originReach.w);
+    const int2 latticeCell=f.jobs[source].lattice.xy+int2(cell);
+    RayDesc ray=RtrEmitDirectionalLatticeFlux(originReach.xyz,stepXArea.xyz,f.jobs[source].stepY.xyz,
+        f.jobs[source].direction.xyz,latticeCell,extentSeed.z,g.gi.z,originReach.w);
     RtrDepositOpticalFlux(ray,f.jobs[source].fluxPerArea.xyz,stepXArea.w,RtrDielectricEmptyStack(),false);
 }
 
@@ -367,6 +378,38 @@ void RtrMergeDirectionalLevels(uint2 bin)
     [unroll]for(uint c=0;c<3;++c)u_Flux[uint3(bin,c)]=asuint(flux[c]);
 }
 
+float3 RtrStraightDirectionalSource(RtrReceiver receiver,uint first,uint end)
+{
+    if(first==end)return 0;
+    // A source shares its axes, lattice spacing and incident light across all
+    // tiles. The host partitions disjoint half-open rectangles after snapping.
+    const RtrDirectionalFluxJob source=f.jobs[first];
+    const float3 direction=source.direction.xyz;
+    const float cosine=-dot(direction,receiver.geometricNormal);
+    if(cosine<=0)return 0;
+    const float2 cell=float2(dot(receiver.position,source.stepXArea.xyz),
+        dot(receiver.position,source.stepY.xyz))/source.stepXArea.w;
+    uint tile=first;
+    [loop]for(;tile<end;++tile){
+        const float2 lower=float2(f.jobs[tile].lattice.xy);
+        if(all(cell>=lower)&&all(cell<lower+float2(f.jobs[tile].extentSeed.xy)))break;
+    }
+    if(tile==end)return 0;
+
+    const float4 originReach=f.jobs[tile].originReach;
+    const float along=dot(receiver.position-originReach.xyz,direction);
+    if(along<=g.gi.z)return 0;
+    const float tolerance=RtrFluxPlaneTolerance(receiver.position);
+    RayDesc ray;ray.Origin=receiver.position-along*direction;ray.Direction=direction;
+    ray.TMin=g.gi.z;ray.TMax=along+tolerance;
+    RtrOpticalHit hit;float3 position,travel,power;bool straight;
+    if(!RtrTraceTransmittedLight(ray,RtrDielectricEmptyStack(),RtrReceiverRole|RtrOpticalBlockerRole,
+            hit,position,travel,power,straight,true,true)||hit.instance!=receiver.instance||hit.geometry!=receiver.geometry
+            ||any(abs(position-receiver.position)>tolerance))return 0;
+    ray.Direction=-direction;ray.TMax=originReach.w;
+    return source.fluxPerArea.xyz*(power*cosine)*RtrShadowRay(ray);
+}
+
 void RtrResolveDirectionalFlux(uint2 pixel)
 {
     [branch]if(f.grid.z==1){RtrPrepareFluxReceiver(pixel);return;}
@@ -378,7 +421,10 @@ void RtrResolveDirectionalFlux(uint2 pixel)
     uint3 exact=0;
     [branch]if(u_Flux[uint3(RtrFluxExactBin(pixel),RtrFluxExactPresent)]!=0)
         exact=RtrOpticalFluxLoad(u_ExactFlux,pixel);
-    if((taps.nonzero==0&&!any(exact))||!RtrTrace(g.cameraNear.xyz,RtrFluxCameraRay(center),1e20,RtrReceiverRole,receiver))return;
+    const bool separateAlbedo=RtrMaterialIndependentDiffuse();
+    const bool analyticDirectional=f.finite.x==0;
+    if((!analyticDirectional&&taps.nonzero==0&&!any(exact))||!RtrTrace(g.cameraNear.xyz,RtrFluxCameraRay(center),1e20,RtrReceiverRole,receiver))return;
+    if(analyticDirectional&&receiver.diffuseWeight<=0)return;
     const float3 relativePosition=receiver.position-g.cameraNear.xyz;
     // Irradiance is independent of albedo. Coplanar triangles in an instance
     // share incident light, then each output pixel applies its own material.
@@ -387,8 +433,14 @@ void RtrResolveDirectionalFlux(uint2 pixel)
         RtrFluxPlaneTolerance(relativePosition),f.finite.x==0);
     if(any(exact))flux+=RtrOpticalFluxResolve(exact,f.inverseScale.xyz,
         RtrFluxWorldPixelArea(float2(pixel),float2(1,1),relativePosition,receiver.geometricNormal));
+    [branch]if(analyticDirectional){
+        const uint sourceSplit=f.finite.w>>1;
+        flux+=RtrStraightDirectionalSource(receiver,0,sourceSplit);
+        flux+=RtrStraightDirectionalSource(receiver,sourceSplit,f.finite.z);
+    }
     const float inversePi=0.3183098861837907f;
-    float3 radiance=flux*(receiver.albedo*(inversePi*receiver.diffuseWeight))*receiver.visibility*(1-receiver.fog);
+    const float3 albedo=separateAlbedo?float3(1,1,1):receiver.albedo;
+    float3 radiance=flux*(albedo*(inversePi*receiver.diffuseWeight))*receiver.visibility*(1-receiver.fog);
     if(!all(isfinite(radiance)))return;
     float4 value=u_Indirect[pixel];
     u_Indirect[pixel]=float4(min(value.rgb+max(radiance,0),65504),receiver.opacity);

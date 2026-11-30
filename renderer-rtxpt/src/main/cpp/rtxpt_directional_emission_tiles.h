@@ -1,8 +1,12 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <span>
+#include <vector>
 
 namespace rtr::optical {
 
@@ -51,6 +55,50 @@ inline unsigned PartitionDirectionalEmission(std::span<DirectionalEmissionBounds
     const size_t leftCapacity=std::clamp(tiles.size()*splitAt/volumes.size(),size_t{1},tiles.size()-1);
     const unsigned left=PartitionDirectionalEmission(volumes.first(splitAt),tiles.first(leftCapacity));
     return left+PartitionDirectionalEmission(volumes.subspan(splitAt),tiles.subspan(left));
+}
+
+struct DirectionalEmissionGrid {
+    float spacing=0;
+    unsigned tileCount=0;
+};
+
+// The returned X/Y bounds are integer coordinates in one world-anchored
+// lattice. Partition after snapping, so adjacent apertures cannot emit the
+// same cell twice. Bounds are exclusive at the upper edge.
+inline DirectionalEmissionGrid BuildDirectionalEmissionGrid(std::span<DirectionalEmissionBounds> volumes,
+        std::vector<DirectionalEmissionBounds>& snapped, std::span<DirectionalEmissionBounds> tiles,
+        uint32_t sampleBudget){
+    if(sampleBudget==0)return {};
+    unsigned count=PartitionDirectionalEmission(volumes,tiles);
+    if(!count)return {};
+    double area=0, farthest=0;
+    for(const auto& tile:tiles.first(count)){
+        area+=tile.Area();
+        for(unsigned axis=0;axis<2;++axis)
+            farthest=std::max({farthest,std::abs(double(tile.lower[axis])),std::abs(double(tile.upper[axis]))});
+    }
+    if(!(area>0&&std::isfinite(area)))return {};
+    // Leave room for subcell jitter in the shader's FP32 lattice coordinates.
+    const double minimum=std::max({std::sqrt(area/sampleBudget),std::ldexp(farthest,-21),
+        std::sqrt(double(std::numeric_limits<float>::min()))});
+    constexpr unsigned DensityLevelsPerOctave=4;
+    int level=int(std::ceil(std::log2(minimum)*DensityLevelsPerOctave));
+    snapped.resize(volumes.size());
+    for(;;++level){
+        const float spacing=float(std::exp2(double(level)/DensityLevelsPerOctave));
+        if(!std::isfinite(spacing*spacing))return {};
+        for(size_t i=0;i<volumes.size();++i){
+            snapped[i]=volumes[i];
+            for(unsigned axis=0;axis<2;++axis){
+                snapped[i].lower[axis]=float(std::floor(double(volumes[i].lower[axis])/spacing));
+                snapped[i].upper[axis]=float(std::ceil(double(volumes[i].upper[axis])/spacing));
+            }
+        }
+        count=PartitionDirectionalEmission(snapped,tiles);
+        double sampleCount=0;
+        for(const auto& tile:tiles.first(count))sampleCount+=tile.Area();
+        if(sampleCount<=sampleBudget)return {spacing,count};
+    }
 }
 
 }

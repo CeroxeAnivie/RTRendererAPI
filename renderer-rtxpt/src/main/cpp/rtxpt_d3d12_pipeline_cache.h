@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 #include <bcrypt.h>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -21,6 +22,10 @@ class D3D12PipelineCache final {
 public:
     static constexpr uint64_t MaximumFileBytes = 64ull * 1024 * 1024;
     static constexpr uint64_t MaximumBlobBytes = MaximumFileBytes - 256;
+
+    ~D3D12PipelineCache() {
+        if (s_ownerCache == this) s_ownerCache = nullptr;
+    }
 
     bool Open(ID3D12Device* device, const std::filesystem::path& cacheRoot) noexcept {
         try {
@@ -63,6 +68,7 @@ public:
             if (!m_library && FAILED(device1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&m_library)))) {
                 return false;
             }
+            s_ownerCache = this;
             return true;
         } catch (...) {
             m_library.Reset();
@@ -94,28 +100,52 @@ public:
         return created;
     }
 
-    void Save() noexcept {
-        if (!m_library || !m_dirty || m_file.empty()) return;
+    enum class SaveResult { Unavailable, Clean, Saved, Failed };
+
+    // The embedded session creates and destroys its device on the native owner.
+    static void CheckpointOwnerCache() {
+        if (!s_ownerCache) {
+            std::fprintf(stderr, "RTXPT pipeline cache checkpoint: result=unavailable\n");
+            return;
+        }
+        const char* result = "unavailable";
+        switch (s_ownerCache->Save()) {
+            case SaveResult::Unavailable: break;
+            case SaveResult::Clean: result = "clean"; break;
+            case SaveResult::Saved: result = "saved"; break;
+            case SaveResult::Failed: result = "failed"; break;
+        }
+        std::fprintf(stderr, "RTXPT pipeline cache checkpoint: result=%s, %s\n",
+            result, s_ownerCache->Status().c_str());
+        std::fflush(stderr);
+    }
+
+    SaveResult Save() noexcept {
+        std::lock_guard lock(m_mutex);
+        if (!m_library || m_file.empty()) return SaveResult::Unavailable;
+        if (!m_dirty) return SaveResult::Clean;
         try {
             const SIZE_T size = m_library->GetSerializedSize();
-            if (!size || size > MaximumBlobBytes) return;
+            if (!size || size > MaximumBlobBytes) return SaveResult::Failed;
             std::vector<uint8_t> bytes(size);
-            if (FAILED(m_library->Serialize(bytes.data(), bytes.size()))) return;
+            if (FAILED(m_library->Serialize(bytes.data(), bytes.size()))) return SaveResult::Failed;
 
             const auto digest = Sha256(bytes.data(), bytes.size());
             const auto temporary = m_file.parent_path()
                 / ("pipeline-library-" + std::to_string(GetCurrentProcessId()) + ".tmp");
             TemporaryFileCleanup cleanup(temporary);
             std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-            if (!output) return;
+            if (!output) return SaveResult::Failed;
             output << "RTR-D3D12-PIPELINE-LIBRARY-1\n" << m_identity << '\n' << bytes.size() << '\n' << digest << '\n';
             output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
             output.flush();
-            if (!output) return;
+            if (!output) return SaveResult::Failed;
             output.close();
             if (!output || !MoveFileExW(temporary.c_str(), m_file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-                return;
-        } catch (...) { }
+                return SaveResult::Failed;
+            m_dirty = false;
+            return SaveResult::Saved;
+        } catch (...) { return SaveResult::Failed; }
     }
 
     bool CacheLoaded() const noexcept { return m_cacheLoaded; }
@@ -128,6 +158,7 @@ public:
             + ", driverCreates=" + std::to_string(m_misses) + ", stored=" + std::to_string(m_stores);
     }
 private:
+    static inline thread_local D3D12PipelineCache* s_ownerCache = nullptr;
     class TemporaryFileCleanup final {
     public:
         explicit TemporaryFileCleanup(std::filesystem::path path) : m_path(std::move(path)) {}

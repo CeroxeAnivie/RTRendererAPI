@@ -91,7 +91,7 @@ RtrDielectricBoundary RtrOpticalBoundary(uint surface,uint instance)
     RtrSurfaceMaterial material=t_SurfaceMaterials[surface-1];
     RtrDielectricBoundary boundary;
     boundary.medium.absorption=material.extinction;boundary.medium.ior=material.indexOfRefraction;
-    boundary.priority=material.mediumPriorityPlusOne-1;
+    boundary.priority=(material.mediumPriorityPlusOne&0xffu)-1;
     // One homogeneous volume may have several surface materials. Use its
     // canonical row for tie-breaking and for matching entry, exit and camera seed.
     boundary.materialId=RtrOpticalVolumeSurface(instance);boundary.volumeId=instance;
@@ -102,6 +102,12 @@ struct RtrOpticalEvent {
     uint2 entries[RTR_DIELECTRIC_CAPACITY],exits[RTR_DIELECTRIC_CAPACITY];
     uint entryCount,exitCount;
 };
+
+bool RtrUnpairedContinuation(uint surface,RtrOpticalEvent event)
+{
+    return (event.entryCount==0||event.exitCount==0)&&
+        (t_SurfaceMaterials[surface-1].mediumPriorityPlusOne&0x100u)!=0;
+}
 
 bool RtrOpticalAppend(inout uint2 sides[RTR_DIELECTRIC_CAPACITY],inout uint count,uint2 side)
 {
@@ -148,7 +154,8 @@ bool RtrOpticalGather(RayDesc ray,RtrOpticalHit hit,uint terminalRoles,
         uint instance=q.CandidateInstanceIndex();
         uint roles=uint(t_InstanceAttributes[instance].rolesVisibility.x);
         if((roles&RtrMediumRole)==0){
-            if(terminalRoles!=0&&RtrOpticalAcceptTerminal(instance,q.CandidateGeometryIndex(),
+            if(terminalRoles!=0&&
+                RtrOpticalAcceptTerminal(instance,q.CandidateGeometryIndex(),
                 q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),q.CandidateTriangleFrontFace(),terminalRoles))
                 q.CommitNonOpaqueTriangleHit();
             continue;
@@ -157,7 +164,9 @@ bool RtrOpticalGather(RayDesc ray,RtrOpticalHit hit,uint terminalRoles,
         uint geometry=q.CandidateGeometryIndex(),primitive=q.CandidatePrimitiveIndex();
         uint surface=RtrSurfaceIndex(t_GeometryBaselines[t_Instances[instance].firstGeometryIndex+geometry],primitive);
         if(surface==0||t_SurfaceMaterials[surface-1].mediumPriorityPlusOne==0)continue;
-        if(dot(RtrOpticalOutward(instance,geometry,primitive),ray.Direction)<0){
+        const float3 outward=RtrOpticalOutward(instance,geometry,primitive);
+        const bool entering=dot(outward,ray.Direction)<0;
+        if(entering){
             valid=RtrOpticalAppend(event.entries,event.entryCount,uint2(surface,instance));
         }else valid=RtrOpticalAppend(event.exits,event.exitCount,uint2(surface,instance));
     }

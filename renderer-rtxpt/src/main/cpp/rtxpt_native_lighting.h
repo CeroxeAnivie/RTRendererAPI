@@ -58,6 +58,7 @@ public:
     bool active=false,metadataDirty=true;
     bool metadataInitialized=false;
     std::unordered_set<std::string> specialInstances;
+    std::unordered_set<std::string> scrollingNormals;
     bool instanceCandidates=false,maskedScalarCandidates=false;
     bool diagnosticDecomposition=false;
     RtrNativeRR reconstruction;
@@ -78,6 +79,7 @@ public:
     // The built-in evaluator is deterministic and independent of frame time.
     // Only managed, non-skinned scenes opt in with an authoritative generation.
     bool retainSignalsAllowed=false,retainedSignals=false,retainedReconstruction=false;
+    bool materialIndependentDiffuse=false;
     uint64_t inputGeneration=0,retainedInputGeneration=0,retainedSourceGeneration=0,retainedMetadata=0;
     uint64_t geometryGeneration=0,lastGeometryGeneration=0;
     uint64_t analyticGeneration=0,retainedAnalyticGeneration=0;
@@ -553,11 +555,14 @@ public:
         }
     }
     void Configure(const std::vector<float>& parameters){
-        if(parameters.size()!=98)throw std::invalid_argument("Native-lighting parameters require 98 words");
+        if(parameters.size()!=98&&parameters.size()!=99)throw std::invalid_argument("Invalid native-lighting parameter count");
         for(auto v:parameters)if(!std::isfinite(v))throw std::invalid_argument("Non-finite native-lighting parameter");
         auto integer=[&](size_t i,uint32_t minimum,uint32_t maximum){float value=parameters[i];
             if(value<float(minimum)||value>float(maximum)||float(uint32_t(value))!=value)throw std::invalid_argument("Invalid native-lighting integer parameter");return uint32_t(value);};
         uint32_t w=integer(40,1,16384),h=integer(41,1,16384),outputs=integer(42,1,RefinementMask|DielectricMask|LegacySignalMask),samples=integer(43,0,8);
+        const bool separateAlbedo=parameters.size()==99&&integer(98,0,1)!=0;
+        if(separateAlbedo&&(!(outputs&2)||samples!=0))
+            throw std::invalid_argument("Material-independent diffuse output requires INDIRECT_DIFFUSE and zero GI samples");
         if((outputs&RefinementMask)&&!(outputs&DielectricMask))throw std::invalid_argument("Dielectric refinement requires its coarse plane");
         if((outputs&48)&&!(outputs&1))throw std::invalid_argument("Directional lighting evidence requires direct gain");
         if(parameters[85]<0)throw std::invalid_argument("Invalid directional source angular radius");
@@ -586,6 +591,8 @@ public:
         // from the actual diagnostic setting, separately from required state.
         integers[72]=0;integers[73]=uint32_t(publication);integers[74]=uint32_t(publication>>32);integers[75]=0;
         for(size_t i=76;i<80;i++)integers[i]=0;
+        if(materialIndependentDiffuse!=separateAlbedo)retainedSignals=false;
+        materialIndependentDiffuse=separateAlbedo;
         constants=prepared;cameraVolumes.reset();active=true;
     }
     static nvrhi::BufferHandle Buffer(nvrhi::IDevice* device,size_t bytes,size_t stride,const char* name,bool raw=false){
@@ -629,12 +636,40 @@ public:
         std::fprintf(stderr,"RTXPT lighting PSO begin: %s variant=%u\n",name,variant);
         std::fflush(stderr);
         const auto start=Clock::now();
+        rtr::upstream::startup::NamedPso active(std::string(name) + " #" + std::to_string(variant));
         auto result=device->createComputePipeline(desc);
         const auto elapsed=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
         std::fprintf(stderr,"RTXPT lighting PSO end: %s variant=%u ms=%.3f ready=%d\n",name,variant,elapsed,result?1:0);
         std::fflush(stderr);
         return result;
     }
+    void PrepareChannelMaximum(nvrhi::IDevice* device, donut::engine::ShaderFactory& factory,
+            nvrhi::IBindingLayout* bindless, unsigned variant, bool direct, unsigned instrumented) {
+        auto& pipeline = direct ? directChannelPipelines[variant] : channelMaxPipelines[instrumented * 8 + variant];
+        if (pipeline) return;
+        const char* capacity = variant >= 6 ? "2" : variant >= 4 ? "4" : (variant & 1) ? "1" : "32";
+        const bool hasAnalytic = variant >= 4 ? !(variant & 1) : !(variant & 2);
+        const std::vector<donut::engine::ShaderMacro> macros{{"RTR_LIGHT_GROUP_CAPACITY", capacity},
+            {"RTR_ANALYTIC_LIGHTS", hasAnalytic ? "1" : "0"},
+            {"RTR_WORK_STATISTICS", instrumented ? "1" : "0"}, {"RTR_MAX_COMPOSITION", "2"}};
+        nvrhi::ComputePipelineDesc desc;
+        desc.bindingLayouts = {layout, bindless};
+        desc.CS = factory.CreateShader(direct ? "app/ProcessingPasses/RtrNativeDirectLighting.hlsl"
+            : "app/ProcessingPasses/RtrNativeLighting.hlsl", "main", &macros, nvrhi::ShaderType::Compute);
+        pipeline = CreateLightingPipeline(device, desc, direct ? "direct-channel-maximum" : "channel-maximum",
+            instrumented * 8 + variant);
+        if (!pipeline) throw std::runtime_error("Channel-maximum lighting pipeline unavailable");
+    }
+
+    void PrewarmDirectChannelMaximum(nvrhi::IDevice* device, donut::engine::ShaderFactory& factory,
+            nvrhi::IBindingLayout* bindless) {
+        if (!RtrSparseLighting::ChannelExecutorEnabled()) return;
+        // Warm the single-group variants for scenes with and without analytic lights.
+        // Prepare selects larger capacities when the published scene requires them.
+        for (unsigned variant : {1u, 3u})
+            PrepareChannelMaximum(device, factory, bindless, variant, true, 0);
+    }
+
     void Prepare(nvrhi::IDevice* device,donut::engine::ShaderFactory& factory,nvrhi::IBindingLayout* bindlessLayout,
             const RtrSparseLighting* sources,uint32_t analyticCount){
         dielectricProbe.Poll();
@@ -764,7 +799,7 @@ public:
             if(!nextPipeline)throw std::runtime_error("Could not prepare dielectric radiance pipeline");
             dielectricLayout=nextLayout;dielectricPipeline=nextPipeline;
         }
-        if(dielectricRadiance&&dielectricProbe.Pending(sequence)&&!dielectricProbe.pipeline){
+        if(dielectricRadiance&&!dielectricProbe.pipeline&&dielectricProbe.NeedsPipeline()){
             auto desc=*dielectricLayout->getDesc();
             desc.bindings.push_back(nvrhi::BindingLayoutItem::RawBuffer_UAV(RtrDielectricProbe::UavSlot));
             auto nextLayout=device->createBindingLayout(desc);
@@ -910,17 +945,8 @@ public:
         // luminance/ID arrays nor a dynamically indexed per-ray stack.
         const unsigned instrumented=workStatisticsEnabled?1:0;
         if(!reconstruction.requested&&channelMaximum)
-            for(unsigned i:{groupVariant,groupVariant+(groupVariant<4?2u:1u)}){
-                const bool directChannel=directOnly&&!instrumented;
-                auto& target=directChannel?directChannelPipelines[i]:channelMaxPipelines[instrumented*8+i];
-                if(target)continue;
-                std::vector<donut::engine::ShaderMacro> macros{{"RTR_LIGHT_GROUP_CAPACITY",i>=6?"2":i>=4?"4":(i&1)?"1":"32"},
-                    {"RTR_ANALYTIC_LIGHTS",(i>=4?(i&1)!=0:(i&2)!=0)?"0":"1"},{"RTR_WORK_STATISTICS",instrumented?"1":"0"},{"RTR_MAX_COMPOSITION","2"}};
-                nvrhi::ComputePipelineDesc pso;pso.bindingLayouts={layout,bindlessLayout};
-                pso.CS=factory.CreateShader(directChannel?directShader:"app/ProcessingPasses/RtrNativeLighting.hlsl","main",&macros,nvrhi::ShaderType::Compute);
-                target=CreateLightingPipeline(device,pso,directChannel?"direct-channel-maximum":"channel-maximum",instrumented*8+i);
-                if(!target)throw std::runtime_error("Channel-maximum lighting pipeline unavailable");
-            }
+            for(unsigned i:{groupVariant,groupVariant+(groupVariant<4?2u:1u)})
+                PrepareChannelMaximum(device, factory, bindlessLayout, i, directOnly && !instrumented, instrumented);
         reconstruction.Prepare(device,factory,layout,bindlessLayout,sourceHistoryLayout,width,height,groupVariant,maximum,allDynamic,channelMaximum);
     }
     float maximumGi()const{return constants.words[70];}
@@ -973,6 +999,8 @@ public:
         command->dispatch((width+7)/8,(height+7)/8);RtrGpuProfile::End(command,scope);
     }
     void TrackInstanceRole(const std::string& name,const InstanceAttributes& value){
+        if(value.surfaceVisibility.y!=0||value.surfaceVisibility.z!=0)scrollingNormals.insert(name);
+        else if(!scrollingNormals.empty())scrollingNormals.erase(name);
         if(value.rolesVisibility.x!=23||value.surfaceVisibility.x!=1)specialInstances.insert(name);else specialInstances.erase(name);
         specialRoleCount=specialInstances.size();
     }
@@ -999,6 +1027,7 @@ public:
         traversalRoles.clear();mediumTraversalCount=0;
     }
     void RetireInstance(const std::string& name){
+        if(!scrollingNormals.empty())scrollingNormals.erase(name);
         if(auto role=traversalRoles.find(name);role!=traversalRoles.end()){
             if(role->second&MediumTraversalRole)--mediumTraversalCount;
             traversalRoles.erase(role);
@@ -1222,7 +1251,7 @@ public:
             if(index>=instanceNamesScratch.size()||!instanceNamesScratch[index]||entry->first!=*instanceNamesScratch[index])entry=instanceSlots.erase(entry);else ++entry;
         }
         UploadAttributeRuns(command,instances,instanceUploadScratch,instanceUploadIndices);
-        specialRoleCount=0;specialInstances.clear();
+        specialRoleCount=0;specialInstances.clear();scrollingNormals.clear();
         for(auto entry=instanceAttributes.begin();entry!=instanceAttributes.end();)if(!instanceSlots.count(entry->first))entry=instanceAttributes.erase(entry);
             else{TrackInstanceRole(entry->first,entry->second);++entry;}
         // Reuse names and map nodes. A dense-index migration must still inspect
@@ -1378,16 +1407,25 @@ public:
         const bool mappedSky=dielectricRadiance&&dielectricSky;
         words[75]=(workStatisticsEnabled?1:0)|((specialRoleCount||!alphaMeshes.empty())?2:0)|(instanceCandidates?4:0)|(seeded?8:0)|((maskedScalarCandidates||surfaceCandidateCount)?32:0)
             |(geometryGeneration!=lastGeometryGeneration?16:0)|(roleMaskTraversal?64:0)|(mappedSky?DielectricSkyFlag:0);
-        words[76]=uint32_t(timeNanos);words[77]=uint32_t(uint64_t(timeNanos)>>32);words[78]=uint32_t(deltaNanos);words[79]=uint32_t(uint64_t(deltaNanos)>>32);
+        words[76]=uint32_t(timeNanos);words[77]=uint32_t(uint64_t(timeNanos)>>32);
+        if(!scrollingNormals.empty()){
+            constexpr int64_t nanosPerSecond=1000000000;
+            auto seconds=timeNanos/nanosPerSecond, nanos=timeNanos%nanosPerSecond;
+            if(nanos<0){--seconds;nanos+=nanosPerSecond;}
+            words[78]=uint32_t(seconds)&65535u;constants.words[79]=float(nanos)*1e-9f;
+        }
         words[39]=lightCount;words[51]=lightRoot;words[59]=treeBase;
         const char* disableReuse=std::getenv("RTR_RTXPT_DISABLE_SIGNAL_REUSE");
         const bool retain=retainSignalsAllowed&&!workStatisticsEnabled&&!diagnosticDecomposition
             &&(!disableReuse||std::string(disableReuse)!="1");
-        const bool probeFrame=dielectricRadiance&&dielectricProbe.Select(sequence,sceneRevision,width,height,constants.words.data());
+        const bool probeFrame=dielectricRadiance&&dielectricProbe.Select(sequence,sceneRevision,width,height,constants.words.data(),timeNanos);
         const bool runFiniteFlux=indirect&&mediumTraversalCount&&directionalFlux.Prepared()&&!directionalFlux.triangles.Empty();
+        if(materialIndependentDiffuse&&reconstruction.requested)
+            throw std::logic_error("Material-independent diffuse output requires reconstruction NONE");
         // RR rewrites its result every evaluation. In this case the finite
         // pass must composite again, without entering the RR history.
         const bool reuse=!probeFrame&&!(runFiniteFlux&&reconstruction.requested)&&retain&&retainedSignals
+            &&(scrollingNormals.empty()||std::memcmp(words+76,retainedConstants.words.data()+76,2*sizeof(uint32_t))==0)
             &&retainedReconstruction==reconstruction.requested&&retainedInputGeneration==inputGeneration
             &&retainedAnalyticGeneration==analyticGeneration
             &&retainedSourceGeneration==sources.work[1]&&retainedMetadata==metadataUploads
@@ -1592,7 +1630,8 @@ public:
                 }
                 if(RtrDirectionalFlux::ValidBounds(bounds))directionalVolumes.push_back(bounds);
             }
-            directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),fluxBindings,constants.words.data(),directionalVolumes,width,height);
+            directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),fluxBindings,constants.words.data(),directionalVolumes,width,height,
+                materialIndependentDiffuse);
         }
         if(sunPenumbra){
             const auto scope=RtrGpuProfile::Begin(command,"DirectionalEdgePenumbra",-1);
@@ -1605,7 +1644,7 @@ public:
         if(seeded)sourceHistoryRead=1-sourceHistoryRead;
         if(reconstruction.requested)reconstruction.Evaluate(device,command,indirect,constants.words.data(),sequence);
         if(runFiniteFlux)directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),fluxBindings,constants.words.data(),
-            {},width,height,reconstruction.requested?reconstruction.result.Get():indirect.Get());
+            {},width,height,materialIndependentDiffuse,reconstruction.requested?reconstruction.result.Get():indirect.Get());
         rememberSignals();
         EncodeOutputs(device,command);++executedFrames;
     }

@@ -10,7 +10,8 @@ public interface NativeLightingControl {
     /** Patch an existing application byte range; capacity stays fixed and generations share the publication timeline. */
     void patchLightingApplicationData(NativeLightingApplicationPatch patch);
     /** Reconstruct the diffuse GI radiance at the lighting-grid extent. Gain and
-     * host base color never enter RR. NONE selects the deterministic raw path. */
+     * host base color never enter RR. NONE selects the deterministic raw path.
+     * DLSS_RR requires {@link NativeLightingPlan.DiffuseOutput#MATERIAL_APPLIED}. */
     void lightingReconstruction(NativeLightingReconstruction value);
     /** GI-only RR evaluation divisor, 1 or 2 per axis. Default 1 preserves the
      * lighting-grid evaluation. Direct gain and both published HDR extents stay

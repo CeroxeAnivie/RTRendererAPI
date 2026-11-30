@@ -76,6 +76,10 @@ IntroSample 是教学入口，官方明确不以性能与最终画质为目标�
 
 `INDIRECT_DIFFUSE` 包含方向光透过闭合介质后落到接收面的漫反射。要加入局部光源，在 `RenderFrameRequest.Builder.opticalTriangleEmitters(...)` 传入该帧全部单面发光三角形。三角形两条边的叉积决定正面，颜色用线性 RGB 辐亮度，`reach` 是世界距离上限。体积内的三角形需给出发光侧包含它的常驻介质实例 ID，并指定确切的 `minimumSceneRevision`；跨界三角形须先拆分。空列表立即停止局部光源的贡献。不透过介质的路径不进入此信号；直接光仍由调用方另行配置。
 
+8.0.0 默认使用 `DiffuseOutput.MATERIAL_APPLIED`，由桥接层乘接收面的反照率。宿主要在更高分辨率合成时应用自己的最终像素材质，可以在 `giSamples == 0` 且订阅 `INDIRECT_DIFFUSE` 的计划上调用 `plan.withDiffuseOutput(NativeLightingPlan.DiffuseOutput.MATERIAL_INDEPENDENT)`。该模式需要 `NativeLightingReconstruction.NONE`。启用 DLSS RR 或切换到与当前重建方式冲突的计划时，接口会拒绝设置。
+
+使用 `lease.frame().diffuseOutput()` 判断当前帧。`MATERIAL_INDEPENDENT` 帧的 RGB 是单位反照率下的透射漫反射辐亮度，包含漫反射权重、可见性和雾衰减。宿主按原编码解码，按接收面重建至目标分辨率，再乘最终像素的线性漫反射反照率并加到场景颜色。Alpha 仍是接收面不透明度。方向光逐接收面求解不改变行进方向的透射束，弯折光路和局部发光三角形继续使用有限采样的光通量沉积。
+
 独立 `DIELECTRIC_RADIANCE` 信号追踪相机侧的闭合介质。宿主知道相机所在介质时，调用 `RenderFrameRequest.Builder.cameraMediumInstanceIds(...)`，传入包含相机的常驻场景实例 ID，并将 `minimumSceneRevision` 设为用于判断包含关系的确切场景版本。空列表表示相机确定在外部；不设置表示未提供。信号的 alpha 为正时，`RGB` 是界面后的线性辐亮度，alpha 是首界面距离；alpha 为负时，`RGB` 是到不透明命中的线性透射率，宿主只应在其深度匹配 `-alpha` 时乘到已有颜色。两种距离均沿归一化的相机射线，以世界单位计；alpha 为零表示没有有效结果。
 
 排查移动时的介质闪烁，在启动渲染进程前设置 `RTR_DIELECTRIC_PROBE_MOTION=x,y,z,firstSequence,count`。坐标使用光追场景的世界坐标，允许负数和小数；`count` 为 1–64。从首个 `sequence >= firstSequence` 且启用介质信号的帧开始，每个渲染器采集接下来的 `count` 个不同帧序号。每帧用该帧相机、抖动和介质纹理尺寸重投影世界点，再追踪覆盖它的 texel 中心射线。

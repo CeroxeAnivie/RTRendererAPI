@@ -21,6 +21,7 @@ public final class MaterialAsset {
     private final boolean doubleSided;
     private final PathDecomposition pathDecomposition;
     private final MotionVectorBlocking motionVectorBlocking;
+    private final boolean mediumContinuation;
 
 
 
@@ -30,12 +31,13 @@ public final class MaterialAsset {
             long emissiveTextureId, Rgb emissiveRadiance, float alphaCutoff,
             float roughness, float metallic, float transmission, float indexOfRefraction,
             boolean doubleSided, PathDecomposition pathDecomposition,
-            MotionVectorBlocking motionVectorBlocking
+            MotionVectorBlocking motionVectorBlocking, boolean mediumContinuation
     ) {
         requireId(id, "id");
         this.blendMode = java.util.Objects.requireNonNull(blendMode, "blendMode");
         this.pathDecomposition = java.util.Objects.requireNonNull(pathDecomposition, "pathDecomposition");
         this.motionVectorBlocking = java.util.Objects.requireNonNull(motionVectorBlocking, "motionVectorBlocking");
+        this.mediumContinuation = mediumContinuation;
         requireOptionalId(baseColorTextureId, "baseColorTextureId");
         requireOptionalId(normalTextureId, "normalTextureId");
         requireOptionalId(metallicRoughnessTextureId, "metallicRoughnessTextureId");
@@ -253,6 +255,9 @@ public final class MaterialAsset {
         return motionVectorBlocking;
     }
 
+    /** True for a closure across which the same homogeneous medium extends outside this mesh. */
+    public boolean mediumContinuation() { return mediumContinuation; }
+
     /**
      * Copies this material into an independent builder.
      * @return initialized material builder
@@ -280,6 +285,7 @@ public final class MaterialAsset {
                 && doubleSided == material.doubleSided
                 && pathDecomposition == material.pathDecomposition
                 && motionVectorBlocking == material.motionVectorBlocking
+                && mediumContinuation == material.mediumContinuation
                 && blendMode == material.blendMode;
     }
 
@@ -290,7 +296,7 @@ public final class MaterialAsset {
                 baseColorTextureId, normalTextureId, metallicRoughnessTextureId,
                 emissiveTextureId, emissiveRadiance,
                 alphaCutoff, roughness, metallic, transmission, indexOfRefraction,
-                doubleSided, pathDecomposition, motionVectorBlocking
+                doubleSided, pathDecomposition, motionVectorBlocking, mediumContinuation
         );
     }
 
@@ -313,6 +319,7 @@ public final class MaterialAsset {
                 + ", doubleSided=" + doubleSided
                 + ", pathDecomposition=" + pathDecomposition
                 + ", motionVectorBlocking=" + motionVectorBlocking
+                + ", mediumContinuation=" + mediumContinuation
                 + ']';
     }
 
@@ -386,6 +393,7 @@ public final class MaterialAsset {
         private boolean doubleSided;
         private PathDecomposition pathDecomposition = PathDecomposition.EXCLUDED;
         private MotionVectorBlocking motionVectorBlocking = MotionVectorBlocking.OFF;
+        private boolean mediumContinuation;
 
         private Builder(long id) {
             requireId(id, "id");
@@ -410,6 +418,7 @@ public final class MaterialAsset {
             doubleSided = source.doubleSided;
             pathDecomposition = source.pathDecomposition;
             motionVectorBlocking = source.motionVectorBlocking;
+            mediumContinuation = source.mediumContinuation;
         }
 
         /**
@@ -670,6 +679,14 @@ public final class MaterialAsset {
             return this;
         }
 
+        /** Marks a partition closure on a closed medium instance for native optical transport.
+         * A coincident receiver or adjacent volume resolves the boundary normally. An unmatched
+         * closure ends the sampled domain in the same medium, without a surface reflection. */
+        public Builder mediumContinuation(boolean value) {
+            mediumContinuation = value;
+            return this;
+        }
+
 
 
 
@@ -688,7 +705,7 @@ public final class MaterialAsset {
                     baseColorTextureId, normalTextureId, metallicRoughnessTextureId,
                     emissiveTextureId, emissiveRadiance,
                     alphaCutoff, roughness, metallic, transmission, indexOfRefraction,
-                    doubleSided, pathDecomposition, motionVectorBlocking
+                    doubleSided, pathDecomposition, motionVectorBlocking, mediumContinuation
             );
         }
     }

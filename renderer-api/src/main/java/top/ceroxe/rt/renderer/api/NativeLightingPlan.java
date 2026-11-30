@@ -5,7 +5,7 @@ import java.util.Set;
 
 /** Requested independent receiver grid and style signal budget. Grid extent never changes camera projection. */
 public record NativeLightingPlan(int width,int height,Set<Signal> signals,int giSamples,float giDistance,
-        float giStrength,NativeLightingStyle style,Directional sun,Directional moon,boolean opaqueFastPath,Encoding encoding,DirectAlphaMode directAlphaMode,float sunAngularRadius,float surfaceWetness,SkyOcclusion skyOcclusion,WetFilmRoughnessResponse wetFilmRoughnessResponse) {
+        float giStrength,NativeLightingStyle style,Directional sun,Directional moon,boolean opaqueFastPath,Encoding encoding,DirectAlphaMode directAlphaMode,float sunAngularRadius,float surfaceWetness,SkyOcclusion skyOcclusion,WetFilmRoughnessResponse wetFilmRoughnessResponse,DiffuseOutput diffuseOutput) {
     public enum Signal {
         DIRECT_GAIN, INDIRECT_DIFFUSE, NORMAL_DISTANCE, RECEIVER_IDENTITY,
         /** Scene-linear directional highlights and optional wet-surface sky sheen; alpha is receiver opacity. RGBA16_FLOAT. */
@@ -36,6 +36,15 @@ public record NativeLightingPlan(int width,int height,Set<Signal> signals,int gi
      * low codes are 128*gain and high codes are 128+127*log(gain)/log(255).
      * COMPACT_UNORM8 retains its original 15.65 maximum and 32*log2 slope. */
     public enum Encoding { HDR_FLOAT16,COMPACT_UNORM8,COMPACT_RESPONSE_UNORM8 }
+    /** Meaning of the scene-linear RGB published in {@link Signal#INDIRECT_DIFFUSE}. */
+    public enum DiffuseOutput {
+        /** Diffuse radiance with receiver albedo applied by the renderer. */
+        MATERIAL_APPLIED,
+        /** Transmitted diffuse radiance for unit RGB albedo. Reconstruct the signal, then multiply
+         * by the final receiver's linear diffuse albedo. Opacity and encoding are unchanged.
+         * Requires INDIRECT_DIFFUSE, zero GI samples and reconstruction NONE. */
+        MATERIAL_INDEPENDENT
+    }
     /** Toward-source normalized direction, style weight in [0,1], and linear RGB. */
     public record Directional(float x,float y,float z,float weight,float red,float green,float blue) {
         public Directional {
@@ -63,7 +72,10 @@ public record NativeLightingPlan(int width,int height,Set<Signal> signals,int gi
     public NativeLightingPlan {
         if(width<1||height<1||width>16384||height>16384)throw new IllegalArgumentException("Lighting grid must be in [1,16384] on each axis");
         Objects.requireNonNull(wetFilmRoughnessResponse);
+        Objects.requireNonNull(diffuseOutput);
         signals=Set.copyOf(Objects.requireNonNull(signals));Objects.requireNonNull(style);Objects.requireNonNull(encoding);Objects.requireNonNull(directAlphaMode);
+        if(diffuseOutput==DiffuseOutput.MATERIAL_INDEPENDENT&&(!signals.contains(Signal.INDIRECT_DIFFUSE)||giSamples!=0))
+            throw new IllegalArgumentException("Material-independent diffuse output requires INDIRECT_DIFFUSE and zero GI samples");
         if(style.maximumGain()>65504)throw new IllegalArgumentException("Native gain must fit the declared RGBA16_FLOAT output range");
         if(encoding==Encoding.COMPACT_UNORM8&&style.maximumGain()>15.65f)
             throw new IllegalArgumentException("Compact gain supports a declared maximum of 15.65");
@@ -84,6 +96,13 @@ public record NativeLightingPlan(int width,int height,Set<Signal> signals,int gi
             throw new IllegalArgumentException("Surface wetness must be finite and in [0,1]");
         if(giSamples<0||giSamples>8||!Float.isFinite(giDistance)||giDistance<=0||!Float.isFinite(giStrength)||giStrength<0)
             throw new IllegalArgumentException("GI requires 0..8 samples, positive finite distance and nonnegative finite strength");
+    }
+    public NativeLightingPlan(int width,int height,Set<Signal> signals,int giSamples,float giDistance,float giStrength,
+            NativeLightingStyle style,Directional sun,Directional moon,boolean opaqueFastPath,Encoding encoding,
+            DirectAlphaMode directAlphaMode,float sunAngularRadius,float surfaceWetness,SkyOcclusion skyOcclusion,
+            WetFilmRoughnessResponse wetFilmRoughnessResponse){
+        this(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,encoding,directAlphaMode,
+                sunAngularRadius,surfaceWetness,skyOcclusion,wetFilmRoughnessResponse,DiffuseOutput.MATERIAL_APPLIED);
     }
     public NativeLightingPlan(int width,int height,Set<Signal> signals,int giSamples,float giDistance,float giStrength,
             NativeLightingStyle style,Directional sun,Directional moon,boolean opaqueFastPath,Encoding encoding,
@@ -113,24 +132,29 @@ public record NativeLightingPlan(int width,int height,Set<Signal> signals,int gi
         this(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,Encoding.HDR_FLOAT16);
     }
     public NativeLightingPlan withEncoding(Encoding value){
-        return new NativeLightingPlan(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,value,directAlphaMode,sunAngularRadius,surfaceWetness,skyOcclusion,wetFilmRoughnessResponse);
+        return new NativeLightingPlan(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,value,directAlphaMode,sunAngularRadius,surfaceWetness,skyOcclusion,wetFilmRoughnessResponse,diffuseOutput);
     }
     public NativeLightingPlan withDirectAlphaMode(DirectAlphaMode value){
-        return new NativeLightingPlan(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,encoding,value,sunAngularRadius,surfaceWetness,skyOcclusion,wetFilmRoughnessResponse);
+        return new NativeLightingPlan(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,encoding,value,sunAngularRadius,surfaceWetness,skyOcclusion,wetFilmRoughnessResponse,diffuseOutput);
     }
     /** Reference angular radius for the cropped, distant sun/moon disk approximation. */
     public NativeLightingPlan withSunAngularRadius(float radians){
-        return new NativeLightingPlan(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,encoding,directAlphaMode,radians,surfaceWetness,skyOcclusion,wetFilmRoughnessResponse);
+        return new NativeLightingPlan(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,encoding,directAlphaMode,radians,surfaceWetness,skyOcclusion,wetFilmRoughnessResponse,diffuseOutput);
     }
     /** Amount of a dielectric film on sky-exposed, upward-facing opaque receivers, zero for dry surfaces. */
     public NativeLightingPlan withSurfaceWetness(float amount){
-        return new NativeLightingPlan(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,encoding,directAlphaMode,sunAngularRadius,amount,skyOcclusion,wetFilmRoughnessResponse);
+        return new NativeLightingPlan(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,encoding,directAlphaMode,sunAngularRadius,amount,skyOcclusion,wetFilmRoughnessResponse,diffuseOutput);
     }
     public NativeLightingPlan withWetFilmRoughnessResponse(float start,float end,float scale){
-        return new NativeLightingPlan(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,encoding,directAlphaMode,sunAngularRadius,surfaceWetness,skyOcclusion,new WetFilmRoughnessResponse(start,end,scale));
+        return new NativeLightingPlan(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,encoding,directAlphaMode,sunAngularRadius,surfaceWetness,skyOcclusion,new WetFilmRoughnessResponse(start,end,scale),diffuseOutput);
     }
     public NativeLightingPlan withSkyOcclusion(float strength,float reach){
-        return new NativeLightingPlan(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,encoding,directAlphaMode,sunAngularRadius,surfaceWetness,new SkyOcclusion(strength,reach),wetFilmRoughnessResponse);
+        return new NativeLightingPlan(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,encoding,directAlphaMode,sunAngularRadius,surfaceWetness,new SkyOcclusion(strength,reach),wetFilmRoughnessResponse,diffuseOutput);
+    }
+    /** Select the diffuse RGB contract. See {@link DiffuseOutput} for supported combinations. */
+    public NativeLightingPlan withDiffuseOutput(DiffuseOutput value){
+        return new NativeLightingPlan(width,height,signals,giSamples,giDistance,giStrength,style,sun,moon,opaqueFastPath,
+                encoding,directAlphaMode,sunAngularRadius,surfaceWetness,skyOcclusion,wetFilmRoughnessResponse,value);
     }
     /** Null sun uses the frame environment (whose style intensity must be in [0,1]); null moon is disabled. */
     public NativeLightingPlan(int width,int height,Set<Signal> signals,int giSamples,float giDistance,float giStrength,NativeLightingStyle style) {
