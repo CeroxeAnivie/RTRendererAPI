@@ -75,6 +75,12 @@ float RtrFluxPlaneTolerance(float3 relativePosition)
     return max(g.gi.z,max(abs(relativePosition.x),max(abs(relativePosition.y),abs(relativePosition.z)))*1.9073486e-6f);
 }
 
+bool RtrSamePlanarNormal(float3 a,float3 b)
+{
+    const float3 delta=a-b;
+    return dot(delta,delta)<1e-10f;
+}
+
 bool RtrFluxAdvanceLevel(inout uint2 extent,inout uint2 offset)
 {
     if(all(extent==1))return false;
@@ -121,12 +127,15 @@ void RtrPrepareFluxReceiver(uint2 bin)
 float RtrMatchFluxGuide(uint2 bin,uint instance,float3 relativePosition,float3 normal,float tolerance)
 {
     float inverseArea=asfloat(u_Flux[uint3(bin,RtrFluxGuideArea)]);
-    if(!(inverseArea>0&&isfinite(inverseArea))||instance!=u_Flux[uint3(bin,RtrFluxGuideInstance)])return 0;
+    if(!(inverseArea>0&&isfinite(inverseArea)))return 0;
+    const bool directional=f.finite.x==0;
+    const bool sameInstance=!directional&&instance==u_Flux[uint3(bin,RtrFluxGuideInstance)];
     float3 binNormal;
     [unroll]for(uint i=0;i<3;++i)
         binNormal[i]=asfloat(u_Flux[uint3(bin,RtrFluxGuideNormal+i)]);
     const float plane=asfloat(u_Flux[uint3(bin,RtrFluxGuidePlane)]);
-    return RtrFluxMatchesPlane(dot(normal,binNormal),dot(binNormal,relativePosition)-plane,tolerance)?inverseArea:0;
+    return RtrFluxMatchesReceiver(directional,sameInstance,dot(normal,binNormal),
+        dot(binNormal,relativePosition)-plane,tolerance)?inverseArea:0;
 }
 
 bool RtrDepositFluxFootprint(float2 pixel,uint2 extent,uint2 offset,float halfWidth,
@@ -187,20 +196,21 @@ void RtrDepositExactFlux(float2 pixel,float halfWidth,uint instance,float3 posit
 void RtrDepositOpticalFlux(RayDesc ray,float3 flux,float projectedArea,RtrDielectricStack stack,bool finite)
 {
     RtrOpticalHit receiver;
-    float3 hitPosition,travel,power;bool straight;
+    float3 hitPosition,travel,power,planarEntry;bool straight;
     // Cover blockers along the bent path for both source types. The reverse
     // directional shadow query only covers the segment before launch.
     const uint terminalRoles=RtrReceiverRole|RtrOpticalBlockerRole;
     // Directional straight paths are evaluated at the receiver. Diffuse
     // output mode only selects whether to apply albedo after resolving flux.
     const bool separateStraight=!finite;
-    if(!RtrTraceTransmittedLight(ray,stack,terminalRoles,receiver,hitPosition,travel,power,straight,separateStraight,false))return;
+    if(!RtrTraceTransmittedLight(ray,stack,terminalRoles,receiver,hitPosition,travel,power,straight,planarEntry,separateStraight,false))return;
     if(separateStraight&&straight)return;
     float2 pixel;
     if(!RtrFluxProject(hitPosition,finite,pixel))return;
     const float3 relativePosition=hitPosition-g.cameraNear.xyz;
     float3 normal=RtrOpticalOutward(receiver.instance,receiver.geometry,receiver.primitive);
     if(dot(normal,relativePosition)>0)normal=-normal;
+    if(!finite&&RtrSamePlanarNormal(normal,planarEntry))return;
     const float incidence=-dot(normal,travel);
     if(!(incidence>0))return;
     const float tolerance=RtrFluxPlaneTolerance(relativePosition);
@@ -211,22 +221,21 @@ void RtrDepositOpticalFlux(RayDesc ray,float3 flux,float projectedArea,RtrDielec
         return;
     }
 
-    // Select a grid that can represent the whole projected emission cell
-    // without squeezing its power into the finest taps. Evaluate area on
-    // the terminal plane, then scale by the pixel spans of each level.
+    // Select the level that fits the directional reconstruction footprint.
+    // Evaluate area on the terminal plane, then scale by the level's pixel span.
     uint2 extent=f.grid.xy,offset=0;
     const float2 pixelSpan=float2(g.grid.xy)/float2(extent);
     const float projectedReceiverArea=incidence*RtrFluxWorldPixelArea(
         (pixel-.5f)*pixelSpan,pixelSpan,relativePosition,normal);
     const float finestArea=float(f.grid.x)*float(f.grid.y);
-    float halfWidth=RtrFluxFootprintHalfWidth(projectedArea,projectedReceiverArea);
+    float halfWidth=RtrDirectionalFootprintHalfWidth(projectedArea,projectedReceiverArea);
     if(!(halfWidth>0.f&&isfinite(halfWidth)))return;
     const float exactHalfWidth=halfWidth*sqrt(pixelSpan.x*pixelSpan.y);
     // The bound limits taps, not energy. The final 1x1 level can represent a
     // still wider beam by depositing only the fraction within the viewport.
     static const float MaxHalfWidth=1.5f;
     [loop]while(halfWidth>MaxHalfWidth&&RtrFluxAdvanceLevel(extent,offset))
-        halfWidth=RtrFluxFootprintHalfWidth(projectedArea,projectedReceiverArea*(finestArea/(float(extent.x)*float(extent.y))));
+        halfWidth=RtrDirectionalFootprintHalfWidth(projectedArea,projectedReceiverArea*(finestArea/(float(extent.x)*float(extent.y))));
     const float2 center=pixel*(float2(extent)/float2(f.grid.xy));
 
     // Blend at the level boundary so tiny view changes do not switch the
@@ -235,7 +244,7 @@ void RtrDepositOpticalFlux(RayDesc ray,float3 flux,float projectedArea,RtrDielec
     const float coarseWeight=halfWidth>1.25f&&RtrFluxAdvanceLevel(nextExtent,nextOffset)
         ?saturate((halfWidth-1.25f)/(MaxHalfWidth-1.25f)):0.f;
     const float2 coarseCenter=pixel*(float2(nextExtent)/float2(f.grid.xy));
-    const float coarseHalfWidth=coarseWeight>0?RtrFluxFootprintHalfWidth(projectedArea,
+    const float coarseHalfWidth=coarseWeight>0?RtrDirectionalFootprintHalfWidth(projectedArea,
         projectedReceiverArea*(finestArea/(float(nextExtent.x)*float(nextExtent.y)))):0.f;
     if((coarseWeight==1||any(center+halfWidth<=0)||any(center-halfWidth>=float2(extent)))&&
         (coarseWeight==0||any(coarseCenter+coarseHalfWidth<=0)||any(coarseCenter-coarseHalfWidth>=float2(nextExtent))))return;
@@ -342,7 +351,7 @@ float3 RtrReconstructFlux(RtrFluxBilinearTaps taps,uint instance,float3 relative
         const float inverseArea=RtrMatchFluxGuide(taps.bins[i],instance,relativePosition,normal,tolerance);
         if(inverseArea>0){
             // Zero-energy bins still carry a shadow signal. Only different
-            // receivers are excluded from reconstruction.
+            // receiver planes (or finite-light receiver instances) are excluded.
             flux+=merged?asfloat(taps.values[i])*weight:float3(taps.values[i])*(weight*inverseArea);
             weightSum+=weight;
         }
@@ -402,12 +411,76 @@ float3 RtrStraightDirectionalSource(RtrReceiver receiver,uint first,uint end)
     const float tolerance=RtrFluxPlaneTolerance(receiver.position);
     RayDesc ray;ray.Origin=receiver.position-along*direction;ray.Direction=direction;
     ray.TMin=g.gi.z;ray.TMax=along+tolerance;
-    RtrOpticalHit hit;float3 position,travel,power;bool straight;
+    RtrOpticalHit hit;float3 position,travel,power,planarEntry;bool straight;
     if(!RtrTraceTransmittedLight(ray,RtrDielectricEmptyStack(),RtrReceiverRole|RtrOpticalBlockerRole,
-            hit,position,travel,power,straight,true,true)||hit.instance!=receiver.instance||hit.geometry!=receiver.geometry
+            hit,position,travel,power,straight,planarEntry,true,true)||hit.instance!=receiver.instance||hit.geometry!=receiver.geometry
             ||any(abs(position-receiver.position)>tolerance))return 0;
     ray.Direction=-direction;ray.TMax=originReach.w;
     return source.fluxPerArea.xyz*(power*cosine)*RtrShadowRay(ray);
+}
+
+// Discover the volume immediately above a receiver without displacing the
+// physical path. Along the normal, the first interior boundary seeds the
+// reverse traversal even when the volume is partitioned into several meshes.
+bool RtrFindPlanarReceiverMedium(RtrReceiver receiver,out RtrDielectricStack stack)
+{
+    stack=RtrDielectricEmptyStack();
+    RayDesc probe;
+    probe.Origin=receiver.position;probe.Direction=receiver.geometricNormal;
+    probe.TMin=RtrOpticalContinuationMin;probe.TMax=1e20f;
+    RtrOpticalHit side;
+    return RtrFindOpticalHit(probe,RtrMediumRole,side)&&side.surface!=0&&
+        dot(probe.Direction,RtrOpticalOutward(side.instance,side.geometry,side.primitive))>0&&
+        RtrOpticalApply(stack,uint2(side.surface,side.instance),true);
+}
+
+float3 RtrPlanarDirectionalSource(RtrReceiver receiver,RtrDielectricStack stack,uint first,uint end)
+{
+    if(first==end)return 0;
+    const RtrDirectionalFluxJob source=f.jobs[first];
+    const float3 normal=receiver.geometricNormal;
+    const float cosine=-dot(source.direction.xyz,normal);
+    const float3 tangent=source.direction.xyz+cosine*normal;
+    const RtrDielectricMedium medium=RtrDielectricActiveMedium(stack);
+    if(cosine<=0||medium.ior==1.f||dot(tangent,tangent)<=1e-12f)return 0;
+    const RtrDielectricInterface scatter=RtrDielectricEvaluateInterface(source.direction.xyz,normal,1.f,medium.ior);
+    if(scatter.totalInternalReflection)return 0;
+
+    RayDesc ray;
+    ray.Origin=receiver.position;ray.Direction=-RtrNormalize(scatter.transmittedDirection);
+    ray.TMin=RtrOpticalContinuationMin;ray.TMax=1e20f;
+    uint3 previous=uint3(RtrNoPreviousBoundary,0,0);
+    float distance=0;
+    static const uint TerminalRoles=RtrReceiverRole|RtrOpticalBlockerRole;
+    [loop]for(uint crossing=0;crossing<24;++crossing){
+        RtrOpticalHit side;
+        // Test one-sided blockers as seen by the incoming light. Medium
+        // crossings still use the actual direction of traversal.
+        if(!RtrFindOpticalHit(ray,RtrMediumRole|TerminalRoles,side,previous,true)||side.surface==0)return 0;
+        const float3 outward=RtrOpticalOutward(side.instance,side.geometry,side.primitive);
+        side.entering=dot(outward,ray.Direction)<0;
+        RtrOpticalEvent event;
+        RtrOpticalHit contact;
+        if(!RtrOpticalGather(ray,side,TerminalRoles,event,contact,true,true)||contact.distance>0||
+            RtrUnpairedContinuation(side.surface,event))return 0;
+        RtrDielectricStack crossed;
+        if(!RtrOpticalCross(stack,event,crossed))return 0;
+        distance+=side.distance;
+        ray.Origin+=side.distance*ray.Direction;
+        previous=uint3(side.instance,side.geometry,side.primitive);
+        const RtrDielectricMedium next=RtrDielectricActiveMedium(crossed);
+        if(next.ior==medium.ior&&all(next.absorption==medium.absorption)){
+            stack=crossed;
+            continue;
+        }
+        if(side.entering||next.ior!=1.f||any(next.absorption)||!RtrSamePlanarNormal(normal,outward))return 0;
+        ray.Direction=-source.direction.xyz;
+        RtrOpticalHit upstream;
+        if(RtrFindOpticalHit(ray,RtrMediumRole,upstream,previous))return 0;
+        const float3 power=RtrDielectricSegmentTransmittance(stack,distance)*(1.f-scatter.reflectance);
+        return source.fluxPerArea.xyz*(power*cosine)*RtrShadowRay(ray);
+    }
+    return 0;
 }
 
 void RtrResolveDirectionalFlux(uint2 pixel)
@@ -426,8 +499,8 @@ void RtrResolveDirectionalFlux(uint2 pixel)
     if((!analyticDirectional&&taps.nonzero==0&&!any(exact))||!RtrTrace(g.cameraNear.xyz,RtrFluxCameraRay(center),1e20,RtrReceiverRole,receiver))return;
     if(analyticDirectional&&receiver.diffuseWeight<=0)return;
     const float3 relativePosition=receiver.position-g.cameraNear.xyz;
-    // Irradiance is independent of albedo. Coplanar triangles in an instance
-    // share incident light, then each output pixel applies its own material.
+    // Reconstruct irradiance on the visible receiver plane, then apply the
+    // output pixel's own material when the requested signal includes albedo.
     float3 flux=0;
     if(taps.nonzero!=0)flux=RtrReconstructFlux(taps,receiver.instance,relativePosition,receiver.geometricNormal,
         RtrFluxPlaneTolerance(relativePosition),f.finite.x==0);
@@ -437,6 +510,11 @@ void RtrResolveDirectionalFlux(uint2 pixel)
         const uint sourceSplit=f.finite.w>>1;
         flux+=RtrStraightDirectionalSource(receiver,0,sourceSplit);
         flux+=RtrStraightDirectionalSource(receiver,sourceSplit,f.finite.z);
+        RtrDielectricStack medium;
+        if(RtrFindPlanarReceiverMedium(receiver,medium)){
+            flux+=RtrPlanarDirectionalSource(receiver,medium,0,sourceSplit);
+            flux+=RtrPlanarDirectionalSource(receiver,medium,sourceSplit,f.finite.z);
+        }
     }
     const float inversePi=0.3183098861837907f;
     const float3 albedo=separateAlbedo?float3(1,1,1):receiver.albedo;

@@ -6,6 +6,15 @@ float RtrFluxFootprintHalfWidth(float emissionArea,float projectedReceiverArea)
     return projectedReceiverArea>0.f?max(.5f,.5f*sqrt(emissionArea/projectedReceiverArea)):0.f;
 }
 
+float RtrDirectionalFootprintHalfWidth(float emissionArea,float projectedReceiverArea)
+{
+    // A jittered ray is a point sample of an emission cell. Reconstruct over
+    // its cell and the adjacent cells to avoid exposing holes or pileups as
+    // the light moves. The splat still carries its original cell's power.
+    const float filterCellWidth=3.f;
+    return RtrFluxFootprintHalfWidth(emissionArea*(filterCellWidth*filterCellWidth),projectedReceiverArea);
+}
+
 // Overlap of a unit pixel interval and the footprint. Divide the product of
 // the two axis overlaps by the square's area to conserve the sample's power.
 float RtrFluxPixelWeight(int texel,float center,float halfWidth)
@@ -17,6 +26,13 @@ float RtrFluxPixelWeight(int texel,float center,float halfWidth)
 bool RtrFluxMatchesPlane(float normalCosine,float planeError,float tolerance)
 {
     return normalCosine>.99999f&&abs(planeError)<=tolerance;
+}
+
+bool RtrFluxMatchesReceiver(bool directional,bool sameInstance,float normalCosine,float planeError,float tolerance)
+{
+    // Directional footprints and their coarser guides represent irradiance on
+    // the visible plane. Splitting that plane into meshes must not clip flux.
+    return (directional||sameInstance)&&RtrFluxMatchesPlane(normalCosine,planeError,tolerance);
 }
 
 #ifdef __HLSL_VERSION

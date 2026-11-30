@@ -76,6 +76,34 @@ static void checkBroadBeam(DirectionalFluxGrid finest,float fineAreaRatio){
     require(peakDensity<=1.000001f,"broad beam amplified irradiance by squeezing energy into fewer bins");
 }
 
+static void checkDirectionalSamplingPhase(){
+    // A fixed receiver straddles two jittered cells as the beam translates.
+    // The one-cell filter exposes a dark hole on this uniform lit plane.
+    constexpr int cells=12,texelsPerCell=8;
+    constexpr int texels=cells*texelsPerCell;
+    constexpr float texelWidth=1.f/texelsPerCell;
+    const float half=RtrDirectionalFootprintHalfWidth(1.f,texelWidth*texelWidth);
+    std::array<float,texels> previous{};
+    float largestStep=0,minimum=1;
+    for(int frame=0;frame<=texelsPerCell;++frame){
+        std::array<float,texels> light{};
+        for(int cell=0;cell<cells;++cell){
+            const float jitter=cell%3==0?.98f:cell%3==1?.02f:.5f;
+            const float center=(cell+jitter)*texelsPerCell+frame;
+            for(int i=int(std::floor(center-half));i<int(std::ceil(center+half));++i)
+                light[(i+texels)%texels]+=RtrFluxPixelWeight(i,center,half)/(2.f*half*texelWidth);
+        }
+        require(abs(std::accumulate(light.begin(),light.end(),0.)-texels)<1e-4,
+            "directional footprint changed the emitted power");
+        for(int i=0;i<texels;++i){
+            minimum=std::min(minimum,light[i]);
+            if(frame)largestStep=std::max(largestStep,abs(light[i]-previous[i]));
+        }
+        previous=light;
+    }
+    require(minimum>.99f&&largestStep<.01f,"directional irradiance exposes the moving emission lattice");
+}
+
 static void checkEmissionTiles(){
     using rtr::optical::DirectionalEmissionBounds;
     using rtr::optical::PartitionDirectionalEmission;
@@ -143,7 +171,33 @@ static void checkDisjointSourceCoverage(){
             "source coverage uses half-open snapped lattice bounds");
 }
 
+static void checkSplitReceiver(){
+    // A unit beam lands just left of a join between coplanar, visible guides.
+    // Splitting the receiver into two instances must give the same irradiance
+    // on each side as retaining it as a single mesh.
+    constexpr float center=3.75f,halfWidth=.5f,tolerance=.003f;
+    auto deposit=[&](bool directional,bool split){
+        std::array<float,2> power{};
+        for(int tap=0;tap<2;++tap){
+            if(RtrFluxMatchesReceiver(directional,!split||tap==0,1,0,tolerance))
+                power[tap]=RtrFluxPixelWeight(3+tap,center,halfWidth)/(2*halfWidth);
+        }
+        return power;
+    };
+    const auto joined=deposit(true,false);
+    require(joined[0]==.75f&&joined[1]==.25f,"invalid unit beam fixture");
+    const auto split=deposit(true,true);
+    std::printf("directional receiver join: unsplit=(%.2f, %.2f), split=(%.2f, %.2f)\n",
+        joined[0],joined[1],split[0],split[1]);
+    require(split==joined,"directional flux falls at a coplanar instance join");
+    require(deposit(false,true)[1]==0,"finite flux crossed the instance restriction");
+    require(!RtrFluxMatchesReceiver(true,false,1,.02f,tolerance),"directional flux reached a different plane");
+    require(!RtrFluxMatchesReceiver(true,false,0,0,tolerance),"directional flux crossed a receiver corner");
+}
+
 int main(){
+    checkSplitReceiver();
+    checkDirectionalSamplingPhase();
     checkEmissionTiles();
     checkWorldAnchoredEmission();
     checkDisjointSourceCoverage();

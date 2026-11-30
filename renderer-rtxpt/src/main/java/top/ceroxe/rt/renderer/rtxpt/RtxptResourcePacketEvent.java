@@ -13,4 +13,7 @@ final class RtxptResourcePacketEvent extends Event {
     @DataAmount(DataAmount.BYTES) long usedBytes;
     @DataAmount(DataAmount.BYTES) long capacityBytes;
     @DataAmount(DataAmount.BYTES) long releasedBytes;
+    @DataAmount(DataAmount.BYTES) long meshInputBytes;
+    int meshInputBlocks;
+    int inheritedMeshes;
 }

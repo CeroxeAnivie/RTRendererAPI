@@ -42,7 +42,7 @@ bool RtrOpticalAcceptTerminal(uint instance,uint geometry,uint primitive,float2 
 }
 
 bool RtrFindOpticalHit(RayDesc ray,uint roles,out RtrOpticalHit hit,
-    uint3 previousBoundary=uint3(RtrNoPreviousBoundary,0,0))
+    uint3 previousBoundary=uint3(RtrNoPreviousBoundary,0,0),bool reverseTerminalFacing=false)
 {
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(t_Scene,RAY_FLAG_NONE,RtrQueryMask(roles),ray);
@@ -54,7 +54,7 @@ bool RtrFindOpticalHit(RayDesc ray,uint roles,out RtrOpticalHit hit,
                 q.CandidatePrimitiveIndex()!=previousBoundary.z)q.CommitNonOpaqueTriangleHit();
         }else if(
             RtrOpticalAcceptTerminal(instance,q.CandidateGeometryIndex(),q.CandidatePrimitiveIndex(),
-                q.CandidateTriangleBarycentrics(),q.CandidateTriangleFrontFace(),roles))
+                q.CandidateTriangleBarycentrics(),q.CandidateTriangleFrontFace()!=reverseTerminalFacing,roles))
             q.CommitNonOpaqueTriangleHit();
     }
     hit=(RtrOpticalHit)0;
@@ -65,7 +65,8 @@ bool RtrFindOpticalHit(RayDesc ray,uint roles,out RtrOpticalHit hit,
         uint geometry=t_Instances[hit.instance].firstGeometryIndex+hit.geometry;
         hit.surface=RtrSurfaceIndex(t_GeometryBaselines[geometry],hit.primitive);
     }else if((roles&RtrOpticalBlockerRole)!=0)
-        hit.blocked=!RtrAcceptCandidate(hit.instance,hit.geometry,hit.primitive,hit.barycentrics,q.CommittedTriangleFrontFace(),RtrReceiverRole);
+        hit.blocked=!RtrAcceptCandidate(hit.instance,hit.geometry,hit.primitive,hit.barycentrics,
+            q.CommittedTriangleFrontFace()!=reverseTerminalFacing,RtrReceiverRole);
     return true;
 }
 
@@ -126,7 +127,7 @@ float RtrOpticalContactTolerance(float distance)
 // contact takes precedence: transport ends in the incident medium rather than
 // crossing a topology-only cap into a zero-thickness gap behind the receiver.
 bool RtrOpticalGather(RayDesc ray,RtrOpticalHit hit,uint terminalRoles,
-    out RtrOpticalEvent event,out RtrOpticalHit contact,bool preserveRayOrigin=false)
+    out RtrOpticalEvent event,out RtrOpticalHit contact,bool preserveRayOrigin=false,bool reverseTerminalFacing=false)
 {
     event=(RtrOpticalEvent)0;
     contact=(RtrOpticalHit)0;
@@ -156,7 +157,7 @@ bool RtrOpticalGather(RayDesc ray,RtrOpticalHit hit,uint terminalRoles,
         if((roles&RtrMediumRole)==0){
             if(terminalRoles!=0&&
                 RtrOpticalAcceptTerminal(instance,q.CandidateGeometryIndex(),
-                q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),q.CandidateTriangleFrontFace(),terminalRoles))
+                q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),q.CandidateTriangleFrontFace()!=reverseTerminalFacing,terminalRoles))
                 q.CommitNonOpaqueTriangleHit();
             continue;
         }
@@ -175,7 +176,8 @@ bool RtrOpticalGather(RayDesc ray,RtrOpticalHit hit,uint terminalRoles,
     contact.distance=originShift+q.CommittedRayT();contact.barycentrics=q.CommittedTriangleBarycentrics();
     contact.worldToObject=q.CommittedWorldToObject3x4();
     if((terminalRoles&RtrOpticalBlockerRole)!=0)
-        contact.blocked=!RtrAcceptCandidate(contact.instance,contact.geometry,contact.primitive,contact.barycentrics,q.CommittedTriangleFrontFace(),RtrReceiverRole);
+        contact.blocked=!RtrAcceptCandidate(contact.instance,contact.geometry,contact.primitive,contact.barycentrics,
+            q.CommittedTriangleFrontFace()!=reverseTerminalFacing,RtrReceiverRole);
     return true;
 }
 

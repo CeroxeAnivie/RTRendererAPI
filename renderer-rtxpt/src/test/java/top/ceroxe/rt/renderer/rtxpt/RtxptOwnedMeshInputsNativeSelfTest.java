@@ -2,6 +2,7 @@ package top.ceroxe.rt.renderer.rtxpt;
 
 import java.nio.*;
 import java.nio.file.*;
+import java.lang.foreign.Arena;
 import java.util.*;
 import top.ceroxe.rt.renderer.api.*;
 
@@ -18,17 +19,82 @@ public final class RtxptOwnedMeshInputsNativeSelfTest {
         renderer.submit(RenderFrameRequest.builder(sequence,64,64,CameraState.lookAt(0,0,3,0,0,0).build()).minimumSceneRevision(sequence).build());access.awaitIdle();
         try(var frame=lighting.acquireLightingFrame().orElseThrow()){require(frame.frame().sequence()==sequence,"Transferred geometry returned stale output");}
     }
+    private static ByteBuffer storage(Arena arena,int elements,int elementBytes){
+        return arena.allocate((long)elements*elementBytes,elementBytes).asByteBuffer().order(ByteOrder.nativeOrder());
+    }
+    private static void verifyLargePublication(NativeLightingPlan plan)throws ReflectiveOperationException{
+        // Make wire bandwidth large without millions of source triangles or
+        // unrelated BLAS work. Shared optional attributes still belong to
+        // distinct mesh generations, with different visible positions.
+        final int meshCount=5,verticesPerMesh=1_800_000;
+        var config=RtxptRenderers.nativeLightingConfiguration().copyBuilder().resources(RendererResourceOptions.high()).build();
+        try(var storage=Arena.ofShared();var renderer=RtxptRenderers.openNativeLighting(config,plan)){
+            var lighting=renderer.extension(NativeLightingControl.class).orElseThrow();
+            var access=renderer.extension(RtxptAccess.class).orElseThrow();
+            lighting.lightingReconstruction(NativeLightingReconstruction.NONE);
+            renderer.apply(SceneTransaction.builder(1).resetScene().upsert(MaterialAsset.builder(1).doubleSided(true).build())
+                    .upsert(mesh(1,0)).upsert(SceneInstance.builder(11,1).build()).build());
+            submit(renderer,lighting,access,1,11);
+
+            var normals=storage(storage,verticesPerMesh*3,Float.BYTES).asFloatBuffer();
+            var tangents=storage(storage,verticesPerMesh*4,Float.BYTES).asFloatBuffer();
+            var uvs=storage(storage,verticesPerMesh*2,Float.BYTES).asFloatBuffer().asReadOnlyBuffer();
+            var colors=storage(storage,verticesPerMesh,Integer.BYTES).asIntBuffer();
+            for(int i=0;i<4;i++){
+                normals.put(i*3+2,1);tangents.put(i*4,1).put(i*4+3,1);colors.put(i,-1);
+            }
+            var indices=storage(storage,INDICES.length,Integer.BYTES).asIntBuffer().put(0,INDICES).asReadOnlyBuffer();
+            var materials=storage(storage,2,Long.BYTES).asLongBuffer().put(0,1).put(1,1).asReadOnlyBuffer();
+            var change=SceneTransaction.builder(2);
+            var visible=new long[meshCount+1];visible[0]=11;
+            long payload=0;
+            for(int i=0;i<meshCount;i++){
+                long id=2L+i;visible[i+1]=id+100;
+                var positions=storage(storage,verticesPerMesh*3,Float.BYTES).asFloatBuffer().put(0,POSITIONS);
+                for(int vertex=0;vertex<4;vertex++)positions.put(vertex*3+2,.1f*(i+1));
+                var mesh=MeshAsset.wrapImmutableDirect(id,positions.asReadOnlyBuffer(),normals.asReadOnlyBuffer(),
+                        tangents.asReadOnlyBuffer(),uvs,uvs,colors.asReadOnlyBuffer(),indices,materials);
+                payload+=RendererResourceOptions.meshBytes(mesh);
+                change.upsert(mesh).upsert(SceneInstance.builder(visible[i+1],id).build());
+            }
+            require(payload>(512L<<20),"Fixture must exceed the old batch limit");
+            renderer.apply(change.build());submit(renderer,lighting,access,2,visible);
+            var handleField=RtxptRenderer.class.getDeclaredField("handle");handleField.setAccessible(true);
+            var retained=RtxptNative.meshInputRetentionState(handleField.getLong(renderer));
+            require(retained[0]>(512L<<20)&&retained[2]==meshCount+1,"Large publication did not reach native geometry");
+            renderer.apply(SceneTransaction.builder(3).build());submit(renderer,lighting,access,3,visible);
+            renderer.apply(SceneTransaction.builder(4).resetScene().build());submit(renderer,lighting,access,4);
+            require(RtxptNative.meshInputRetentionState(handleField.getLong(renderer))[0]==0,"Large publication leaked native mesh blocks");
+            System.out.println("LARGE_MESH_PUBLICATION PASS payloadBytes="+payload+" nativeBytes="+retained[0]+" frames=4 resetReleased=true");
+        }
+    }
     public static void main(String[] args)throws Exception{
         var output=Path.of(args[0]);Files.createDirectories(output);RtxptNative.load();
+        var plan=new NativeLightingPlan(64,64,Set.of(NativeLightingPlan.Signal.DIRECT_GAIN,NativeLightingPlan.Signal.NORMAL_DISTANCE),0,6,0,NativeLightingStyle.defaults());
+        if(args.length>1&&args[1].equals("--large")){verifyLargePublication(plan);return;}
         rejected(()->RtxptNative.allocateMeshInputs(new int[0]));rejected(()->RtxptNative.allocateMeshInputs(new int[]{0}));
-        rejected(()->RtxptNative.allocateMeshInputs(new int[]{-1}));rejected(()->RtxptNative.allocateMeshInputs(new int[]{512*1024*1024,1}));
+        rejected(()->RtxptNative.allocateMeshInputs(new int[]{-1}));
+        rejected(()->RtxptNative.allocateMeshInputs(new int[]{(512<<20)+1}));
+        int[] largeExtents={256<<20,256<<20,4096};
+        long largeTicket=RtxptNative.allocateMeshInputs(largeExtents);
+        try{
+            for(int i=0;i<largeExtents.length;i++){
+                var block=RtxptNative.meshInputBuffer(largeTicket,i);
+                require(block.capacity()==largeExtents[i],"Large publication lost an independent block");
+                block.putInt(block.capacity()-Integer.BYTES,i+1);
+            }
+            for(int i=0;i<largeExtents.length;i++){
+                var block=RtxptNative.meshInputBuffer(largeTicket,i);
+                require(block.getInt(block.capacity()-Integer.BYTES)==i+1,"Large publication blocks alias");
+            }
+        }finally{RtxptNative.releaseMeshInputs(largeTicket);}
+        rejected(()->RtxptNative.meshInputBuffer(largeTicket,0));
         long ticket=RtxptNative.allocateMeshInputs(new int[]{64,127});
         var a=RtxptNative.meshInputBuffer(ticket,0);var b=RtxptNative.meshInputBuffer(ticket,1);
         require(a.isDirect()&&a.capacity()==64&&b.capacity()==127,"Native blocks lost their exact extent");
         a.putLong(0,0x0123456789abcdefL);require(a.getLong(0)==0x0123456789abcdefL,"Native mesh input block lost bytes");
         final long mapped=ticket;rejected(()->RtxptNative.meshInputBuffer(mapped,-1));rejected(()->RtxptNative.meshInputBuffer(mapped,2));
         RtxptNative.releaseMeshInputs(ticket);rejected(()->RtxptNative.meshInputBuffer(mapped,0));RtxptNative.releaseMeshInputs(ticket);
-        var plan=new NativeLightingPlan(64,64,Set.of(NativeLightingPlan.Signal.DIRECT_GAIN,NativeLightingPlan.Signal.NORMAL_DISTANCE),0,6,0,NativeLightingStyle.defaults());
         try(var renderer=RtxptRenderers.openNativeLighting(RtxptRenderers.nativeLightingConfiguration(),plan)){
             var lighting=renderer.extension(NativeLightingControl.class).orElseThrow();var access=renderer.extension(RtxptAccess.class).orElseThrow();
             lighting.lightingReconstruction(NativeLightingReconstruction.NONE);
@@ -57,6 +123,6 @@ public final class RtxptOwnedMeshInputsNativeSelfTest {
             renderer.apply(SceneTransaction.builder(4).resetScene().build());submit(renderer,lighting,access,4);
             var reset=RtxptNative.meshInputRetentionState(handle);require(reset[0]==0&&reset[2]==0,"Reset retained transferred inputs");
         }
-        System.out.println("OWNED_MESH_INPUTS_NATIVE PASS allocationBounds=true exactBlocks=true cancelledPacketRelease=true retiredBlockRelease=true sceneReset=true freshFrame=true");
+        System.out.println("OWNED_MESH_INPUTS_NATIVE PASS allocationBounds=true over512MiB=true exactBlocks=true cancelledPacketRelease=true retiredBlockRelease=true sceneReset=true freshFrame=true");
     }
 }

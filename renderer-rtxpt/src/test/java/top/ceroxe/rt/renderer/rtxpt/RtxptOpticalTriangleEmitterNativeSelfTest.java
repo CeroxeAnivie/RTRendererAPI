@@ -58,6 +58,7 @@ public final class RtxptOpticalTriangleEmitterNativeSelfTest {
                 fixture.verifyDirectionalDiffuseOutput();
                 fixture.verifyOpticalReconfiguration(List.of());
                 fixture.verifyThinReceiver(true);
+                fixture.verifyParallelDirectionalReceiver();
                 return;
             }
             fixture.capture("empty-baseline", List.of()).expectDark();
@@ -179,6 +180,52 @@ public final class RtxptOpticalTriangleEmitterNativeSelfTest {
             System.out.println("OPTICAL_DIRECTIONAL_DIFFUSE_OUTPUT PASS");
         }
 
+        void verifyParallelDirectionalReceiver() throws Exception {
+            // Put the floor inside the closed dielectric. Sweep the incident
+            // angle while the receiver and camera remain fixed.
+            // The distant sides keep multiply reflected paths out of this
+            // single-interface reference within the capture tolerance.
+            apply(SceneTransaction.builder(5).upsert(quad(FLOOR, 1.5f, 0)).upsert(glassBox(48, -.25f)).build(), false);
+            var original = lighting.nativeLightingPlan();
+            float[] absorption = {ABSORPTION.red(), ABSORPTION.green(), ABSORPTION.blue()};
+            for (float slope : new float[]{.72f, .75f, .78f}) {
+                double incidentCosine = 1 / Math.sqrt(1 + slope * slope);
+                var sun = new NativeLightingPlan.Directional((float) (slope * incidentCosine), 0,
+                        (float) incidentCosine, 1, 1, 1, 1);
+                lighting.nativeLightingPlan(new NativeLightingPlan(SIZE, SIZE, SIGNALS, 0, REACH, 1,
+                        original.style(), sun, null, false).withSunAngularRadius(0));
+                var lit = capture("parallel-directional-" + slope, List.of()).rgb();
+                double transmittedCosine = Math.sqrt(1 - (1 - incidentCosine * incidentCosine) / (IOR * IOR));
+                double rs = (incidentCosine - IOR * transmittedCosine) / (incidentCosine + IOR * transmittedCosine);
+                double rp = (IOR * incidentCosine - transmittedCosine) / (IOR * incidentCosine + transmittedCosine);
+                double flux = (1 - .5 * (rs * rs + rp * rp)) * incidentCosine / Math.PI;
+                for (int row = SIZE / 2 - 16; row <= SIZE / 2 + 16; row++) {
+                    for (int col = SIZE / 2 - 16; col <= SIZE / 2 + 16; col++) {
+                        int offset = (row * SIZE + col) * 3;
+                        for (int c = 0; c < 3; c++) {
+                            double expected = flux * Math.exp(-absorption[c] * ENTRY_Z / transmittedCosine);
+                            require(Math.abs(lit[offset + c] - expected) < .002,
+                                    "Parallel receiver flux at slope " + slope + " pixel (" + col + "," + row + ") channel "
+                                            + c + ": expected " + expected + " got " + lit[offset + c]);
+                        }
+                    }
+                }
+            }
+
+            // The camera still sees the floor, but the reverse light path
+            // intersects a blocker before reaching the dielectric boundary.
+            apply(SceneTransaction.builder(6)
+                    .upsert(MaterialAsset.builder(BLOCKER).build())
+                    .upsert(quad(BLOCKER, 1.2f, .8f))
+                    .upsert(SceneInstance.builder(BLOCKER, BLOCKER).build()).build(), true);
+            var blocked = capture("parallel-directional-blocked", List.of()).rgb();
+            int center = (SIZE / 2 * SIZE + SIZE / 2) * 3;
+            for (int c = 0; c < 3; c++)
+                require(blocked[center + c] <= ZERO_TOLERANCE, "Parallel directional flux crossed a blocker");
+            lighting.nativeLightingPlan(original);
+            System.out.println("OPTICAL_PARALLEL_DIRECTIONAL_RECEIVER PASS");
+        }
+
         void verifyOpticalReconfiguration(List<OpticalTriangleEmitter> emitters) throws Exception {
             var original = lighting.nativeLightingPlan();
             int resized = SIZE / 2;
@@ -254,7 +301,11 @@ public final class RtxptOpticalTriangleEmitterNativeSelfTest {
     }
 
     private static MeshAsset glassBox() {
-        float h = 1.5f, a = EXIT_Z, b = ENTRY_Z;
+        return glassBox(1.5f, EXIT_Z);
+    }
+
+    private static MeshAsset glassBox(float h, float exitZ) {
+        float a = exitZ, b = ENTRY_Z;
         float[] vertices = {-h,-h,a, h,-h,a, h,h,a, -h,h,a, -h,-h,b, h,-h,b, h,h,b, -h,h,b};
         int[] triangles = {4,5,6, 4,6,7, 0,2,1, 0,3,2, 0,4,7, 0,7,3,
                 1,2,6, 1,6,5, 3,7,6, 3,6,2, 0,1,5, 0,5,4};
