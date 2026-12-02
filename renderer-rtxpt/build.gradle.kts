@@ -113,6 +113,7 @@ val buildBridge = tasks.register<Exec>("buildRtxptBridge") {
     workingDir(rootProject.projectDir)
     inputs.files(rootProject.fileTree("renderer-rtxpt/src/main/cpp") { include("**/*.cpp", "**/*.h", "**/*.manifest", "CMakeLists.txt") }, rootProject.file("tools/Build-RtxptBridge.ps1"), rootProject.file("tools/Build-RtxptUpstream.ps1"), rootProject.file("tools/RtxptBridgeProject.cmake"), rootProject.file("tools/RtxptProgressPatch.cmake"), rootProject.file("tools/patches/progress-noninteractive.patch"), rootProject.file("tools/RtxptOfflinePatch.cmake"), rootProject.file("tools/RtxptPipelineCachePatch.cmake"), rootProject.file("tools/patches/streamline-offline-preferences.patch"), rootProject.file("tools/patches/runtime-root-lookup.patch"), rootProject.file("tools/patches/runtime-root-lookup.json"), rootProject.file("tools/patches/embedded-window.json"), rootProject.file("tools/patches/embedded-window.patch"), rootProject.file("tools/Assert-RtxptAuthorizedPatches.ps1"))
     inputs.property("releaseDxilDebug", "stripped")
+    inputs.file(layout.projectDirectory.file("src/main/cpp/rtxpt_d3d12_upload_maintenance.inl"))
     outputs.files(runtimeRoot.map { it.file("bin/rtrenderer_rtxpt.dll") }, runtimeRoot.map { it.file("bin/rtrenderer_jvm_host.exe") })
     inputs.file(rootProject.file("tools/patches/streamline-offline-preferences.json"))
     inputs.files(rootProject.file("tools/patches/streamline-offline-device.patch"), rootProject.file("tools/patches/streamline-offline-device.json"))

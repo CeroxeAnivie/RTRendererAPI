@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Audit the two explicitly authorized build-side variants without changing upstream.
+Audit the authorized build-side variants without changing upstream.
 #>
 param(
     [string]$SdkRoot='build/upstream-rtxpt/source',
@@ -134,20 +134,22 @@ if($RequireGenerated){
     if($manifests.Count -ne ($contracts.Count+1)){throw 'Unexpected generated upstream integration variant manifests.'}
     $pipelineDirectory=Join-Path $build 'rtrenderer-patches/pipeline-cache'
     $pipelineManifest=Get-Content -LiteralPath (Join-Path $pipelineDirectory 'manifest.json') -Raw -Encoding UTF8|ConvertFrom-Json
-    if($pipelineManifest.format -cne 'rtr-authorized-d3d12-pipeline-cache-v1' -or
+    if($pipelineManifest.format -cne 'rtr-authorized-d3d12-bridge-v2' -or
         $pipelineManifest.target -cne 'nvrhi_d3d12' -or $pipelineManifest.copiedTargetSources -lt 3 -or
-        $pipelineManifest.officialSourcesUnmodified -ne $true){throw 'D3D12 pipeline cache variant scope differs.'}
+        $pipelineManifest.officialSourcesUnmodified -ne $true){throw 'D3D12 bridge variant scope differs.'}
     $pipelineSources=@{
         'd3d12-backend.h'='a382af4bdbf07f43467485c5dd6376f08eabcb67132d3ebd6cd2f37bbea365b8'
         'd3d12-device.cpp'='47c4083ffd390837f3067e0e13b5cc8e609ab26c89c6a58a448954b83772ef86'
         'd3d12-resource-bindings.cpp'='9d2474b6278f118e60548bc94e833228e7da29ab779517016b1c87cfcfa81016'
         'd3d12-compute.cpp'='88c84e99061fd372756342fa692b10c799f99dcd1249973a328914bf182e1f1f'
+        'd3d12-upload.cpp'='d0ec7da676a521feef8baffd62759d7534fad1389c19ec9dd5ad41c2aaa0c603'
     }
     $pipelineVariants=@{
-        'd3d12-backend.h'='46a370cc2d33c3fe3c58d990306ad586274f6ea13fa831afd8e5b3f2ea5bb826'
+        'd3d12-backend.h'='0a43bd05cefa06771ddd1d9eff54cb4c7b4696281991f7c6b855c189d946b65d'
         'd3d12-device.cpp'='17d4f1ee0a74e5cc457c676ddf32524b2b8fd14d992a992acce223dc34f3ba3e'
         'd3d12-resource-bindings.cpp'='8397b8364ab2a07aaaf63224d33f304b2dc8c8835575382d82bfdc41d81404cd'
         'd3d12-compute.cpp'='8024f59498fb77fc5baf13e978a0bf889be59f38a00b2a3c045ca2b2cf009f46'
+        'd3d12-upload.cpp'='3dde9a8ddacce44741238125fa25dec29cd8499a85a72a389650ceb436f87e07'
     }
     foreach($name in $pipelineSources.Keys){
         $original=Join-Path $sdk ('External/Donut/nvrhi/src/d3d12/'+$name)
@@ -158,9 +160,10 @@ if($RequireGenerated){
             $pipelineManifest.files.$name.officialSha256 -cne $originalHash -or
             $pipelineManifest.files.$name.variantSha256 -cne $variantHash -or
             $variantHash -cne $pipelineVariants[$name]){
-            throw ('D3D12 pipeline cache variant hash differs: '+$name)
+            throw ('D3D12 bridge variant hash differs: '+$name)
         }
     }
     Assert-SamePath $pipelineManifest.files.adapterHeader (Join-Path $repo 'renderer-rtxpt/src/main/cpp/rtxpt_d3d12_pipeline_cache.h')
+    Assert-SamePath $pipelineManifest.files.uploadMaintenance (Join-Path $repo 'renderer-rtxpt/src/main/cpp/rtxpt_d3d12_upload_maintenance.inl')
 }
 [pscustomobject]@{AuthorizedExceptions=4;AuthorizedVariants=$results.Count+1;SourceContractsVerified=$true;GeneratedVariantsVerified=[bool]$RequireGenerated;Variants=$results.ToArray();NetworkGuarantee='Disabled sessions bypass Streamline initialization and native entry imports; enabled sessions can retain mandatory Streamline updates.'}

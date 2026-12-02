@@ -37,5 +37,17 @@ int main(){
         ++finished;if(first==2048)throw std::runtime_error("bad dense row");
     });throw std::runtime_error("Lost worker failure");}
     catch(const std::runtime_error& e){Require(std::string(e.what())=="bad dense row"&&finished==4,"Failed range escaped join");}
+    constexpr size_t meshCount=31;
+    std::array<size_t,meshCount+1> offsets{};
+    for(size_t i=0;i<meshCount;++i)offsets[i+1]=offsets[i]+(i+1)*63;
+    std::vector<uint8_t> serial(offsets.back()),parallel(offsets.back());
+    auto pack=[&](auto& output,donut::engine::ThreadPool* pool){
+        rtr::upstream::RunCpuRanges(pool,meshCount,4,[&](size_t first,size_t end){
+            for(size_t mesh=first;mesh<end;++mesh)
+                std::fill(output.begin()+offsets[mesh],output.begin()+offsets[mesh+1],uint8_t(mesh+1));
+        });
+    };
+    pack(serial,nullptr);pack(parallel,&workers);
+    Require(serial==parallel,"Parallel packing changed the staged bytes");
     std::cout<<"FRAME_BATCH PASS exactInputs=96 ownerSerialized=true deterministicFailure=true joined=true serialFallback=true\n";
 }

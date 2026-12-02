@@ -112,6 +112,22 @@ public final class MeshAsset {
                 LongBuffer.wrap(triangleMaterialIds), false);
     }
 
+    /**
+     * Adopts immutable vertex arrays and read-only views of immutable topology channels.
+     * Only the remaining elements of each view are captured. The caller must never modify
+     * the arrays or the backing contents of the views after publication.
+     */
+    public static MeshAsset adoptImmutableViews(long id, float[] positions, float[] normals,
+            float[] textureCoordinates, float[] lightmapCoordinates, int[] vertexColorsRgba8,
+            IntBuffer triangleIndices, LongBuffer triangleMaterialIds) {
+        if (!triangleIndices.isReadOnly() || !triangleMaterialIds.isReadOnly()) {
+            throw new IllegalArgumentException("Mesh index and material views must be read-only");
+        }
+        return new MeshAsset(id, FloatBuffer.wrap(positions), FloatBuffer.wrap(normals), EMPTY_FLOAT_CHANNEL,
+                FloatBuffer.wrap(textureCoordinates), FloatBuffer.wrap(lightmapCoordinates),
+                IntBuffer.wrap(vertexColorsRgba8), triangleIndices, triangleMaterialIds, false);
+    }
+
     /** A validated position/index generation that multiple assets can share. */
     public static final class Topology {
         private final FloatBuffer positions;

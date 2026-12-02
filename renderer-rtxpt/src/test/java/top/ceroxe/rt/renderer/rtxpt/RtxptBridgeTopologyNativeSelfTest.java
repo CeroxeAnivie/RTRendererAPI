@@ -111,6 +111,16 @@ public final class RtxptBridgeTopologyNativeSelfTest {
                 require(reuses==(reused?1:0),"Atomic native container reuse did not match its exact contract at sequence="+sequence);
                 if(!active.isEmpty())require(prepared==1,"Lean topology must publish the final graph exactly once at sequence="+sequence+": "+prepared);
                 require(materials==0,"Independent topology entered the unused beauty baker at sequence="+sequence);
+                if(sequence==4){
+                    var nativeFrame=snapshot.events().stream().filter(event->event.stage().equals("FrameOwnerExecute")
+                            &&event.sequence()==4).findFirst().orElseThrow();
+                    var uploads=snapshot.events().stream().filter(event->event.stage().equals("MeshBufferUpload")
+                            &&event.bytes()>0).toList();
+                    require(uploads.size()==1,"New geometry did not use a single upload batch: "+uploads.size());
+                    var upload=uploads.getFirst();
+                    require(upload.beginNanos()+upload.inclusiveNanos()<=nativeFrame.beginNanos(),
+                            "Mesh upload still ran during the final owner frame");
+                }
                 if(sequence==22||sequence==23){
                     var pose=RtxptNative.instanceTransformState(handle,sequence==22?"i66":"i33");
                     require(Math.abs(pose[3]-(sequence==22?.5:0))<1e-6,"Container reuse inherited the retired instance pose");
