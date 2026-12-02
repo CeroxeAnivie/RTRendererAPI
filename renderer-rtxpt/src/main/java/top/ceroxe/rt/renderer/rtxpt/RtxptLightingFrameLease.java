@@ -10,6 +10,25 @@ final class RtxptLightingFrameLease implements LightingFrameLease {
     private final int slot;
     private final Frame frame;
     private boolean imported,returned,closed;
+    static RtxptLightingFrameLease fromNative(long handle,long[] packet){
+        try{return new RtxptLightingFrameLease(handle,packet);}
+        catch(RuntimeException|Error failure){
+            // JNI has already leased this slot, even if decoding or allocating the Java frame fails.
+            try{RtxptNative.nativeLightingRelease(handle,Math.toIntExact(packet[1]),packet[2],packet[3],false);}
+            catch(RuntimeException|Error cleanup){failure.addSuppressed(cleanup);}
+            throw failure;
+        }
+    }
+    void offerTo(java.util.function.Consumer<LightingFrameLease> output){
+        try{output.accept(this);}
+        catch(RuntimeException|Error failure){
+            // A transferred or imported packet still belongs to its consumer on submission failure.
+            if(owner==Thread.currentThread()&&!imported){
+                try{close();}catch(RuntimeException|Error cleanup){failure.addSuppressed(cleanup);}
+            }
+            throw failure;
+        }
+    }
     RtxptLightingFrameLease(long handle,long[] data){
         int metadataWords=data.length<16?-1:data[0]==1?0:data[0]==2?2:data[0]==3?3:-1;
         if(metadataWords<0||data[15]<1||data[15]>SIGNALS.length||data.length!=16+metadataWords+data[15]*4)

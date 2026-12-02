@@ -58,6 +58,8 @@ public final class RtxptDiagnostics {
          * @return events since this reader's previous poll
          */
         Snapshot poll();
+        /** Advance this reader to the current end without materializing skipped events. */
+        void skipToLatest();
         /**
          * Reports whether the associated renderer has closed its recorder.
          * @return whether the associated renderer has closed its recorder
@@ -70,12 +72,12 @@ public final class RtxptDiagnostics {
      * @param ordinal event identity
      * @param sequence submitted frame or operation sequence
      * @param sceneRevision associated scene revision
-     * @param thread native thread identity
+     * @param thread native thread identity; zero marks a cross-thread interval
      * @param stage native adapter stage name
      * @param beginNanos monotonic start time
      * @param inclusiveNanos elapsed time including child scopes
      * @param selfNanos elapsed time excluding child scopes
-     * @param threadCpuNanos thread CPU time including child scopes
+     * @param threadCpuNanos thread CPU time including child scopes, or -1 when unavailable
      * @param threadCpuSelfNanos thread CPU time excluding child scopes
      * @param scopeId native scope identity
      * @param parentScopeId parent scope identity
@@ -83,10 +85,11 @@ public final class RtxptDiagnostics {
      * @param bytes number of bytes processed, when applicable
      * @param flags native event flags
      * @param tasks number of tasks associated with the event
+     * @param subject native call-site or resource identity, zero if unspecified
      */
     public record NativeEvent(long ordinal,long sequence,long sceneRevision,long thread,String stage,
             long beginNanos,long inclusiveNanos,long selfNanos,long threadCpuNanos,long threadCpuSelfNanos,
-            long scopeId,long parentScopeId,long items,long bytes,long flags,long tasks) {
+            long scopeId,long parentScopeId,long items,long bytes,long flags,long tasks,long subject) {
         /**
          * Creates an event without a task count; the task count defaults to zero.
          * @param ordinal event identity
@@ -109,7 +112,7 @@ public final class RtxptDiagnostics {
                 long beginNanos,long inclusiveNanos,long selfNanos,long threadCpuNanos,long threadCpuSelfNanos,
                 long scopeId,long parentScopeId,long items,long bytes,long flags){
             this(ordinal,sequence,sceneRevision,thread,stage,beginNanos,inclusiveNanos,selfNanos,threadCpuNanos,
-                    threadCpuSelfNanos,scopeId,parentScopeId,items,bytes,flags,0);
+                    threadCpuSelfNanos,scopeId,parentScopeId,items,bytes,flags,0,0);
         }
     }
     /**
@@ -130,8 +133,10 @@ public final class RtxptDiagnostics {
          * @return events since this reader's previous poll
          */
         NativeSnapshot poll();
+        /** Advance this reader to the current end without copying native event payloads. */
+        void skipToLatest();
     }
-    private static final String[] NATIVE_STAGES={"UNKNOWN","Frame","InstanceCache","SubInstances","Dispatch","Caller","Worker","TaskWait","MessagePump","ShaderCache","ShaderCompile","ShaderLibrary","Pipeline","ShaderTable","Import","Textures","Materials","Acceleration","Retirement","SharedPublish","SharedReuseWait","Resize","PoolWait","Lighting","Preparation","Upload","Submit","LightValidation","LightObjects","LightGraph","LightTree","LightUpload","LightingPolicy","SubmitValidation","Translation","Resources","SubmitRetirement","AttributePreparation","AttributeValidation","ResourceStaging","ResourceIndex","ResourceRetirement","ResourcePlan","BufferAllocate","DescriptorAllocate","PayloadPack","BufferUpload","BlasAllocate","BlasClone","BlasBuild","BlasRefit","CommandAcquire","CommandSubmit","CompletionPoll","ReclaimEnqueue","DriverRelease","IndexRebuild","TextureAllocate","TextureUpload","RuntimeInitialize","DeviceInitialize","SceneInitialize","LightingInitialize","PoolAcquire","TlasAllocate","HeapAllocate","ResourcePrebuild","AllocationInfo","PlacedBind","PoolEvict","StagingAcquire","StagingAllocate","StagingMap","StagingCopy","StagingBarrier","StagingRecord","SparseRegions","SceneGraphRefresh","SceneFullRefresh","SceneTopologyFallback","SceneMeshPreparation","SceneMaterialRows","SceneGeometryRows","SceneInstanceRows","SceneTableUpload","SparseQueryPreparation","SparseRegionInitialize","SparseHashErase","SparseHashRecover","SparseRegionPublish","SparseUpload","DefaultBufferAllocate","DefaultBufferCommitted","DefaultBufferPostCreate","SceneCpuResize","SceneMaterialPrepare","SceneOmmDebugRefresh","DiagnosticMutexWait","DiagnosticMutexHold","TlasBuild","MeshBufferUpload","ImportDefinitions","ImportMeshObjects","ImportAttributes","ImportReceivers","ImportNormals","ImportOwnership","ImportSurfaces","ImportNodeRemovals","ImportTransforms","ImportFinalRemovals"};
+    private static final String[] NATIVE_STAGES={"UNKNOWN","Frame","InstanceCache","SubInstances","Dispatch","Caller","Worker","TaskWait","MessagePump","ShaderCache","ShaderCompile","ShaderLibrary","Pipeline","ShaderTable","Import","Textures","Materials","Acceleration","Retirement","SharedPublish","SharedReuseWait","Resize","PoolWait","Lighting","Preparation","Upload","Submit","LightValidation","LightObjects","LightGraph","LightTree","LightUpload","LightingPolicy","SubmitValidation","Translation","Resources","SubmitRetirement","AttributePreparation","AttributeValidation","ResourceStaging","ResourceIndex","ResourceRetirement","ResourcePlan","BufferAllocate","DescriptorAllocate","PayloadPack","BufferUpload","BlasAllocate","BlasClone","BlasBuild","BlasRefit","CommandAcquire","CommandSubmit","CompletionPoll","ReclaimEnqueue","DriverRelease","IndexRebuild","TextureAllocate","TextureUpload","RuntimeInitialize","DeviceInitialize","SceneInitialize","LightingInitialize","PoolAcquire","TlasAllocate","HeapAllocate","ResourcePrebuild","AllocationInfo","PlacedBind","PoolEvict","StagingAcquire","StagingAllocate","StagingMap","StagingCopy","StagingBarrier","StagingRecord","SparseRegions","SceneGraphRefresh","SceneFullRefresh","SceneTopologyFallback","SceneMeshPreparation","SceneMaterialRows","SceneGeometryRows","SceneInstanceRows","SceneTableUpload","SparseQueryPreparation","SparseRegionInitialize","SparseHashErase","SparseHashRecover","SparseRegionPublish","SparseUpload","DefaultBufferAllocate","DefaultBufferCommitted","DefaultBufferPostCreate","SceneCpuResize","SceneMaterialPrepare","SceneOmmDebugRefresh","DiagnosticMutexWait","DiagnosticMutexHold","TlasBuild","MeshBufferUpload","ImportDefinitions","ImportMeshObjects","ImportAttributes","ImportReceivers","ImportNormals","ImportOwnership","ImportSurfaces","ImportNodeRemovals","ImportTransforms","ImportFinalRemovals","LightingPrepare","LightingResourceUpdates","LightingReuseRecord","LightingFrameBindings","LightingMainRecord","LightingDirectionalFluxRecord","LightingPenumbraRecord","LightingDielectricRecord","LightingRefinementRecord","LightingReconstructionRecord","LightingFiniteFluxRecord","LightingEncodeRecord","LightingDirectionalBounds","LightingDirectionalProjection","LightingDirectionalGrid","LightingDirectionalJobs","LightingDirectionalFrameSetup","LightingDirectionalResources","LightingDirectionalBindings","LightingDirectionalGuideRecord","LightingDirectionalDepositRecord","LightingDirectionalMergeRecord","LightingDirectionalResolveRecord","LightingDirectionalAddJobs","FrameOwnerDispatch","FrameOwnerExecute"};
     static NativeSnapshot nativeSnapshot(long handle,long generation,long next){
         long[] p=RtxptNative.boundaryDiagnostics(handle,generation,next);
         if(p.length<21||p[0]!=7||p[1]!=27||p[5]!=0||p[9]!=0||p[15]!=0
@@ -140,15 +145,16 @@ public final class RtxptDiagnostics {
         for(int i=21;i<p.length;i+=27){
             int stage=(int)p[i+4];
             events.add(new NativeEvent(p[i+24],p[i],p[i+1],p[i+3],stage>=0&&stage<NATIVE_STAGES.length?NATIVE_STAGES[stage]:"UNKNOWN",
-                p[i+5],p[i+6],p[i+7],p[i+16],p[i+17],p[i+12],p[i+13],p[i+8],p[i+21],p[i+11],p[i+9]));
+                p[i+5],p[i+6],p[i+7],p[i+16],p[i+17],p[i+12],p[i+13],p[i+8],p[i+21],p[i+11],p[i+9],p[i+18]));
         }
         return new NativeSnapshot(p[11],p[14],Math.max(0,p[13]-next),events);
     }
     static NativeMonitor nativeMonitor(long handle){
-        var initial=nativeSnapshot(handle,0,1);
+        var initial=nativeSnapshot(handle,0,Long.MAX_VALUE);
         return new NativeMonitor(){
             private final long generation=initial.generation();
             private long next=initial.nextOrdinal();
+            @Override public synchronized void skipToLatest(){next=RtxptNative.boundaryDiagnosticCursor(handle,generation);}
             @Override public synchronized NativeSnapshot poll(){
                 var value=nativeSnapshot(handle,generation,next);next=value.nextOrdinal();return value;
             }
@@ -169,6 +175,7 @@ public final class RtxptDiagnostics {
         Monitor monitor(){
             return new Monitor(){
                 private long after=next-1;
+                @Override public synchronized void skipToLatest(){after=next-1;}
                 @Override public boolean closed(){return closed;}
                 @Override public synchronized Snapshot poll(){
                     var value=snapshot(after);after=value.nextOrdinal()-1;return value;

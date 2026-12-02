@@ -1,4 +1,5 @@
 #pragma once
+#include "rtxpt_receiver_geometry_row.h"
 #include "rtxpt_scene_delta.h"
 #include <array>
 #include <chrono>
@@ -54,7 +55,6 @@ public:
     rtr::AttributeRanges surfaceRanges;
     std::array<nvrhi::SamplerHandle,8> textureSamplers;
     Constants constants;
-    RtrSceneDelta sceneDelta;
     bool active=false,metadataDirty=true;
     bool metadataInitialized=false;
     std::unordered_set<std::string> specialInstances;
@@ -124,7 +124,10 @@ public:
     nvrhi::ComputePipelineHandle dielectricClassifyPipeline,dielectricRefinePipeline;
     RtrDielectricProbe dielectricProbe;
     RtrDirectionalFlux directionalFlux;
-    std::vector<dm::box3> directionalVolumes;
+    rtr::optical::DirectionalMediumBounds directionalMedia;
+    std::unordered_set<std::string> pendingMediumRoles;
+    uint32_t directionalBoundsEpsilon=0;
+    bool directionalBoundsSynchronized=false;
     bool compactEncoding=false;
     bool compactResponseEncoding=false;
     nvrhi::TextureHandle compactDirect,compactIndirect,compactDummy;
@@ -241,8 +244,7 @@ public:
             }
             meshBaselines.erase(value.name);meshColors.erase(value.name);
             if(value.alpha)alphaMeshes.insert(value.name);else alphaMeshes.erase(value.name);
-            if(baselineChanged)dirtyBaselines.insert(value.name);
-            if(colorsChanged)dirtyColors.insert(value.name);
+            if(baselineChanged||colorsChanged)dirtyVertexAttributes.insert(value.name);
             auto name=std::move(value.name);meshReceivers.insert_or_assign(std::move(name),std::move(value));
         }
     }
@@ -282,17 +284,6 @@ public:
     std::unordered_map<std::string,MaterialMetadata> materialGeometryUsers;
     std::unordered_map<std::string,uint8_t> materialMetadataChanges; // sampler/reference=1, opacity=2
     std::unordered_set<std::string> maskedScalarGeometries;
-    // Keep only changed geometry owners for this frame; retaining vector
-    // capacity avoids a temporary mesh hash table rebuilt after every remap.
-    struct GeometryMetadataChange {
-        std::shared_ptr<donut::engine::MeshInfo> mesh;
-        uint32_t group;
-        // Layouts are collected once before upload and remain stable until
-        // this owner-thread journal is consumed. No second name lookup needed.
-        GeometryMetadata* metadata;
-        bool indexOnly=false;
-    };
-    std::vector<GeometryMetadataChange> metadataGeometryChanges;
     uint64_t metadataScan=0;
     std::array<uint64_t,4> metadataWork{}; // names built, policy reads, geometry checks, policies reused
     void InvalidateMaterialMetadata(const std::unordered_set<std::string>& policies,const std::unordered_set<std::string>& opacity){
@@ -364,7 +355,7 @@ public:
     uint64_t geometryIndexEpoch=0;
     struct GeometryEntry {std::string name;uint32_t index=0,corners=0;bool indexChanged=false;GeometryIndex* slot=nullptr;std::array<uint32_t,4> texturePolicies{};float maskedOpacity=1.f;rtr::upstream::MeshSurfaceSlots surfaces;};
     std::vector<GeometryEntry> geometryEntriesScratch;
-    std::unordered_set<std::string> dirtyInstances,dirtyBaselines,dirtyColors;
+    std::unordered_set<std::string> dirtyInstances,dirtyVertexAttributes;
     std::vector<InstanceAttributes> instanceUploadScratch;
     std::vector<GeometryAttributes> geometryUploadScratch;
     rtr::ReceiverUploadStorage<VertexAttributes> vertexUploadScratch;
@@ -780,7 +771,7 @@ public:
         width=integers[40];height=integers[41];mask=integers[42];
         if(extentChanged||!indirect||!mediumTraversalCount){
             std::vector<nvrhi::TextureHandle> opticalBins;
-            for(auto* bin:{&directionalFlux.bins,&directionalFlux.directionalBins,&directionalFlux.exactBins})
+            for(auto* bin:{&directionalFlux.bins,&directionalFlux.directionalBins,&directionalFlux.exactBins,&directionalFlux.receiverGuide})
                 if(*bin)opticalBins.push_back(std::exchange(*bin,{}));
             if(!opticalBins.empty())Retire(device,{},std::move(opticalBins));
         }
@@ -1009,7 +1000,9 @@ public:
         const uint32_t previousRoles=TraversalRoles(name);
         if(roles!=previousRoles){
             if((roles^previousRoles)&MediumTraversalRole){
-                if(roles&MediumTraversalRole)++mediumTraversalCount;else --mediumTraversalCount;
+                if(roles&MediumTraversalRole){++mediumTraversalCount;pendingMediumRoles.insert(name);}
+                else{--mediumTraversalCount;pendingMediumRoles.erase(name);directionalMedia.Erase(name);}
+                retainedSignals=false;
             }
             if(roles==DefaultTraversalRoles)traversalRoles.erase(name);
             else traversalRoles.insert_or_assign(name,roles);
@@ -1025,22 +1018,62 @@ public:
     void ClearTraversalMasks(){
         for(const auto& [name,roles]:traversalRoles)traversalMaskChanges.insert(name);
         traversalRoles.clear();mediumTraversalCount=0;
+        ResetDirectionalBounds();
     }
     void RetireInstance(const std::string& name){
         if(!scrollingNormals.empty())scrollingNormals.erase(name);
         if(auto role=traversalRoles.find(name);role!=traversalRoles.end()){
-            if(role->second&MediumTraversalRole)--mediumTraversalCount;
+            if(role->second&MediumTraversalRole){
+                --mediumTraversalCount;
+                pendingMediumRoles.erase(name);directionalMedia.Erase(name);retainedSignals=false;
+            }
             traversalRoles.erase(role);
         }
         traversalMaskChanges.erase(name);
         instanceAttributes.erase(name);instanceSlots.erase(name);dirtyInstances.erase(name);specialInstances.erase(name);specialRoleCount=specialInstances.size();metadataDirty=true;
+    }
+    void ResetDirectionalBounds(){
+        directionalMedia.Clear();pendingMediumRoles.clear();directionalBoundsSynchronized=false;retainedSignals=false;
+    }
+    void SyncDirectionalBounds(const std::shared_ptr<donut::engine::Scene>& scene,
+            const RtrSceneRowChanges& changes,bool managed,float epsilon){
+        const auto epsilonBits=std::bit_cast<uint32_t>(epsilon);
+        const bool snapshot=!directionalBoundsSynchronized||!managed||changes.RequiresSpatialSnapshot()||epsilonBits!=directionalBoundsEpsilon;
+        if(!snapshot&&pendingMediumRoles.empty()&&changes.boundsInstances.empty())return;
+        const auto before=directionalMedia.Revision();
+        const auto& live=scene->GetSceneGraph()->GetMeshInstances();
+        RtrDiagnostics::Scope boundsScope(RtrDiagnostics::LightingDirectionalBounds,
+            snapshot?mediumTraversalCount:pendingMediumRoles.size()+changes.boundsInstances.size(),0,2);
+        const auto publish=[&](const std::string& name,const auto& instance){
+            const auto& local=instance->GetMesh()->objectSpaceBounds;
+            if(!rtr::optical::ValidDirectionalMediumBounds(local)){directionalMedia.Erase(name);return;}
+            float pose[12];rtr::upstream::ManagedScene::CopyPublishedCurrentPose(instance,pose);
+            directionalMedia.Set(name,rtr::optical::TransformDirectionalMediumBounds(local,pose,epsilon));
+        };
+        const auto publishNamed=[&](const std::string& name){
+            const auto slot=instanceSlots.find(name);
+            if(slot!=instanceSlots.end()&&slot->second<live.size())publish(name,live[slot->second]);
+        };
+        if(snapshot){
+            directionalBoundsSynchronized=false;
+            directionalMedia.Clear();directionalMedia.Reserve(mediumTraversalCount);
+            for(const auto& [name,roles]:traversalRoles)if(roles&MediumTraversalRole)publishNamed(name);
+        }else{
+            for(const auto& name:pendingMediumRoles)publishNamed(name);
+            for(const auto& instance:changes.boundsInstances){
+                const auto& name=instance->GetNode()->GetName();
+                if(TraversalRoles(name)&MediumTraversalRole)publish(name,instance);
+            }
+        }
+        pendingMediumRoles.clear();directionalBoundsEpsilon=epsilonBits;directionalBoundsSynchronized=true;
+        if(before!=directionalMedia.Revision())retainedSignals=false;
     }
     void RetireGeometry(const std::string& name){
         dirtySurfaces.erase(name);
         if(auto found=geometrySlots.find(name);found!=geometrySlots.end()){
             ReleaseGeometryRanges(found->second);geometrySlots.erase(found);
         }
-        geometryIndices.erase(name);meshBaselines.erase(name);meshColors.erase(name);meshReceivers.erase(name);alphaMeshes.erase(name);dirtyBaselines.erase(name);dirtyColors.erase(name);metadataDirty=true;
+        geometryIndices.erase(name);meshBaselines.erase(name);meshColors.erase(name);meshReceivers.erase(name);alphaMeshes.erase(name);dirtyVertexAttributes.erase(name);metadataDirty=true;
     }
     void RenameGeometry(const std::string& before,const std::string& after){
         if(before==after)return;
@@ -1048,24 +1081,10 @@ public:
         auto rename=[&](auto& map){auto item=map.extract(before);if(!item.empty()){item.key()=after;map.insert(std::move(item));}};
         rename(geometrySlots);rename(geometryIndices);rename(meshBaselines);rename(meshColors);rename(meshReceivers);
         auto renameSet=[&](auto& values){if(values.erase(before))values.insert(after);};
-        renameSet(alphaMeshes);renameSet(dirtyBaselines);renameSet(dirtyColors);renameSet(dirtySurfaces);
+        renameSet(alphaMeshes);renameSet(dirtyVertexAttributes);renameSet(dirtySurfaces);
         metadataDirty=true;
     }
-    bool CollectGeometryMetadata(const std::shared_ptr<donut::engine::MeshInfo>& mesh,uint32_t group,GeometryMetadata& entry,bool nativeRowChanged=false){
-        if(entry.collected==metadataScan)return false;
-        entry.collected=metadataScan;
-        const auto& geometry=mesh->geometries[group];const auto& name=entry.name;
-        RefreshMetadataPolicy(entry,geometry->material,mesh,group);++metadataWork[2];
-        if(!entry.mapping)if(auto found=geometryIndices.find(name);found!=geometryIndices.end())entry.mapping=&found->second;
-        const auto* mapping=entry.mapping;const auto* previous=mapping?mapping->attributes:nullptr;
-        const float opacity=MetadataOpacity(geometry->material);
-        if(!previous||previous->maskedOpacity!=opacity)TrackMaskedScalar(name,opacity);
-        const bool changed=nativeRowChanged||!mapping||mapping->index!=uint32_t(geometry->globalGeometryIndex)
-            ||!previous||previous->triangles*3!=geometry->numIndices
-            ||previous->texturePolicies!=entry.texturePolicies||previous->maskedOpacity!=opacity;
-        if(changed)metadataGeometryChanges.push_back({mesh,group,&entry});return changed;
-    }
-    void AppendMaterialMetadataDelta(){
+    template<class Visit> void VisitMaterialMetadataUsers(Visit visit){
         for(const auto& [name,flags]:materialMetadataChanges){
             auto found=materialGeometryUsers.find(name);if(found==materialGeometryUsers.end())continue;
             auto& users=found->second.users;
@@ -1078,64 +1097,26 @@ public:
                     user=users.erase(user);continue;
                 }
                 const auto group=user->second.group;auto& cached=layout->second.groups[group];
-                const auto& material=mesh->geometries[group]->material;
+                const auto& geometry=*mesh->geometries[group];
+                const auto& material=geometry.material;
                 if(cached.name!=user->first||cached.materialName!=name||!material||material->name!=name){
                     user=users.erase(user);continue;
                 }
-                CollectGeometryMetadata(mesh,group,cached);
+                visit(mesh,group,geometry,cached,false);
                 ++user;
             }
             if(users.empty())materialGeometryUsers.erase(found);
         }
     }
-    void CollectMaterialMetadataDelta(){
-        sceneDelta.Clear();metadataGeometryChanges.clear();++metadataScan;
-        AppendMaterialMetadataDelta();
-    }
-    // The native table publication already resolved owner/index changes.
-    // Consume that exact journal; never rediscover them by scanning the graph.
-    void CollectNativeRowDelta(const RtrSceneRowChanges& rows) {
-        sceneDelta.Clear();metadataGeometryChanges.clear();
+    void UploadChangedAttributes(nvrhi::IDevice* device,nvrhi::ICommandList* command,
+            const std::shared_ptr<donut::engine::Scene>& scene,const RtrSceneRowChanges* rows){
+        const auto graph=scene->GetSceneGraph();
+        const size_t instanceCount=graph->GetMeshInstances().size(),geometryCount=graph->GetGeometryCount();
+        RtrDiagnostics::Scope indexScope(RtrDiagnostics::ResourceIndex);
         ++metadataScan;
-        for(const auto& instance:rows.instances) {
-            const auto& name=instance->GetNode()->GetName();
-            const auto slot=instance->GetInstanceIndex();
-            const auto previous=instanceSlots.find(name);
-            if(previous==instanceSlots.end()||previous->second!=uint32_t(slot))
-                sceneDelta.instances.push_back({instance,previous==instanceSlots.end()?nullptr:&previous->second});
-        }
-        for(const auto& mesh:rows.meshes) {
-            auto& cached=MetadataLayout(mesh);
-            for(size_t group=0;group<mesh->geometries.size();++group) {
-                auto& entry=cached.groups[group];
-                const auto& geometry=*mesh->geometries[group];
-                const auto* mapping=entry.mapping;
-                // A native row publication needs its matching metadata row.
-                // Stable material inputs can reuse their packed attribute arena.
-                const bool materialStable=materialMetadataChanges.empty()
-                    ||!materialMetadataChanges.contains(entry.materialName);
-                if(materialStable&&entry.policiesInitialized&&mapping&&mapping->attributes
-                    &&mapping->attributes->triangles*3==geometry.numIndices
-                    &&!entry.material.owner_before(geometry.material)&&!geometry.material.owner_before(entry.material)){
-                    // This native row changed owner or payload. A geometry can
-                    // leave the live graph while retaining its cached attributes,
-                    // then return to its old dense index after another geometry
-                    // overwrote that slot. Its cached index alone cannot prove
-                    // the GPU row still contains this identity's metadata.
-                    metadataGeometryChanges.push_back({mesh,uint32_t(group),&entry,true});
-                    continue;
-                }
-                CollectGeometryMetadata(mesh,uint32_t(group),entry,true);
-            }
-        }
-        AppendMaterialMetadataDelta();
-    }
-    void UploadChangedAttributes(nvrhi::IDevice* device,nvrhi::ICommandList* command,const std::shared_ptr<donut::engine::Scene>& scene){
-        const auto graph=scene->GetSceneGraph();auto& changes=sceneDelta;
-        RtrDiagnostics::Scope indexScope(RtrDiagnostics::ResourceIndex,changes.instances.size()+metadataGeometryChanges.size());
-        EnsureAttributeBuffer(device,command,instances,std::max<size_t>(1,graph->GetMeshInstances().size())*sizeof(InstanceAttributes),sizeof(InstanceAttributes),"Native receiver roles");
-        EnsureAttributeBuffer(device,command,geometryBaselines,std::max<size_t>(1,graph->GetGeometryCount())*sizeof(GeometryAttributes),sizeof(GeometryAttributes),"Native receiver geometry mapping");
-        instanceUploadScratch.resize(graph->GetMeshInstances().size());instanceUploadIndices.clear();
+        EnsureAttributeBuffer(device,command,instances,std::max<size_t>(1,instanceCount)*sizeof(InstanceAttributes),sizeof(InstanceAttributes),"Native receiver roles");
+        EnsureAttributeBuffer(device,command,geometryBaselines,std::max<size_t>(1,geometryCount)*sizeof(GeometryAttributes),sizeof(GeometryAttributes),"Native receiver geometry mapping");
+        instanceUploadScratch.resize(instanceCount);instanceUploadIndices.clear();
         instanceUploadMarks.resize(instanceUploadScratch.size());
         if(++instanceUploadEpoch==0){std::fill(instanceUploadMarks.begin(),instanceUploadMarks.end(),0);++instanceUploadEpoch;}
         auto stageInstance=[&](const std::string& name,uint32_t slot,bool updateRole=true){
@@ -1147,38 +1128,65 @@ public:
             if(updateRole)TrackInstanceRole(name,value);
             ++attributeWork[2];attributeWork[3]+=sizeof(value);
         };
-        geometryUploadScratch.resize(graph->GetGeometryCount());geometryUploadIndices.clear();
-        for(const auto& change:changes.instances){
-            const auto& instance=change.instance;
-            const auto& name=instance->GetNode()->GetName();const auto slot=instance->GetInstanceIndex();
-            if(slot<0||size_t(slot)>=graph->GetMeshInstances().size())throw std::runtime_error("Invalid changed instance index");
-            const bool newIdentity=!change.previousSlot;
-            if(change.previousSlot)*change.previousSlot=uint32_t(slot);
-            else instanceSlots.emplace(name,uint32_t(slot));
+        geometryUploadScratch.resize(geometryCount);geometryUploadIndices.clear();
+        if(rows)for(const auto& instance:rows->instances){
+            const auto& name=instance->GetNode()->GetName();
+            const auto slot=uint32_t(instance->GetInstanceIndex());
+            if(slot>=instanceCount)throw std::runtime_error("Invalid changed instance index");
+            const auto [entry,newIdentity]=instanceSlots.try_emplace(name,slot);
+            if(!newIdentity&&entry->second==slot)continue;
+            entry->second=slot;
             // A dense-index move does not alter the identity's authored role.
-            stageInstance(name,uint32_t(slot),newIdentity||dirtyInstances.contains(name));++attributeTableVisits;
+            stageInstance(name,slot,newIdentity||dirtyInstances.contains(name));
+            ++attributeTableVisits;++indexScope.event[8];
         }
-        std::unordered_set<std::string> upload=dirtyBaselines;upload.insert(dirtyColors.begin(),dirtyColors.end());
-        for(const auto& [mesh,group,cached,indexOnly]:metadataGeometryChanges){
-            auto& geometry=mesh->geometries[group];auto& metadata=*cached;const auto& key=metadata.name;
-            const auto index=uint32_t(geometry->globalGeometryIndex);++attributeTableVisits;
-            if(index>=graph->GetGeometryCount())throw std::runtime_error("Invalid changed geometry index");
-            // Collection already resolved this stable map node. Dense native
-            // index movement changes its index, not its attribute allocation.
-            auto* mapping=metadata.mapping;auto* attributes=mapping?mapping->attributes:nullptr;
-            if(!attributes||attributes->triangles*3!=geometry->numIndices){
+        auto& upload=dirtyVertexAttributes;
+        const bool materialsChanged=!materialMetadataChanges.empty();
+        const auto stageGeometry=[&](const auto& mesh,uint32_t group,const auto& geometry,GeometryMetadata& metadata,bool nativeRowChanged){
+            if(metadata.collected==metadataScan)return;
+            metadata.collected=metadataScan;
+            const auto& key=metadata.name;
+            const auto index=uint32_t(geometry.globalGeometryIndex);
+            auto* mapping=metadata.mapping;
+            auto* attributes=mapping?mapping->attributes:nullptr;
+            const auto& material=geometry.material;
+            // A row can return to its former index after another owner wrote it.
+            // Reuse the attribute range, and stage the row whenever Donut publishes it.
+            const bool reusePolicy=nativeRowChanged&&metadata.policiesInitialized&&attributes
+                &&attributes->triangles*3==geometry.numIndices
+                &&(!materialsChanged||!materialMetadataChanges.contains(metadata.materialName))
+                &&!metadata.material.owner_before(material)&&!material.owner_before(metadata.material);
+            float opacity=1.f;
+            if(!reusePolicy){
+                RefreshMetadataPolicy(metadata,material,mesh,group);++metadataWork[2];
+                if(!mapping)if(auto found=geometryIndices.find(key);found!=geometryIndices.end())mapping=metadata.mapping=&found->second;
+                attributes=mapping?mapping->attributes:nullptr;
+                opacity=MetadataOpacity(material);
+                if(!attributes||attributes->maskedOpacity!=opacity)TrackMaskedScalar(key,opacity);
+                if(!rtr::ReceiverGeometryRowNeedsUpload(nativeRowChanged,index,mapping?mapping->index:0,
+                    geometry.numIndices,attributes,metadata.texturePolicies,opacity))return;
+            }
+            if(index>=geometryCount)throw std::runtime_error("Invalid changed geometry index");
+            if(!attributes||attributes->triangles*3!=geometry.numIndices){
                 if(attributes)ReleaseGeometryRanges(*attributes);
-                attributes=&geometrySlots.insert_or_assign(key,GeometryAttributes{AllocateAttributeRange(geometry->numIndices),geometry->numIndices/3}).first->second;upload.insert(key);
+                attributes=&geometrySlots.insert_or_assign(key,GeometryAttributes{AllocateAttributeRange(geometry.numIndices),geometry.numIndices/3}).first->second;upload.insert(key);
                 SetSurfaceMapping(*attributes,rtr::upstream::MeshSurfaces(*mesh));dirtySurfaces.erase(key);
             }
             if(!mapping)mapping=&geometryIndices.try_emplace(key,GeometryIndex{}).first->second;
             *mapping=GeometryIndex{index,geometryIndexEpoch,attributes};metadata.mapping=mapping;
-            if(!indexOnly){
+            if(!reusePolicy){
                 attributes->texturePolicies=metadata.texturePolicies;
-                attributes->maskedOpacity=MetadataOpacity(geometry->material);
+                attributes->maskedOpacity=opacity;
             }
             geometryUploadScratch[index]=*attributes;geometryUploadIndices.push_back(index);attributeWork[3]+=sizeof(GeometryAttributes);
+            ++attributeTableVisits;++indexScope.event[8];
+        };
+        if(rows)for(const auto& mesh:rows->meshes){
+            auto& layout=MetadataLayout(mesh);
+            for(uint32_t group=0;group<mesh->geometries.size();++group)
+                stageGeometry(mesh,group,*mesh->geometries[group],layout.groups[group],true);
         }
+        if(materialsChanged)VisitMaterialMetadataUsers(stageGeometry);
         for(const auto& name:dirtyInstances){auto found=instanceSlots.find(name);if(found==instanceSlots.end())continue;
             stageInstance(name,found->second);
         }
@@ -1189,7 +1197,7 @@ public:
         UploadVertexRuns(command,upload);
         UploadPublications(device,command);previousSceneInstances=scene->GetInstanceBuffer();previousSceneGeometry=scene->GetGeometryBuffer();
         previousInstanceCount=graph->GetMeshInstances().size();previousGeometryCount=graph->GetGeometryCount();
-        metadataDirty=false;materialMetadataChanges.clear();metadataGeometryChanges.clear();changes.Clear();dirtyInstances.clear();dirtyBaselines.clear();dirtyColors.clear();++metadataUploads;
+        metadataDirty=false;materialMetadataChanges.clear();dirtyInstances.clear();dirtyVertexAttributes.clear();++metadataUploads;
     }
     void UploadAttributes(nvrhi::IDevice* device,nvrhi::ICommandList* command,const std::shared_ptr<donut::engine::Scene>& scene,const RtrSceneRowChanges& rows){
         const auto graph=scene->GetSceneGraph();
@@ -1197,12 +1205,12 @@ public:
         if(previousInstanceCount!=instanceCount||previousGeometryCount!=geometryCount)metadataDirty=true;
         if(rows.prepared&&(rows.snapshot||!rows.instances.empty()||!rows.meshes.empty()))metadataDirty=true;
         if(metadataDirty&&!rows.prepared)throw std::runtime_error("Native receiver metadata changed without a prepared scene-row journal");
-        if(metadataDirty&&metadataInitialized&&!rows.snapshot){CollectNativeRowDelta(rows);UploadChangedAttributes(device,command,scene);return;}
+        if(metadataDirty&&metadataInitialized&&!rows.snapshot){UploadChangedAttributes(device,command,scene,&rows);return;}
         if(!metadataDirty&&!materialMetadataChanges.empty()){
-            CollectMaterialMetadataDelta();UploadChangedAttributes(device,command,scene);return;
+            UploadChangedAttributes(device,command,scene,nullptr);return;
         }
         if(!metadataDirty){
-            bool changed=!dirtyInstances.empty()||!dirtyBaselines.empty()||!dirtyColors.empty()||lookupDirty||applicationDirty||!applicationDirtyRanges.empty();
+            bool changed=!dirtyInstances.empty()||!dirtyVertexAttributes.empty()||lookupDirty||applicationDirty||!applicationDirtyRanges.empty();
             instanceUploadScratch.resize(instanceCount);instanceUploadIndices.clear();
             for(const auto& name:dirtyInstances){auto found=instanceSlots.find(name);if(found!=instanceSlots.end()){
                 const auto& value=instanceAttributes.at(name);const auto slot=found->second;
@@ -1210,10 +1218,9 @@ public:
                 instanceUploadScratch[slot]=value;instanceUploadIndices.push_back(slot);
                 TrackInstanceRole(name,value);++attributeWork[2];attributeWork[3]+=sizeof(value);}}
             UploadAttributeRuns(command,instances,instanceUploadScratch,instanceUploadIndices);
-            auto changedGeometry=dirtyBaselines;changedGeometry.insert(dirtyColors.begin(),dirtyColors.end());
-            UploadVertexRuns(command,changedGeometry);
+            UploadVertexRuns(command,dirtyVertexAttributes);
             if(!dirtySurfaces.empty()){UploadGeometryRows(command);changed=true;}
-            UploadPublications(device,command);dirtyInstances.clear();dirtyBaselines.clear();dirtyColors.clear();if(changed)++metadataUploads;return;
+            UploadPublications(device,command);dirtyInstances.clear();dirtyVertexAttributes.clear();if(changed)++metadataUploads;return;
         }
         RtrDiagnostics::Scope indexScope(RtrDiagnostics::ResourceIndex);
         ++metadataScan;
@@ -1287,7 +1294,7 @@ public:
         }else ++i;
         EnsureAttributeBuffer(device,command,geometryBaselines,std::max<size_t>(1,geometryCount)*sizeof(GeometryAttributes),sizeof(GeometryAttributes),"Native receiver geometry mapping");
         geometryUploadScratch.resize(geometryCount);geometryUploadIndices.clear();
-        std::unordered_set<std::string> upload=dirtyBaselines;upload.insert(dirtyColors.begin(),dirtyColors.end());
+        auto& upload=dirtyVertexAttributes;
         for(const auto& entry:geometryEntriesScratch){auto*& attributes=entry.slot->attributes;
             bool mappingChanged=!attributes||attributes->triangles*3!=entry.corners;
             if(mappingChanged){
@@ -1314,7 +1321,7 @@ public:
         ++attributeWork[0];
         UploadPublications(device,command);
         previousSceneInstances=scene->GetInstanceBuffer();previousSceneGeometry=scene->GetGeometryBuffer();previousInstanceCount=instanceCount;previousGeometryCount=geometryCount;
-        metadataDirty=false;materialMetadataChanges.clear();metadataInitialized=true;dirtyInstances.clear();dirtyBaselines.clear();dirtyColors.clear();++metadataUploads;
+        metadataDirty=false;materialMetadataChanges.clear();metadataInitialized=true;dirtyInstances.clear();dirtyVertexAttributes.clear();++metadataUploads;
     }
     void UploadPublications(nvrhi::IDevice* device,nvrhi::ICommandList* command){
         if(lookupDirty){command->writeBuffer(lookup,baselineLookup.data(),sizeof(baselineLookup));lookupDirty=false;}
@@ -1363,8 +1370,10 @@ public:
         std::vector<float>().swap(pendingDielectricSky);
     }
     void Dispatch(nvrhi::IDevice* device,nvrhi::ICommandList* command,const std::shared_ptr<donut::engine::Scene>& scene,
-            const RtrSceneRowChanges& rows,nvrhi::rt::IAccelStruct* tlas,RtrSparseLighting& sources,nvrhi::ISampler* sampler,nvrhi::IBuffer* analytic,
+            const RtrSceneRowChanges& rows,bool managed,nvrhi::rt::IAccelStruct* tlas,RtrSparseLighting& sources,nvrhi::ISampler* sampler,nvrhi::IBuffer* analytic,
             uint32_t lightCount,uint32_t lightRoot,uint32_t treeBase,nvrhi::ITexture* fallbackSky){
+        std::optional<RtrDiagnostics::Scope> cpuPhase;
+        cpuPhase.emplace(RtrDiagnostics::LightingResourceUpdates,1,0,2);
         const auto uploadScope=RtrGpuProfile::Begin(command,"NativeLightingUpload",-1);
         if(surfaceUpdates)surfaceUpdates(surfaceRows,surfaceDirty);
         EnsureAttributeBuffer(device,command,surfaceMaterials,std::max<size_t>(1,surfaceRows.size())*sizeof(rtr::upstream::SurfaceMaterialRow),sizeof(rtr::upstream::SurfaceMaterialRow),"Finite-signal surface materials");
@@ -1382,7 +1391,7 @@ public:
             attributeWork[3]+=surfaceDirty.size()*sizeof(rtr::upstream::SurfaceMaterialRow);
             surfaceDirty.clear();
         }
-        UploadAttributes(device,command,scene,rows);UploadSurfaceRuns(device,command);sources.Upload(command);
+        UploadAttributes(device,command,scene,rows);UploadSurfaceRuns(device,command);sources.Upload(device,command);
         // Resolve names after resident instance rows are final, never persist scene GPU slots across frames.
         if(indirect&&directionalFlux.triangles.ResolveVolumes([&](const std::string& name){
             const auto found=instanceSlots.find(name);
@@ -1416,6 +1425,9 @@ public:
         }
         words[39]=lightCount;words[51]=lightRoot;words[59]=treeBase;
         const char* disableReuse=std::getenv("RTR_RTXPT_DISABLE_SIGNAL_REUSE");
+        const bool runDirectionalFlux=indirect&&mediumTraversalCount&&directionalFlux.Prepared()&&(constants.words[47]>0||constants.words[55]>0);
+        if(runDirectionalFlux)SyncDirectionalBounds(scene,rows,managed,constants.words[58]);
+        else directionalBoundsSynchronized=false;
         const bool retain=retainSignalsAllowed&&!workStatisticsEnabled&&!diagnosticDecomposition
             &&(!disableReuse||std::string(disableReuse)!="1");
         const bool probeFrame=dielectricRadiance&&dielectricProbe.Select(sequence,sceneRevision,width,height,constants.words.data(),timeNanos);
@@ -1436,6 +1448,8 @@ public:
             &&(words[75]&~16u)==(reinterpret_cast<const uint32_t*>(retainedConstants.words.data())[75]&~16u);
         if(reuse){
             RtrGpuProfile::End(command,uploadScope);
+            cpuPhase.reset();
+            cpuPhase.emplace(RtrDiagnostics::LightingReuseRecord,1,0,2);
             const auto scope=RtrGpuProfile::Begin(command,"NativeLightingReuse",-1);
             if(reconstruction.requested){
                 // A repeated camera and unchanged scene have zero screen motion.
@@ -1446,11 +1460,15 @@ public:
             }
             RtrGpuProfile::End(command,scope);
             if(reconstruction.requested)reconstruction.Evaluate(device,command,indirect,constants.words.data(),sequence);
+            cpuPhase.reset();
+            cpuPhase.emplace(RtrDiagnostics::LightingEncodeRecord,1,0,2);
             EncodeOutputs(device,command);++executedFrames;return;
         }
         retainedSignals=false;
         command->writeBuffer(constantBuffer,&constants,sizeof(constants));
         RtrGpuProfile::End(command,uploadScope);
+        cpuPhase.reset();
+        cpuPhase.emplace(RtrDiagnostics::LightingFrameBindings,1,0,2);
         nvrhi::BindingSetDesc bindings;bindings.bindings={nvrhi::BindingSetItem::ConstantBuffer(0,constantBuffer),
             nvrhi::BindingSetItem::RayTracingAccelStruct(0,tlas),nvrhi::BindingSetItem::StructuredBuffer_SRV(1,scene->GetInstanceBuffer()),
             nvrhi::BindingSetItem::StructuredBuffer_SRV(2,scene->GetGeometryBuffer()),nvrhi::BindingSetItem::StructuredBuffer_SRV(3,scene->GetMaterialBuffer()),
@@ -1471,7 +1489,6 @@ public:
             penumbraBindings.bindings.push_back(nvrhi::BindingSetItem::Texture_UAV(14,sunPenumbra));
         }
         bindings.bindings.push_back(nvrhi::BindingSetItem::Texture_UAV(13,sunEvidence?sunEvidence:dummyColor));
-        const bool runDirectionalFlux=indirect&&mediumTraversalCount&&directionalFlux.Prepared()&&(constants.words[47]>0||constants.words[55]>0);
         nvrhi::BindingSetDesc fluxBindings;
         if(runDirectionalFlux||runFiniteFlux)fluxBindings=bindings;
         nvrhi::IBindingSet* dielectricBinding=nullptr;
@@ -1507,14 +1524,18 @@ public:
             bindings.bindings.pop_back();
         }
         auto dispatchDielectric=[&]{
-            if(probeFrame)dielectricProbe.Begin(command);
-            const auto scope=RtrGpuProfile::Begin(command,"DielectricRadiance",-1);
             nvrhi::ComputeState state;state.pipeline=probeFrame?dielectricProbe.pipeline:dielectricPipeline;
             state.bindings={dielectricBinding,scene->GetDescriptorTable()};
-            command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
-            RtrGpuProfile::End(command,scope);
-            if(probeFrame)dielectricProbe.End(command);
+            {
+                RtrDiagnostics::Scope cpu(RtrDiagnostics::LightingDielectricRecord,1,0,2);
+                if(probeFrame)dielectricProbe.Begin(command);
+                const auto scope=RtrGpuProfile::Begin(command,"DielectricRadiance",-1);
+                command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
+                RtrGpuProfile::End(command,scope);
+                if(probeFrame)dielectricProbe.End(command);
+            }
             if(refineBinding){
+                RtrDiagnostics::Scope cpu(RtrDiagnostics::LightingRefinementRecord,1,0,2);
                 const auto refineScope=RtrGpuProfile::Begin(command,"DielectricRefinement",-1);
                 constexpr uint32_t emptyQueue=0;
                 constexpr nvrhi::DispatchIndirectArguments emptyDispatch{0,1,1};
@@ -1538,6 +1559,7 @@ public:
             lastGeometryGeneration=geometryGeneration;
         };
         if(!runMain){
+            cpuPhase.reset();
             dispatchDielectric();rememberSignals();++executedFrames;return;
         }
         const bool deep=diagnosticDecomposition&&RtrDiagnostics::level.load()==2;
@@ -1554,6 +1576,8 @@ public:
             bindings.bindings.push_back(nvrhi::BindingSetItem::StructuredBuffer_UAV(5,deepReceivers));
         }else if(deepReceivers){Retire(device,{deepReceivers});deepReceivers=nullptr;}
         auto binding=dispatchBindings.Get(device,bindings,reconstruction.requested?reconstruction.layout:deep?deepLayout:layout);
+        cpuPhase.reset();
+        cpuPhase.emplace(RtrDiagnostics::LightingMainRecord,1,0,2);
         if(workStatisticsEnabled)command->clearBufferUInt(work,0);
         nvrhi::ComputeState state;state.pipeline=pipeline;state.bindings={binding,scene->GetDescriptorTable()};
         const auto dispatchScope=RtrGpuProfile::Begin(command,deep?"DiagnosticDecomposedLighting":"NativeLightingDispatch",-1);
@@ -1612,28 +1636,15 @@ public:
             }
             command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);}
         RtrGpuProfile::End(command,dispatchScope);
+        cpuPhase.reset();
+        bool finestFluxGuideReady=false;
         if(runDirectionalFlux){
-            const auto& live=scene->GetSceneGraph()->GetMeshInstances();
-            directionalVolumes.clear();
-            for(const auto& [name,roles]:traversalRoles)if(roles&MediumTraversalRole){
-                const auto slot=instanceSlots.find(name);
-                if(slot==instanceSlots.end()||slot->second>=live.size())continue;
-                const auto& instance=live[slot->second];
-                const auto local=instance->GetMesh()->objectSpaceBounds;
-                if(!RtrDirectionalFlux::ValidBounds(local))continue;
-                auto bounds=dm::box3::empty();
-                float pose[12];rtr::upstream::ManagedScene::CopyPublishedCurrentPose(instance,pose);
-                for(int i=0;i<dm::box3::numCorners;++i){
-                    const auto v=local.getCorner(i);
-                    bounds|=dm::float3(v.x*pose[0]+v.y*pose[1]+v.z*pose[2]+pose[3],
-                        v.x*pose[4]+v.y*pose[5]+v.z*pose[6]+pose[7],v.x*pose[8]+v.y*pose[9]+v.z*pose[10]+pose[11]);
-                }
-                if(RtrDirectionalFlux::ValidBounds(bounds))directionalVolumes.push_back(bounds);
-            }
-            directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),fluxBindings,constants.words.data(),directionalVolumes,width,height,
+            RtrDiagnostics::Scope cpu(RtrDiagnostics::LightingDirectionalFluxRecord,1,0,2);
+            finestFluxGuideReady=directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),fluxBindings,constants.words.data(),&directionalMedia,width,height,
                 materialIndependentDiffuse);
         }
         if(sunPenumbra){
+            RtrDiagnostics::Scope cpu(RtrDiagnostics::LightingPenumbraRecord,1,0,2);
             const auto scope=RtrGpuProfile::Begin(command,"DirectionalEdgePenumbra",-1);
             auto edgeBindings=penumbraDispatchBindings.Get(device,penumbraBindings,penumbraLayout);
             nvrhi::ComputeState edge;edge.pipeline=penumbraPipeline;edge.bindings={edgeBindings,scene->GetDescriptorTable()};
@@ -1642,10 +1653,17 @@ public:
         }
         if(dielectricBinding)dispatchDielectric();
         if(seeded)sourceHistoryRead=1-sourceHistoryRead;
-        if(reconstruction.requested)reconstruction.Evaluate(device,command,indirect,constants.words.data(),sequence);
-        if(runFiniteFlux)directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),fluxBindings,constants.words.data(),
-            {},width,height,materialIndependentDiffuse,reconstruction.requested?reconstruction.result.Get():indirect.Get());
+        if(reconstruction.requested){
+            RtrDiagnostics::Scope cpu(RtrDiagnostics::LightingReconstructionRecord,1,0,2);
+            reconstruction.Evaluate(device,command,indirect,constants.words.data(),sequence);
+        }
+        if(runFiniteFlux){
+            RtrDiagnostics::Scope cpu(RtrDiagnostics::LightingFiniteFluxRecord,1,0,2);
+            directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),fluxBindings,constants.words.data(),
+                nullptr,width,height,materialIndependentDiffuse,reconstruction.requested?reconstruction.result.Get():indirect.Get(),finestFluxGuideReady);
+        }
         rememberSignals();
+        RtrDiagnostics::Scope cpu(RtrDiagnostics::LightingEncodeRecord,1,0,2);
         EncodeOutputs(device,command);++executedFrames;
     }
 };

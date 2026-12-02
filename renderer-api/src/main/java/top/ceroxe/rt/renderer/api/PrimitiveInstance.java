@@ -27,8 +27,8 @@ public final class PrimitiveInstance {
         previousTransform = builder.previousTransform == null
                 ? transform
                 : Objects.requireNonNull(builder.previousTransform, "previousTransform");
-        if ((builder.visibilityMask & ~0xff) != 0 || builder.visibilityMask == 0) {
-            throw new IllegalArgumentException("visibilityMask must contain a non-zero 8-bit ray mask");
+        if ((builder.visibilityMask & ~0xff) != 0) {
+            throw new IllegalArgumentException("visibilityMask must contain an 8-bit ray mask");
         }
         if (!Float.isFinite(builder.surfaceVisibility)
                 || builder.surfaceVisibility < 0.0F || builder.surfaceVisibility > 1.0F) {
@@ -89,8 +89,8 @@ public final class PrimitiveInstance {
      */
     public AffineTransform previousTransform() { return previousTransform; }
     /**
-     * Returns the Vulkan ray visibility mask.
-     * @return non-zero 8-bit mask
+     * Returns the ray visibility mask. A zero mask keeps the batch slot but excludes it from ray traversal.
+     * @return 8-bit mask
      */
     public int visibilityMask() { return visibilityMask; }
     /**
@@ -210,8 +210,9 @@ public final class PrimitiveInstance {
         }
 
         /**
-         * Replaces the ray visibility mask.
-         * @param value non-zero 8-bit ray mask
+         * Replaces the ray visibility mask. Use zero for a temporarily inactive slot on a renderer
+         * that supports custom primitive ray masks.
+         * @param value 8-bit ray mask
          * @return this builder
          */
         public Builder visibilityMask(int value) {

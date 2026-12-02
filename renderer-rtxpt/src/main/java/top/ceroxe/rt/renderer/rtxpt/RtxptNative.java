@@ -31,6 +31,7 @@ final class RtxptNative {
     static native long[] executionState(long handle);
     static native void diagnosticLevel(long handle,int level);
     static native long[] boundaryDiagnostics(long handle,long generation,long nextOrdinal);
+    static native long boundaryDiagnosticCursor(long handle,long generation);
     static native void frameContext(long handle,long sequence,long revision);
     static native void presentation(long handle,int maxBounces,int diffuseBounces,boolean reflex,int generatedFrames);
     static native long[] presentationState(long handle);
@@ -63,7 +64,14 @@ final class RtxptNative {
     static native void nativeLightingReconstruction(long handle,boolean enabled,boolean reset);
     static native void nativeLightingReconstructionScale(long handle,int divisor);
     static native long[] nativeLightingReconstructionState(long handle);
-    static native void nativeLightingAttributes(long handle,long generation,String[] instances,float[] attributes,float[] lookup,byte[] application);
+    static void nativeLightingAttributes(long handle,long generation,String[] instances,float[] attributes,float[] lookup,byte[] application){
+        int count=instances.length;
+        int stride=attributes.length==(long)count*8?8:attributes.length==(long)count*20?20:24;
+        if(attributes.length!=(long)count*stride)throw new IllegalArgumentException("Invalid instance attribute publication");
+        nativeLightingAttributeRows(handle,generation,instances,attributes,count,stride,lookup,application);
+    }
+    static native void nativeLightingAttributeRows(long handle,long generation,String[] instances,float[] attributes,int count,int stride,
+            float[] lookup,byte[] application);
     static native void nativeLightingApplicationPatch(long handle,long generation,int offset,byte[] data);
     static native void nativeLightingClearAttributes(long handle);
     static native void nativeLightingAttributeBatch(long handle,long revision,String[] names,float[][] baselines,int[][] colors);
@@ -84,6 +92,9 @@ final class RtxptNative {
     static native long[] commandWorkState(long handle);
     static native void nativeLightingCapture(long handle,String path,int signal);
     static native boolean nativeLightingCanPublish(long handle);
+    static native long[] reserveLightingOutput(long handle,long sequence,long revision,long attributes,long time,long delta,
+            int width,int height,int mask,int encoding,float maximumGi,boolean separateDiffuse);
+    static native void abortLightingOutput(long handle,long sequence);
     static native void prewarmDirectChannelMaximum(long handle);
     static native boolean nativeLightingConsumersRetired(long handle);
     static native long[] nativeLightingFrame(long handle);

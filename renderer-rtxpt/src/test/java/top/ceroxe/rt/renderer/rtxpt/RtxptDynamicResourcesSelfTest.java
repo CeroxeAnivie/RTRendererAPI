@@ -100,6 +100,28 @@ public final class RtxptDynamicResourcesSelfTest {
         }
         require(values.size()==4,"All four path decomposition values remain distinct");
     }
+    static void frameRowsAcrossEdits(){
+        var scene=new RtxptScene();
+        var mesh=MeshAsset.builder(11,new float[]{0,0,0,1,0,0,0,1,0},new int[]{0,1,2},new long[]{7}).build();
+        scene.retain(SceneTransaction.builder(1).upsert(MaterialAsset.opaque(7,-1)).upsert(mesh).build());
+        var view=CameraState.lookAt(0,0,4,0,0,0).build();
+        var stable=PrimitiveInstance.builder(11).build();
+        var frame=RenderFrameRequest.builder(1,64,64,view).primitiveBatch(FramePrimitiveBatch.of(List.of(stable,stable))).build();
+        var first=scene.items(frame);
+        var next=new RtxptScene(scene);
+        next.retain(SceneTransaction.builder(2).upsert(SceneInstance.builder(41,11).build()).build());
+        var combined=next.items(frame);
+        require(combined.size()==3&&combined.get(1)==first.get(0)&&combined.get(2)==first.get(1),"Resident insertion retains immutable frame rows");
+        var changed=PrimitiveInstance.builder(11).surfaceVisibility(.5f).build();
+        var changedFrame=RenderFrameRequest.builder(2,64,64,view).primitiveBatch(FramePrimitiveBatch.of(List.of(stable,changed))).build();
+        var mixed=next.items(changedFrame);
+        require(mixed.get(1)==first.get(0)&&mixed.get(2).visibility()==.5f&&combined.get(2).visibility()==1,"Changed slot does not mutate the previous frame");
+        var missing=new RtxptScene(next);
+        missing.retain(SceneTransaction.builder(3).removeInstance(41).removeMesh(11).build());
+        reject(()->missing.items(changedFrame));
+        missing.selectNativeLighting();missing.retain(SceneTransaction.builder(4).upsert(mesh).build());
+        require(missing.items(changedFrame).get(1).visibility()==1,"Mode change re-encodes visibility");
+    }
     static void motionVectorBlocking(){
         var base=MaterialAsset.builder(7).transmission(.9f).roughness(.02f).indexOfRefraction(1.52f)
                 .pathDecomposition(MaterialAsset.PathDecomposition.TRANSMISSION).build();
@@ -199,7 +221,7 @@ public final class RtxptDynamicResourcesSelfTest {
                 System.out.println("MATERIAL_EMISSION_CPU PASS linearRgb=true subRgba8Distinct=true copied=true retained=true packetFloat3=true stableSlot=true materialOnlyDelta=true");
                 return;
             }
-            pathDecomposition();motionVectorBlocking();patches();resources();
+            pathDecomposition();frameRowsAcrossEdits();motionVectorBlocking();patches();resources();
             System.out.println("DYNAMIC_RESOURCES_CPU PASS rows=true mips=true staleRejected=true snapshotIsolation=true noFiles=true primitiveGroups=true motionVectorBlocking=true");
         }finally{PACKETS.close();}
     }

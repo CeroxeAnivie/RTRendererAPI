@@ -12,7 +12,7 @@ The JNI adapter is attached separately through CMake's documented project hook.
 param(
     [string]$SdkRoot='build/upstream-rtxpt/source',
     [string]$BuildRoot='build/upstream-rtxpt/native',
-    [string]$CMakeExecutable='build/native-build-tools/cmake-4.1.2-windows-x86_64/bin/cmake.exe',
+    [string]$CMakeExecutable='',
     [string[]]$Target=@('RtxptCore'),
     [string]$RuntimeDirectory='build/upstream-rtxpt/runtime/rtxpt_v.1.9.0_binaries/bin',
     [ValidateRange(1,10)][double]$MemoryLimitGB=10,
@@ -23,8 +23,56 @@ param(
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $repo=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+function Resolve-RtxptCMake([string]$Override,[string]$Repository){
+    $origin='-CMakeExecutable'
+    if(!$Override){$Override=$env:CMAKE_EXECUTABLE;$origin='CMAKE_EXECUTABLE'}
+    $hint='Use -CMakeExecutable, Gradle -PcmakeExecutable=<path>, or set CMAKE_EXECUTABLE.'
+    # Keep this in step with the pinned RTXPT CMakeLists.txt.
+    $minimum=[version]'4.1.0'
+    if($Override){
+        $candidates=@([IO.Path]::GetFullPath($Override,$Repository))
+    }else{
+        $candidates=@(
+            Join-Path $Repository 'build/native-build-tools/cmake-4.1.2-windows-x86_64/bin/cmake.exe'
+            Get-Command cmake.exe -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object Source
+            foreach($hive in 'HKCU:','HKLM:'){
+                $app=Get-Item -LiteralPath "$hive\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\cmake.exe" -ErrorAction SilentlyContinue
+                if($app){$app.GetValue('')}
+            }
+            foreach($directory in @($env:ProgramFiles,${env:ProgramFiles(x86)})){
+                if($directory){Join-Path $directory 'CMake/bin/cmake.exe'}
+            }
+            # Portable installs can live at <fixed drive>:\CMake without changing PATH.
+            foreach($drive in [IO.DriveInfo]::GetDrives()){
+                if($drive.DriveType -eq [IO.DriveType]::Fixed){Join-Path $drive.RootDirectory.FullName 'CMake/bin/cmake.exe'}
+            }
+        ) | Where-Object {$_} | Select-Object -Unique
+    }
+    $rejected=@()
+    foreach($candidate in $candidates){
+        if(!(Test-Path -LiteralPath $candidate -PathType Leaf)){
+            if($Override){$rejected+="File does not exist: $candidate"}
+            continue
+        }
+        $path=(Resolve-Path -LiteralPath $candidate).Path
+        try{
+            $PSNativeCommandUseErrorActionPreference=$false
+            $output=& $path --version 2>&1
+            $code=$LASTEXITCODE
+            if($code -ne 0){$rejected+="${path} (--version exit $code)";continue}
+            if(($output -join "`n") -match '(?m)^cmake version (\d+\.\d+\.\d+)'){
+                $version=[version]$Matches[1]
+                if($version -ge $minimum){return $path}
+                $rejected+="${path} (version $version)"
+            }else{$rejected+="${path} (unrecognized --version output)"}
+        }catch{$rejected+="${path} ($($_.Exception.Message))"}
+    }
+    if($Override){throw "Invalid CMake from $origin. CMake $minimum or newer is required. $($rejected -join '; '). $hint"}
+    $detail=if($rejected.Count){" Rejected: $($rejected -join '; ')."}else{''}
+    throw "CMake $minimum or newer was not found in the bundled tools, PATH, Windows App Paths, Program Files, or fixed-drive CMake/bin directories.$detail $hint"
+}
+$cmake=Resolve-RtxptCMake $CMakeExecutable $repo
 $source=& (Join-Path $PSScriptRoot 'Assert-RtxptUpstream.ps1') -SdkRoot $SdkRoot
-$cmake=(Resolve-Path -LiteralPath ([IO.Path]::GetFullPath($CMakeExecutable,$repo))).Path
 $build=[IO.Path]::GetFullPath($BuildRoot,$repo)
 if($WithBridge){
     & (Join-Path $PSScriptRoot 'Assert-RtxptAuthorizedPatches.ps1') -SdkRoot $source.SdkRoot -BuildRoot $build | Out-Null

@@ -27,4 +27,13 @@ public interface NativeLightingControl {
     Execution nativeLightingExecution();
     /** Acquire the latest unleased packet, empty before output or after it was acquired. */
     java.util.Optional<LightingFrameLease> acquireLightingFrame();
+    /** Submit a frame and give the listener its exact external output lease once. On a warm,
+     * matching layout the callback can run before native rendering finishes, allowing another
+     * thread to enqueue GPU work waiting on the lease's ready fence. The listener must transfer
+     * or return the lease and must not wait for submit to finish in the callback. A deferred
+     * attempt never invokes the listener. Only a successful return commits the frame for display:
+     * on failure queued consumers are unblocked, their results must be discarded and their
+     * leases must still be returned. Cold or changed layouts deliver the lease after rendering. */
+    Renderer.FrameSubmissionAttempt trySubmitLighting(RenderFrameRequest frame,
+            java.util.function.Consumer<LightingFrameLease> output);
 }

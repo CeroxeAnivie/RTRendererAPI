@@ -48,10 +48,13 @@ public final class RtxptTextureInheritanceNativeSelfTest {
 
             var observed=memory.poll();
             require(observed.lostEvents()==0,"Lost native texture allocation evidence");
-            require(observed.events().stream().noneMatch(event->event.stage().equals("TextureAllocate")
-                    ||event.stage().equals("StagingAllocate")),"Rectangle generations allocated on the frame path");
-            require(observed.events().stream().filter(event->event.stage().equals("PoolAcquire")
-                    &&(event.flags()&4)!=0).count()>=2,"Both rectangle generations must use prepared storage");
+            require(observed.events().stream().noneMatch(event->event.stage().equals("StagingAllocate")),
+                    "Rectangle generations allocated new staging storage");
+            long placed=observed.events().stream().filter(event->event.stage().equals("PlacedBind")).count();
+            long allocated=observed.events().stream().filter(event->event.stage().equals("TextureAllocate")).count();
+            require(placed==allocated, "Rectangle generations used per-image committed memory");
+            require(observed.events().stream().noneMatch(event->event.stage().equals("HeapAllocate")),
+                    "Small rectangle generations exhausted the warm texture heap");
 
             // A forged stale reference must fail at the native boundary rather
             // than silently reusing pixels from the current identity.

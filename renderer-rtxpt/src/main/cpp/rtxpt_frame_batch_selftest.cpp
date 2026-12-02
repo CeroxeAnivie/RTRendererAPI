@@ -25,5 +25,17 @@ int main(){
     const auto owner=std::this_thread::get_id();
     rtr::upstream::RunFrameBatch(&workers,3,[&](size_t){Require(std::this_thread::get_id()==owner,"Small batch left its owner");});
     rtr::upstream::RunFrameBatch(nullptr,96,[&](size_t){Require(std::this_thread::get_id()==owner,"Serial backend left its owner");});
+    for(size_t count:{size_t(0),size_t(97),size_t(2049),size_t(8427)}){
+        std::vector<std::atomic<unsigned>> covered(count);
+        rtr::upstream::RunDenseRowRanges(&workers,count,[&](size_t first,size_t end){
+            for(size_t i=first;i<end;++i)++covered.at(i);
+        });
+        for(auto& row:covered)Require(row==1,"Dense CPU row missing or visited twice");
+    }
+    std::atomic<unsigned> finished=0;
+    try{rtr::upstream::RunDenseRowRanges(&workers,8192,[&](size_t first,size_t){
+        ++finished;if(first==2048)throw std::runtime_error("bad dense row");
+    });throw std::runtime_error("Lost worker failure");}
+    catch(const std::runtime_error& e){Require(std::string(e.what())=="bad dense row"&&finished==4,"Failed range escaped join");}
     std::cout<<"FRAME_BATCH PASS exactInputs=96 ownerSerialized=true deterministicFailure=true joined=true serialFallback=true\n";
 }

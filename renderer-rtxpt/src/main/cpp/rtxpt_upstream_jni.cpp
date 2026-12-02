@@ -80,24 +80,30 @@ std::shared_ptr<Renderer> Get(jlong handle) {
     return found->second;
 }
 
-std::vector<std::string> Strings(JNIEnv* env, jobjectArray values) {
+std::vector<std::string> Strings(JNIEnv* env, jobjectArray values, jsize count) {
     std::vector<std::string> result;
-    if (!values) return result;
-    for (jsize i = 0; i < env->GetArrayLength(values); ++i) {
+    result.reserve(count);
+    for (jsize i = 0; i < count; ++i) {
         auto value = static_cast<jstring>(env->GetObjectArrayElement(values, i));
         result.push_back(String(env, value));
         env->DeleteLocalRef(value);
     }
     return result;
 }
-std::vector<float> Floats(JNIEnv* env, jfloatArray values) {
-    if (!values) throw std::invalid_argument("Null float publication");
-    std::vector<float> result(env->GetArrayLength(values));
-    env->GetFloatArrayRegion(values, 0, jsize(result.size()), result.data());
+std::vector<std::string> Strings(JNIEnv* env, jobjectArray values) {
+    return Strings(env, values, values ? env->GetArrayLength(values) : 0);
+}
+std::vector<float> Floats(JNIEnv* env, jfloatArray values, jsize count) {
+    std::vector<float> result(count);
+    if(count) env->GetFloatArrayRegion(values, 0, count, result.data());
     if (env->ExceptionCheck()) throw std::runtime_error("Cannot copy float publication");
     for (auto value : result) if (!std::isfinite(value))
         throw std::invalid_argument("Non-finite float publication");
     return result;
+}
+std::vector<float> Floats(JNIEnv* env, jfloatArray values) {
+    if (!values) throw std::invalid_argument("Null float publication");
+    return Floats(env, values, env->GetArrayLength(values));
 }
 std::vector<int64_t> Longs(JNIEnv* env, jlongArray values) {
     if (!values) throw std::invalid_argument("Null identity publication");
@@ -324,6 +330,16 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_diagnosticLevel(JNIEnv* env,jclass
     try {Get(handle);RtrDiagnostics::Configure(unsigned(level));}
     catch(const std::exception& error){Throw(env,error);}
 }
+extern "C" JNIEXPORT jlong JNICALL
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_boundaryDiagnosticCursor(JNIEnv* env,jclass,jlong handle,jlong generation){
+    try {
+        Get(handle);
+        RtrDiagnostics::DiagnosticLock lock(RtrDiagnostics::SnapshotMetadata,0,true);
+        if(uint64_t(generation)!=RtrDiagnostics::monitorGeneration.load())
+            throw std::runtime_error("Diagnostic monitor generation expired; acquire a monitor from the current session");
+        return jlong(RtrDiagnostics::written+1);
+    }catch(const std::exception& error){Throw(env,error);return 0;}
+}
 extern "C" JNIEXPORT jlongArray JNICALL
 Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_boundaryDiagnostics(JNIEnv* env,jclass,jlong handle,jlong generation,jlong next){
     try {
@@ -489,7 +505,6 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_startResourcesOwned(JNIEnv* env,jc
         auto blocks=FindMeshTransfer(ticket);
         const bool accepted=Get(handle)->session->StartResources([view=std::span(bytes,size_t(size)),blocks](auto& app){
             app.Renderer().ApplyResources(view,blocks);
-            app.Renderer().PrepareNewDirectMeshes();
         });
         if(accepted)ReleaseMeshTransfer(ticket);return accepted?JNI_TRUE:JNI_FALSE;
     }catch(const std::exception& error){Throw(env,error);return JNI_FALSE;}
@@ -542,17 +557,19 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeOpticalTriangleEmitters(JNIE
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingAttributes(JNIEnv* env, jclass, jlong handle, jlong generation,
-    jobjectArray names, jfloatArray attributes, jfloatArray lookup, jbyteArray application) {
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingAttributeRows(JNIEnv* env, jclass, jlong handle, jlong generation,
+    jobjectArray names, jfloatArray attributes, jint count, jint stride, jfloatArray lookup, jbyteArray application) {
     try {
-        auto keys = Strings(env, names); auto values = Floats(env, attributes);
-        const size_t stride=values.size()==keys.size()*8?8:values.size()==keys.size()*20?20:24;
-        if (generation < 0 || values.size() != keys.size()*stride) throw std::invalid_argument("Invalid instance attribute publication");
+        if (generation<0 || !names || !attributes || count<0 || (stride!=8 && stride!=20 && stride!=24)
+                || count>env->GetArrayLength(names) || count>env->GetArrayLength(attributes)/stride)
+            throw std::invalid_argument("Invalid instance attribute publication");
+        auto keys = Strings(env, names, count);
+        auto values = Floats(env, attributes, count*stride);
         auto table = lookup ? Floats(env, lookup) : std::vector<float>();
         if (lookup && table.size()!=512 && table.size()!=1280) throw std::invalid_argument("Invalid host response lookup size");
         for (auto value : table) if (value<0 || value>1) throw std::invalid_argument("Host response outside [0,1]");
         auto bytes = application ? Bytes(env, application) : std::vector<uint8_t>();
-        Get(handle)->session->Enqueue([keys=std::move(keys), values=std::move(values), table=std::move(table), bytes=std::move(bytes), generation,stride,
+        Get(handle)->session->Enqueue([keys=std::move(keys), values=std::move(values), table=std::move(table), bytes=std::move(bytes), generation,stride=size_t(stride),
                 hasLookup=lookup!=nullptr, hasApplication=application!=nullptr](auto& app) {
             auto& renderer=app.Renderer(); auto& pass=renderer.lighting;
             if (uint64_t(generation)<pass.publication) throw std::invalid_argument("Stale attribute publication");
@@ -609,11 +626,11 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingAttributeBatch(JNIEn
             // Validation above covers the entire batch before any payload changes owner.
             for(auto& record:records){
                 if(record.hasBaseline&&!pass.SameBaseline(record.key,record.baseline)){
-                    pass.meshBaselines.insert_or_assign(record.key,std::move(record.baseline));pass.dirtyBaselines.insert(record.key);}
+                    pass.meshBaselines.insert_or_assign(record.key,std::move(record.baseline));pass.dirtyVertexAttributes.insert(record.key);}
                 if(record.hasColors){
                     if(pass.SameColors(record.key,record.colors))continue;
                     if(std::any_of(record.colors.begin(),record.colors.end(),[](auto color){return (color>>24)!=255;}))pass.alphaMeshes.insert(record.key);else pass.alphaMeshes.erase(record.key);
-                    pass.meshColors.insert_or_assign(record.key,std::move(record.colors));pass.dirtyColors.insert(record.key);}
+                    pass.meshColors.insert_or_assign(record.key,std::move(record.colors));pass.dirtyVertexAttributes.insert(record.key);}
             }
         });
     } catch(const std::exception& error) { Throw(env,error); }
@@ -629,7 +646,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingClearAttributes(JNIEnv* env,jclass,jlong handle) {
     try {Get(handle)->session->Enqueue([](auto& app){auto& pass=app.Renderer().lighting;
         pass.ClearTraversalMasks();pass.instanceAttributes.clear();pass.meshBaselines.clear();pass.meshColors.clear();pass.meshReceivers.clear();pass.alphaMeshes.clear();
-        pass.dirtyInstances.clear();pass.dirtyBaselines.clear();pass.dirtyColors.clear();pass.specialInstances.clear();pass.scrollingNormals.clear();pass.specialRoleCount=0;
+        pass.dirtyInstances.clear();pass.dirtyVertexAttributes.clear();pass.specialInstances.clear();pass.scrollingNormals.clear();pass.specialRoleCount=0;
         pass.metadataDirty=true;pass.metadataInitialized=false;
     });}catch(const std::exception& error){Throw(env,error);}
 }
@@ -734,7 +751,6 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_startResources(JNIEnv* env,jclass,
             throw std::invalid_argument("Invalid borrowed resource packet");
         return Get(handle)->session->StartResources([view=std::span(bytes,size_t(size))](auto& app){
             app.Renderer().ApplyResources(view);
-            app.Renderer().PrepareNewDirectMeshes();
         });
     }catch(const std::exception& error){Throw(env,error);return JNI_FALSE;}
 }
@@ -751,7 +767,7 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_frame(JNIEnv* env,jclass,jlong han
             if (!app.Renderer().FinishLeanSignal()&&pass.active) renderer->signals.Publish(app.DeviceManager().GetDevice(), pass.Outputs(),
                 renderer->sequence, renderer->revision, pass.publication, pass.timeNanos, pass.deltaNanos,
                 pass.compactEncoding ? (pass.compactResponseEncoding ? 2 : 1) : 0, pass.maximumGi(),{},pass.materialIndependentDiffuse);
-        },[](auto& app){app.Renderer().ArmLeanSignal();});
+        },[](auto& app){app.Renderer().ArmLeanSignal();},renderer->sequence,renderer->revision);
         return completed ? 1 : 0;
     } catch (const std::exception& error) { Throw(env, error); return 0; }
 }
@@ -775,21 +791,36 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingConsumersRetired(JNI
     } catch (const std::exception& error) { Throw(env, error); return false; }
 }
 extern "C" JNIEXPORT jlongArray JNICALL
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_reserveLightingOutput(JNIEnv* env,jclass,jlong handle,jlong sequence,jlong revision,
+    jlong attributes,jlong time,jlong delta,jint width,jint height,jint mask,jint encoding,jfloat maximumGi,jboolean separateDiffuse){
+    try {auto renderer=Get(handle);renderer->session->RequireRunning();
+        auto packet=renderer->signals.Reserve(sequence,revision,attributes,time,delta,width,height,mask,encoding,maximumGi,separateDiffuse==JNI_TRUE);
+        auto result=LongArray(env,packet);
+        if((!result||env->ExceptionCheck())&&!packet.empty()){
+            renderer->signals.Release(nullptr,int(packet[1]),uint64_t(packet[2]),uint64_t(sequence),false);
+            renderer->signals.AbortReservation(sequence);
+        }
+        return result;
+    }catch(const std::exception& error){Throw(env,error);return nullptr;}
+}
+extern "C" JNIEXPORT void JNICALL
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_abortLightingOutput(JNIEnv* env,jclass,jlong handle,jlong sequence){
+    try {Get(handle)->signals.AbortReservation(sequence);}catch(const std::exception& error){Throw(env,error);}
+}
+extern "C" JNIEXPORT jlongArray JNICALL
 Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingFrame(JNIEnv* env, jclass, jlong handle) {
-    try { auto renderer = Get(handle); renderer->session->RequireRunning(); return LongArray(env, renderer->signals.Acquire());
+    try { auto renderer = Get(handle); renderer->session->RequireRunning();
+        auto packet=renderer->signals.Acquire();
+        auto result=LongArray(env,packet);
+        if((!result||env->ExceptionCheck())&&!packet.empty())
+            renderer->signals.Release(nullptr,int(packet[1]),uint64_t(packet[2]),uint64_t(packet[3]),false);
+        return result;
     } catch (const std::exception& error) { Throw(env, error); return nullptr; }
 }
 extern "C" JNIEXPORT void JNICALL
 Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingRelease(JNIEnv* env, jclass, jlong handle, jint slot, jlong generation, jlong sequence, jboolean imported) {
     try { auto renderer = Get(handle);
-        if(imported){
-            // The consumer already enqueued its completion. This changes only
-            // bridge lease state; Available still checks the actual GPU fence.
-            renderer->session->RequireRunning();
-            renderer->signals.Release(nullptr,slot,uint64_t(generation),uint64_t(sequence),true);
-        }else renderer->session->Invoke([&](auto& app) {
-            renderer->signals.Release(app.DeviceManager().GetDevice(),slot,uint64_t(generation),uint64_t(sequence),false);
-        });
+        renderer->signals.Release(nullptr,slot,uint64_t(generation),uint64_t(sequence),imported==JNI_TRUE);
     } catch (const std::exception& error) { Throw(env, error); }
 }
 extern "C" JNIEXPORT void JNICALL

@@ -59,16 +59,16 @@ tasks.named("check") { dependsOn(nativeSceneDefaults) }
 tasks.register<Exec>("rtxptOfficialSessionNativeSelfTest") {
     group = "verification"
     description = "Verify original RTXPT execution and unavailable adapter capabilities in a real official session"
-    dependsOn("rtxptReleaseValidationClasspath")
+    dependsOn("rtxptReleaseValidationClasspath", "buildPrecompiledRuntime")
     workingDir(rootProject.projectDir)
     commandLine("pwsh", "-NoProfile", "-File", "tools/Invoke-RtxptHost.ps1",
         "-MainClass", "top.ceroxe.rt.renderer.rtxpt.RtxptOfficialSessionNativeSelfTest")
 }
-listOf("RtxptLightingResetNativeSelfTest", "RtxptLightingReentryNativeSelfTest").forEach { name ->
+listOf("RtxptLightingResetNativeSelfTest", "RtxptLightingReentryNativeSelfTest", "RtxptLightingReservationNativeSelfTest").forEach { name ->
     tasks.register<Exec>(name.replaceFirstChar { it.lowercase() }) {
         group = "verification"
-        description = "Verify lighting metadata lifecycle on the GPU: $name"
-        dependsOn("rtxptReleaseValidationClasspath")
+        description = "Verify the lighting lifecycle on the GPU: $name"
+        dependsOn("rtxptReleaseValidationClasspath", "buildPrecompiledRuntime")
         workingDir(rootProject.projectDir)
         commandLine("pwsh", "-NoProfile", "-File", "tools/Invoke-RtxptHost.ps1",
             "-MainClass", "top.ceroxe.rt.renderer.rtxpt.$name")
@@ -77,7 +77,7 @@ listOf("RtxptLightingResetNativeSelfTest", "RtxptLightingReentryNativeSelfTest")
 tasks.register<Exec>("rtxptOpticalTriangleEmitterNativeSelfTest") {
     group = "verification"
     description = "Verify finite optical flux, source replacement, blocker coverage and removal on the GPU"
-    dependsOn("rtxptReleaseValidationClasspath")
+    dependsOn("rtxptReleaseValidationClasspath", "buildPrecompiledRuntime")
     workingDir(rootProject.projectDir)
     environment("RTR_RTXPT_BACKGROUND_WINDOW", "1")
     environment("RTR_RTXPT_REQUIRE_PRECOMPILED", "1")
@@ -88,7 +88,7 @@ tasks.register<Exec>("rtxptOpticalTriangleEmitterNativeSelfTest") {
 tasks.register<Exec>("rtxptDirectionalThinReceiverNativeSelfTest") {
     group = "verification"
     description = "Verify directional flux reaches a receiver missed by the coarse guide"
-    dependsOn("rtxptReleaseValidationClasspath")
+    dependsOn("rtxptReleaseValidationClasspath", "buildPrecompiledRuntime")
     workingDir(rootProject.projectDir)
     environment("RTR_RTXPT_BACKGROUND_WINDOW", "1")
     environment("RTR_RTXPT_REQUIRE_PRECOMPILED", "1")
@@ -99,7 +99,7 @@ tasks.register<Exec>("rtxptDirectionalThinReceiverNativeSelfTest") {
 tasks.register<Exec>("rtxptDielectricEnvironmentNativeSelfTest") {
     group = "verification"
     description = "Verify oblique dielectric transport with a replaced and cleared environment map"
-    dependsOn("rtxptReleaseValidationClasspath")
+    dependsOn("rtxptReleaseValidationClasspath", "buildPrecompiledRuntime")
     workingDir(rootProject.projectDir)
     environment("RTR_RTXPT_BACKGROUND_WINDOW", "1")
     environment("RTR_RTXPT_REQUIRE_PRECOMPILED", "1")
@@ -124,12 +124,9 @@ val buildAdapterShaders = tasks.register<Exec>("buildAdapterShaders") {
     group = "build"
     dependsOn(buildBridge)
     workingDir(rootProject.projectDir)
-    inputs.files(rootProject.fileTree("renderer-rtxpt/src/main/cpp") {
-        include("**/*.hlsl", "**/*.hlsli", "AdapterShaders.cfg")
-    }, rootProject.file("tools/Build-AdapterShaders.ps1"))
-    inputs.property("releaseDxilDebug", "stripped")
-    inputs.file(rootProject.layout.buildDirectory.file("upstream-rtxpt/source-manifest.json"))
-    outputs.dir(runtimeRoot.map { it.dir("bin/AdapterShaders") })
+    // Standalone and composite builds share this directory. Gradle can delete an
+    // output created under another root's history before ShaderMake sees it.
+    doNotTrackState("ShaderMake owns the shared adapter blobs and incremental signatures")
     commandLine("pwsh", "-NoProfile", "-File", "tools/Build-AdapterShaders.ps1")
 }
 val buildPrecompiledRuntime = tasks.register<Exec>("buildPrecompiledRuntime") {

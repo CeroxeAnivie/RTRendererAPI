@@ -26,6 +26,7 @@ public final class MeshAsset {
     private final IntBuffer triangleIndices;
     private final LongBuffer triangleMaterialIds;
     private volatile int closedTopology;
+    private final Topology sharedTopology;
 
     private MeshAsset(
             long id,
@@ -39,15 +40,24 @@ public final class MeshAsset {
             LongBuffer triangleMaterialIds,
             boolean requireImmutableDirect
     ) {
+        this(id, positions, normals, tangents, textureCoordinates, lightmapCoordinates, vertexColorsRgba8,
+                triangleIndices, triangleMaterialIds, requireImmutableDirect, null);
+    }
+
+    private MeshAsset(long id, FloatBuffer positions, FloatBuffer normals, FloatBuffer tangents,
+            FloatBuffer textureCoordinates, FloatBuffer lightmapCoordinates, IntBuffer vertexColorsRgba8,
+            IntBuffer triangleIndices, LongBuffer triangleMaterialIds, boolean requireImmutableDirect,
+            Topology sharedTopology) {
         MaterialAsset.requireId(id, "id");
         this.id = id;
-        this.positions = captured(positions, "positions", requireImmutableDirect);
+        this.sharedTopology = sharedTopology;
+        this.positions = sharedTopology == null ? captured(positions, "positions", requireImmutableDirect) : sharedTopology.positions;
         this.normals = captured(normals, "normals", requireImmutableDirect);
         this.tangents = captured(tangents, "tangents", requireImmutableDirect);
         this.textureCoordinates = captured(textureCoordinates, "textureCoordinates", requireImmutableDirect);
         this.lightmapCoordinates = captured(lightmapCoordinates, "lightmapCoordinates", requireImmutableDirect);
         this.vertexColorsRgba8 = captured(vertexColorsRgba8, "vertexColorsRgba8", requireImmutableDirect);
-        this.triangleIndices = captured(triangleIndices, "triangleIndices", requireImmutableDirect);
+        this.triangleIndices = sharedTopology == null ? captured(triangleIndices, "triangleIndices", requireImmutableDirect) : sharedTopology.indices;
         this.triangleMaterialIds = captured(triangleMaterialIds, "triangleMaterialIds", requireImmutableDirect);
         validate();
     }
@@ -100,6 +110,49 @@ public final class MeshAsset {
                 FloatBuffer.wrap(textureCoordinates), FloatBuffer.wrap(lightmapCoordinates),
                 IntBuffer.wrap(vertexColorsRgba8), IntBuffer.wrap(triangleIndices),
                 LongBuffer.wrap(triangleMaterialIds), false);
+    }
+
+    /** A validated position/index generation that multiple assets can share. */
+    public static final class Topology {
+        private final FloatBuffer positions;
+        private final IntBuffer indices;
+        private volatile int closed;
+
+        private Topology(float[] positions, int[] indices) {
+            this.positions = FloatBuffer.wrap(positions).asReadOnlyBuffer();
+            this.indices = IntBuffer.wrap(indices).asReadOnlyBuffer();
+            validateTopology(this.positions, this.indices);
+        }
+
+        /**
+         * Validates xyz positions and triangle indices once. Ownership is transferred: callers
+         * must never write to either array again, including through another alias.
+         */
+        public static Topology adoptImmutableArrays(float[] positions, int[] indices) {
+            return new Topology(positions, indices);
+        }
+
+        /** Computes and caches closed-manifold status for subsequent asset publication. */
+        public boolean isClosedManifold() {
+            int cached = closed;
+            if (cached != 0) return cached > 0;
+            synchronized (this) {
+                if (closed == 0) closed = MeshTopology.closed(positions, indices) ? 1 : -1;
+                return closed > 0;
+            }
+        }
+    }
+
+    /**
+     * Shares validated geometry and adopts immutable per-generation attributes and material IDs.
+     * Optional channels use empty arrays. All supplied arrays must remain immutable after adoption.
+     */
+    public static MeshAsset adoptImmutableArrays(long id, Topology topology, float[] normals, float[] tangents,
+            float[] textureCoordinates, float[] lightmapCoordinates, int[] vertexColorsRgba8, long[] triangleMaterialIds) {
+        Objects.requireNonNull(topology, "topology");
+        return new MeshAsset(id, topology.positions, FloatBuffer.wrap(normals), FloatBuffer.wrap(tangents),
+                FloatBuffer.wrap(textureCoordinates), FloatBuffer.wrap(lightmapCoordinates), IntBuffer.wrap(vertexColorsRgba8),
+                topology.indices, LongBuffer.wrap(triangleMaterialIds), false, topology);
     }
 
     /**
@@ -256,10 +309,8 @@ public final class MeshAsset {
     }
 
     private void validate() {
+        if (sharedTopology == null) validateTopology(positions, triangleIndices);
         int positionCount = positions.remaining();
-        if (positionCount == 0 || positionCount % 3 != 0) {
-            throw new IllegalArgumentException("positions must contain one or more xyz vertices");
-        }
         int vertexCount = positionCount / 3;
         requireOptionalSize(normals.remaining(), positionCount,
                 "normals must be empty or contain one xyz value per vertex");
@@ -271,18 +322,27 @@ public final class MeshAsset {
                 "lightmap coordinates must be empty or contain one uv value per vertex");
         requireOptionalSize(vertexColorsRgba8.remaining(), vertexCount,
                 "vertex colors must be empty or contain one value per vertex");
-        if (triangleIndices.remaining() == 0 || triangleIndices.remaining() % 3 != 0) {
-            throw new IllegalArgumentException("triangle indices must contain one or more triangles");
-        }
         if (triangleMaterialIds.remaining() != triangleIndices.remaining() / 3) {
             throw new IllegalArgumentException("triangle material count must match triangle count");
         }
-        requireFinite(positions, "positions");
         requireFinite(normals, "normals");
         requireFinite(tangents, "tangents");
         requireFinite(textureCoordinates, "textureCoordinates");
         requireFinite(lightmapCoordinates, "lightmapCoordinates");
+        LongBuffer materialIds = triangleMaterialIds.duplicate();
+        while (materialIds.hasRemaining()) MaterialAsset.requireId(materialIds.get(), "triangle material id");
+    }
 
+    private static void validateTopology(FloatBuffer positions, IntBuffer triangleIndices) {
+        int positionCount = positions.remaining();
+        if (positionCount == 0 || positionCount % 3 != 0) {
+            throw new IllegalArgumentException("positions must contain one or more xyz vertices");
+        }
+        if (triangleIndices.remaining() == 0 || triangleIndices.remaining() % 3 != 0) {
+            throw new IllegalArgumentException("triangle indices must contain one or more triangles");
+        }
+        requireFinite(positions, "positions");
+        int vertexCount = positionCount / 3;
         IntBuffer indices = triangleIndices.duplicate();
         while (indices.hasRemaining()) {
             int index = indices.get();
@@ -290,8 +350,6 @@ public final class MeshAsset {
                 throw new IllegalArgumentException("triangle index is outside the vertex array: " + index);
             }
         }
-        LongBuffer materialIds = triangleMaterialIds.duplicate();
-        while (materialIds.hasRemaining()) MaterialAsset.requireId(materialIds.get(), "triangle material id");
     }
 
     /**
@@ -400,6 +458,7 @@ public final class MeshAsset {
      * The result is cached because scene admission may validate the same immutable mesh repeatedly.
      */
     public boolean isClosedManifold() {
+        if (sharedTopology != null) return sharedTopology.isClosedManifold();
         int cached = closedTopology;
         if (cached != 0) return cached > 0;
         synchronized (this) {

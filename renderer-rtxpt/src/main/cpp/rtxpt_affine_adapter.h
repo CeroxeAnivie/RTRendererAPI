@@ -33,6 +33,20 @@ struct AffinePose {
         return true;
     }
     static AffinePose Decode(const dm::daffine3& transform) {
+        // A diagonal affine already is exact TRS, including reflections. Avoid
+        // matrix decomposition and quaternion reconstruction for this common
+        // input class; every rotated/sheared matrix retains the original path.
+        if(transform.m_linear[0][1]==0&&transform.m_linear[0][2]==0
+            &&transform.m_linear[1][0]==0&&transform.m_linear[1][2]==0
+            &&transform.m_linear[2][0]==0&&transform.m_linear[2][1]==0){
+            AffinePose pose;pose.translation=transform.m_translation;
+            pose.scaling=dm::double3(transform.m_linear[0][0],transform.m_linear[1][1],transform.m_linear[2][2]);
+            if(pose.scaling.x==0||pose.scaling.y==0||pose.scaling.z==0
+                ||!std::isfinite(pose.scaling.x)||!std::isfinite(pose.scaling.y)||!std::isfinite(pose.scaling.z)
+                ||!std::isfinite(pose.translation.x)||!std::isfinite(pose.translation.y)||!std::isfinite(pose.translation.z))
+                throw std::invalid_argument("Singular affine transform");
+            return pose;
+        }
         AffinePose pose;auto columnConvention=transform;
         columnConvention.m_linear=dm::transpose(transform.m_linear);
         dm::decomposeAffine(columnConvention,&pose.translation,&pose.rotation,&pose.scaling);

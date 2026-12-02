@@ -1,4 +1,5 @@
 #pragma once
+#include "rtxpt_authored_texture_pool.h"
 #include "rtxpt_frame_batch.h"
 
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <utility>
 #include <vector>
 #include "rtxpt_affine_adapter.h"
+#include "rtxpt_registered_scene_graph.h"
 
 #include <donut/core/vfs/VFS.h>
 #include <donut/engine/Scene.h>
@@ -33,6 +35,7 @@
 #include "rtxpt_diagnostics.h"
 #include "rtxpt_scene_delta.h"
 #include "rtxpt_scene_table_upload.h"
+#include "rtxpt_geometry_row_runs.h"
 #include "rtxpt_mesh_input_lease.h"
 #include "rtxpt_flat_normals.h"
 #include <optional>
@@ -130,9 +133,11 @@ struct AuthoredMeshInputs {
 // the only additional state is this adapter-owned pending input lease.
 struct AuthoredMeshInfo final : MeshInfoEx {
     std::shared_ptr<const AuthoredMeshInputs> pendingInputs;
+    int publishedGeometryBase=-1;
     bool mutableDirectStorage=false;
     uint32_t directDirtyChannels=31;
-    std::array<size_t,4> directAttributeSizes{};
+    // Capacities belong to this mesh's slice, even when other meshes share its BufferGroup.
+    uint32_t directVertexCapacity=0,directIndexCapacity=0,directLayout=0;
     std::vector<std::string> surfaceMaterials;
     // Zero selects the scene material; otherwise the slot is stored plus one.
     uint32_t uniformSurface=0;
@@ -153,8 +158,10 @@ struct AuthoredMeshInstance final : MeshInstanceEx {
     std::array<float,24> publishedPose{};
     bool publishedPoseValid=false;
 };
+using AuthoredSceneGraph=RegisteredSceneGraph<AuthoredMeshInfo>;
 class AuthoredSceneTypeFactory final : public ExtendedSceneTypeFactory {
 public:
+    std::shared_ptr<donut::engine::SceneGraph> CreateGraph()override{return std::make_shared<AuthoredSceneGraph>();}
     std::shared_ptr<donut::engine::MeshInfo> CreateMesh()override{return std::make_shared<AuthoredMeshInfo>();}
     std::shared_ptr<donut::engine::MeshInstance> CreateMeshInstance(const std::shared_ptr<donut::engine::MeshInfo>& mesh)override{
         return std::make_shared<AuthoredMeshInstance>(mesh);
@@ -202,6 +209,8 @@ public:
         else{m_tableJournalReady=false;ResetRowChanges();}
     }
     const RtrSceneRowChanges& RowChanges(){
+        // TLAS and lighting consume the same publication on the owner thread.
+        if(m_rowChangesValidated)return m_rowChanges;
         // A later packet can retire an earlier changed owner. Inspect only the
         // changed entries against the native rows already reconciled above.
         std::erase_if(m_rowChanges.meshes,[&](const auto& mesh){
@@ -212,16 +221,14 @@ public:
             }
             return false;
         });
-        std::erase_if(m_rowChanges.instances,[&](const auto& instance){
+        const auto retiredInstance=[&](const auto& instance){
             if(!instance)return true;
             const int index=instance->GetInstanceIndex();
             return index<0||size_t(index)>=m_instanceJournal.size()||!SameOwner(m_instanceJournal[index].owner,instance);
-        });
-        std::erase_if(m_rowChanges.tlasInstances,[&](const auto& instance){
-            if(!instance)return true;
-            const int index=instance->GetInstanceIndex();
-            return index<0||size_t(index)>=m_instanceJournal.size()||!SameOwner(m_instanceJournal[index].owner,instance);
-        });
+        };
+        std::erase_if(m_rowChanges.instances,retiredInstance);
+        std::erase_if(m_rowChanges.tlasInstances,retiredInstance);
+        std::erase_if(m_rowChanges.boundsInstances,retiredInstance);
         if(m_rowChangesNeedDedup){
             const auto uniqueOwners=[](auto& owners){
                 std::sort(owners.begin(),owners.end(),[](const auto& a,const auto& b){
@@ -236,22 +243,30 @@ public:
             uniqueOwners(m_rowChanges.meshes);uniqueOwners(m_rowChanges.instances);
             m_rowChangesNeedDedup=false;
         }
+        m_rowChangesValidated=true;
         return m_rowChanges;
     }
     void AcknowledgeRowChanges(){
-        m_rowChanges.Clear();m_rowChangesNeedDedup=false;
+        m_rowChanges.Clear();m_rowChangesNeedDedup=false;m_rowChangesValidated=true;
     }
     void ResetRowChanges(){AcknowledgeRowChanges();}
     // Container rebinding changes an authored identity without changing its
     // native owner/slot. Record that exact changed input, not all resident names.
     void RecordInstanceIdentityChange(const std::shared_ptr<donut::engine::MeshInstance>& instance){
         RecordChangedInstance(instance);m_rowChangesNeedDedup=true;
+        if(instance)m_rowChanges.boundsInstances.push_back(instance);
+        m_rowChangesValidated=false;
     }
     void RecordMeshIdentityChange(const std::shared_ptr<donut::engine::MeshInfo>& mesh){
-        RecordChangedMesh(mesh);m_rowChangesNeedDedup=true;
+        RecordChangedMesh(mesh);m_rowChangesNeedDedup=true;m_rowChangesValidated=false;
     }
     void RecordAccelerationInput(const std::shared_ptr<donut::engine::MeshInstance>& instance){
-        if(instance)m_rowChanges.tlasInstances.push_back(instance);
+        if(instance){m_rowChanges.tlasInstances.push_back(instance);m_rowChangesValidated=false;}
+    }
+    void RecordMeshBoundsInput(const std::shared_ptr<donut::engine::SceneGraphNode>& node){
+        if(auto instance=std::dynamic_pointer_cast<donut::engine::MeshInstance>(node->GetLeaf())){
+            m_rowChanges.boundsInstances.push_back(std::move(instance));m_rowChangesValidated=false;
+        }
     }
     static void CopyPublishedCurrentPose(const std::shared_ptr<donut::engine::MeshInstance>& instance,float* transform){
         if(const auto* authored=dynamic_cast<const AuthoredMeshInstance*>(instance.get());authored&&authored->publishedPoseValid){
@@ -270,20 +285,18 @@ public:
         const auto& a=static_cast<const AuthoredMeshInfo&>(resident);
         const auto& input=PendingMeshInputs(incoming);
         return m_directGeometryEnabled&&m_directInPlace&&a.mutableDirectStorage&&input
-            &&resident.totalVertices==incoming.totalVertices&&resident.totalIndices==incoming.totalIndices
-            &&a.directAttributeSizes==input->AttributeSizes();
-    }
-    void UploadDirectPreparation(nvrhi::ICommandList* commands,
-        const std::vector<std::shared_ptr<donut::engine::MeshInfo>>& meshes){
-        UploadMeshes(commands,meshes);
+            &&incoming.totalVertices<=a.directVertexCapacity&&incoming.totalIndices<=a.directIndexCapacity
+            &&a.directLayout==input->Layout();
     }
     void PrepareMeshInputs(const std::vector<std::shared_ptr<donut::engine::MeshInfo>>& meshes){BatchMeshInputs(meshes);}
     void RefreshAttributes(nvrhi::ICommandList* commands,
         const std::vector<std::shared_ptr<donut::engine::MeshInfo>>& meshes){
         UploadMeshes(commands,meshes);
+        m_geometryUploadRuns.Clear();
+        size_t written=0;
         {RtrDiagnostics::Scope rows(RtrDiagnostics::SceneGeometryRows,meshes.size());
-            for(const auto& mesh:meshes){UpdateGeometry(mesh);RememberGeometry(mesh);}}
-        WriteChangedGeometryRows(commands,meshes);
+            for(const auto& mesh:meshes){UpdateGeometry(mesh);RememberGeometry(mesh,true);written+=mesh->geometries.size();}}
+        WriteChangedGeometryRows(commands,written);
         CompleteRowPublication();
     }
     void RefreshTopology(nvrhi::ICommandList* commands,uint32_t frameIndex,
@@ -291,7 +304,9 @@ public:
         const bool structurePending=GetSceneGraph()->HasPendingStructureChanges();
         const auto root=GetSceneGraph()->GetRootNode();
         const bool rootTransformPending=root&&(root->GetDirtyFlags()&donut::engine::SceneGraphNode::DirtyFlags::LocalTransform)!=0;
-        {RtrDiagnostics::Scope graphScope(RtrDiagnostics::SceneGraphRefresh);RefreshSceneGraph(frameIndex);}
+        if(structurePending && m_directGeometryEnabled && m_tableJournalReady && GetSceneGraph()->GetSkinnedMeshInstances().empty())
+            RestorePublishedInstanceSlots(*GetSceneGraph());
+        {RtrDiagnostics::Scope graphScope(RtrDiagnostics::SceneGraphRefresh,m_dirtyInstanceInputs.size(),GetSceneGraph()->GetMeshInstances().size());RefreshSceneGraph(frameIndex);}
         // A light-only initial graph has no native table rows. Donut does not
         // allocate zero-sized tables, so its full structure upload would pass
         // null buffers to writeBuffer. Publish the empty journals directly;
@@ -308,35 +323,46 @@ public:
             fallback.event[11]|=RtrDiagnostics::CacheMiss;
             fallback.event[20]=!m_tableJournalReady?RtrDiagnostics::Inflow:
                 (!GetSceneGraph()->GetSkinnedMeshInstances().empty()?RtrDiagnostics::BuildFlags:RtrDiagnostics::CapacityGrowth);
+            const bool retainReceiverRows=m_tableJournalReady&&m_directGeometryEnabled&&m_EnableBindlessResources
+                &&graph->GetSkinnedMeshInstances().empty()&&!m_rowChanges.snapshot;
             if(m_directGeometryEnabled)UploadMeshes(commands,pendingMeshes);
             else BatchMeshInputs(pendingMeshes);
+            if(retainReceiverRows&&structurePending){
+                RestorePublishedGeometryBlocks();
+                m_unplacedGeometryBlocks.clear();
+            }
             {RtrDiagnostics::Scope full(RtrDiagnostics::SceneFullRefresh);RefreshBuffers(commands,frameIndex);}
-            RememberNativeRows();m_preparedFrameIndex=frameIndex;m_preparedFrameValid=finalFramePreparation;return;
+            RememberNativeRows(retainReceiverRows);m_preparedFrameIndex=frameIndex;m_preparedFrameValid=finalFramePreparation;return;
         }
         UploadMeshes(commands,pendingMeshes);
-        RefreshMaterialRows(commands,structurePending);
-        std::vector<std::shared_ptr<donut::engine::MeshInfo>> changedMeshes;
+        const bool materialRowsReassigned=RefreshMaterialRows(commands,structurePending);
+        m_geometryUploadRuns.Clear();
         uint64_t written=0,examined=0;
         {RtrDiagnostics::Scope rows(RtrDiagnostics::SceneGeometryRows);
+            if(structurePending&&m_directGeometryEnabled)RestorePublishedGeometryBlocks();
             m_geometryJournal.resize(GetSceneGraph()->GetGeometryCount());
-            // Native reindexing requires reconciliation of all live rows. A
-            // stable graph publication touches only the authored dirty meshes.
             const auto reconcile=[&](const auto& mesh){
                 mesh->buffers->instanceBuffer=m_InstanceBuffer;
                 bool changed=false;
                 for(const auto& geometry:mesh->geometries) {
                     ++examined;const auto& old=m_geometryJournal.at(geometry->globalGeometryIndex);
-                    changed|=!SameOwner(old.owner,geometry)||!SameOwner(old.buffers,mesh->buffers)
-                        ||old.material!=(geometry->material?geometry->material->materialID:-1)
-                        ||old.authoredRanges!=GeometryRanges(*mesh,*geometry);
+                    changed|=!MatchesGeometryRow(old,*mesh,geometry);
                 }
-                if(changed){UpdateGeometry(mesh);RememberGeometry(mesh);written+=mesh->geometries.size();changedMeshes.push_back(mesh);}
+                if(changed){UpdateGeometry(mesh);RememberGeometry(mesh,true);written+=mesh->geometries.size();}
             };
-            if(structurePending)for(const auto& mesh:GetSceneGraph()->GetMeshes())reconcile(mesh);
-            else for(const auto& mesh:pendingMeshes)reconcile(mesh);
+            if(structurePending&&(!m_directGeometryEnabled||materialRowsReassigned)){
+                for(const auto& mesh:GetSceneGraph()->GetMeshes())reconcile(mesh);
+            }else{
+                // Placement already proved which retained blocks still own their rows.
+                // In-place attribute/range edits enter through pendingMeshes even if a
+                // block kept its address. A material ID reorder invalidates that proof.
+                if(structurePending)for(const auto* mesh:m_unplacedGeometryBlocks)reconcile(*mesh);
+                for(const auto& mesh:pendingMeshes)reconcile(mesh);
+            }
+            m_unplacedGeometryBlocks.clear();
             rows.event[8]=written;rows.event[9]=examined;rows.event[11]|=RtrDiagnostics::CacheHit;
         }
-        WriteChangedGeometryRows(commands,changedMeshes);
+        WriteChangedGeometryRows(commands,written);
         RefreshInstanceRows(commands,true,structurePending||rootTransformPending,rootTransformPending);CompleteRowPublication();
         m_preparedFrameIndex=frameIndex;m_preparedFrameValid=finalFramePreparation;
     }
@@ -360,7 +386,7 @@ public:
         // contract includes previous-pose convergence on the following frame.
         const bool transformsPending=graph->HasPendingTransformChanges();
         const bool rootTransformPending=root&&(root->GetDirtyFlags()&Dirty::LocalTransform)!=0;
-        {RtrDiagnostics::Scope graphScope(RtrDiagnostics::SceneGraphRefresh);RefreshSceneGraph(frameIndex);}
+        {RtrDiagnostics::Scope graphScope(RtrDiagnostics::SceneGraphRefresh,m_dirtyInstanceInputs.size(),GetSceneGraph()->GetMeshInstances().size());RefreshSceneGraph(frameIndex);}
         // Native animation can dirty materials independently of resource input.
         RefreshMaterialRows(commands);RefreshInstanceRows(commands,transformsPending,rootTransformPending,rootTransformPending);
         CompleteRowPublication();
@@ -370,22 +396,15 @@ private:
     // Scene owns dense indices, CPU capacities and GPU packing. Its public
     // GetGeometryData accessor exposes those packed rows without duplicating
     // the upstream representation or reaching into its private Resources.
-    void WriteChangedGeometryRows(nvrhi::ICommandList* commands,
-        const std::vector<std::shared_ptr<donut::engine::MeshInfo>>& meshes){
-        std::vector<const donut::engine::MeshGeometry*> rows;
-        for(const auto& mesh:meshes)
-            for(const auto& geometry:mesh->geometries)rows.push_back(geometry.get());
-        if(rows.empty())return;
-        std::sort(rows.begin(),rows.end(),[](const auto* a,const auto* b){return a->globalGeometryIndex<b->globalGeometryIndex;});
-        rows.erase(std::unique(rows.begin(),rows.end(),[](const auto* a,const auto* b){return a->globalGeometryIndex==b->globalGeometryIndex;}),rows.end());
-        RtrDiagnostics::Scope upload(RtrDiagnostics::SceneTableUpload,rows.size());
-        for(size_t first=0;first<rows.size();){
-            size_t end=first+1;
-            while(end<rows.size()&&rows[end]->globalGeometryIndex==rows[end-1]->globalGeometryIndex+1)++end;
-            commands->writeBuffer(m_GeometryBuffer,GetGeometryData(*rows[first]),
-                (end-first)*sizeof(GeometryData),size_t(rows[first]->globalGeometryIndex)*sizeof(GeometryData));
-            ++upload.event[9];upload.event[21]+=(end-first)*sizeof(GeometryData);first=end;
-        }
+    void WriteChangedGeometryRows(nvrhi::ICommandList* commands,size_t written){
+        if(!written)return;
+        RtrDiagnostics::Scope upload(RtrDiagnostics::SceneTableUpload);
+        m_geometryUploadRuns.WriteRuns([&](size_t first,const GeometryData* data,size_t count){
+            const size_t bytes=count*sizeof(GeometryData);
+            commands->writeBuffer(m_GeometryBuffer,data,bytes,first*sizeof(GeometryData));
+            upload.event[8]+=count;++upload.event[9];upload.event[21]+=bytes;
+        });
+        m_geometryUploadRuns.Clear();
     }
     template<class T>static bool SameOwner(const std::weak_ptr<T>& previous,const std::shared_ptr<T>& current){
         return !previous.owner_before(current)&&!current.owner_before(previous);
@@ -402,9 +421,23 @@ private:
         std::array<uint32_t,4> geometry{};
     };
     std::vector<GeometryJournal> m_geometryJournal;
+    static bool MatchesGeometryRow(const GeometryJournal& row,const donut::engine::MeshInfo& mesh,
+            const std::shared_ptr<donut::engine::MeshGeometry>& geometry){
+        return SameOwner(row.owner,geometry)&&SameOwner(row.buffers,mesh.buffers)
+            &&row.material==(geometry->material?geometry->material->materialID:-1)
+            &&row.authoredRanges==GeometryRanges(mesh,*geometry);
+    }
+    // Scratch pointers borrow the graph only during a topology refresh.
+    std::vector<donut::engine::MeshInfo*> m_geometryBlockOwners;
+    using TrackedMesh=std::shared_ptr<donut::engine::MeshInfo>;
+    std::vector<const TrackedMesh*> m_displacedGeometryBlocks,m_unplacedGeometryBlocks;
+    scene_upload::GeometryRowRuns<GeometryData> m_geometryUploadRuns;
     std::vector<std::weak_ptr<donut::engine::Material>> m_materialJournal;
     std::vector<InstanceJournal> m_instanceJournal;
     std::vector<uint32_t> m_dirtyInstanceRows;
+    std::vector<uint8_t> m_publicationFlags;
+    std::vector<uint32_t> m_poseInputRows,m_poseInputEpochs;
+    uint32_t m_poseInputEpoch=0;
     nvrhi::RefCountPtr<scene_upload::SceneTableUploadCommands> m_instanceUploadCommands;
     std::vector<std::weak_ptr<donut::engine::MeshInstance>> m_dirtyInstanceInputs,m_convergingInstances;
     donut::engine::ThreadPool* m_frameWorkers=nullptr;
@@ -412,15 +445,24 @@ private:
     bool m_directGeometryEnabled=false,m_directInPlace=false;
     bool m_tableJournalReady=false;
     bool m_materialRowsPending=true;
+    uint64_t m_materialRegistryRevision=0;
+    uint64_t m_geometryRegistryRevision=~uint64_t(0);
     uint32_t m_preparedFrameIndex=0;
     bool m_preparedFrameValid=false;
     RtrSceneRowChanges m_rowChanges;
     bool m_rowChangesNeedDedup=false;
+    bool m_rowChangesValidated=true;
     void CompleteRowPublication(){
         // A single reconciliation already visits each owner once. Only several
         // pending publications can repeat owners; never allocate hash nodes per row.
         m_rowChangesNeedDedup|=m_rowChanges.prepared;
+        m_rowChangesValidated=false;
         ++m_rowChanges.revision;m_rowChanges.prepared=true;
+        if(auto* registry=dynamic_cast<AuthoredSceneGraph*>(GetSceneGraph().get())){
+            m_geometryRegistryRevision=registry->MeshRegistryRevision();
+            m_materialRegistryRevision=registry->MaterialRegistryRevision();
+            registry->AcknowledgeInstanceRows();
+        }
     }
     void RecordChangedMesh(const std::shared_ptr<donut::engine::MeshInfo>& mesh){
         m_rowChanges.meshes.push_back(mesh);
@@ -440,11 +482,106 @@ private:
             &&fits(m_MaterialBuffer,GetSceneGraph()->GetMaterials().size(),sizeof(MaterialConstants))
             &&fits(m_InstanceBuffer,GetSceneGraph()->GetMeshInstances().size(),sizeof(InstanceData));
     }
-    void RememberGeometry(const std::shared_ptr<donut::engine::MeshInfo>& mesh){
+    void RestorePublishedInstanceSlots(donut::engine::SceneGraph& graph) const {
+        // The authored registry preserves dense membership during registration
+        // and journals each affected row. Reordering it here would invalidate
+        // that proof and reintroduce a full resident scan.
+        if(dynamic_cast<const AuthoredSceneGraph*>(&graph))return;
+        // Donut erases a leaf by shifting the whole suffix. Its next Refresh assigns
+        // dense IDs in vector order. Permute the mutable graph's registration list
+        // on its owner thread, before Refresh assigns any IDs or tables consume them.
+        // Membership, resource registrations, child order and transforms stay intact.
+        using Instances=std::vector<std::shared_ptr<donut::engine::MeshInstance>>;
+        auto& live=const_cast<Instances&>(graph.GetMeshInstances());
+        const size_t retained=std::min(live.size(),m_instanceJournal.size());
+        for(size_t slot=0;slot<live.size();++slot){
+            for(;;){
+                const auto& instance=live[slot];
+                const size_t home=static_cast<size_t>(instance->GetInstanceIndex());
+                if(home==slot || home>=retained || !SameOwner(m_instanceJournal[home].owner,instance))break;
+                std::swap(live[slot],live[home]);
+            }
+        }
+    }
+    void RestorePublishedGeometryBlocks(){
+        // Donut numbers the geometry table by hash iteration when leaves change.
+        // The direct renderer addresses it by explicit first row + group. Swapping
+        // equal-sized blocks preserves that ABI, dense capacity and BLAS group order.
+        const auto graph=GetSceneGraph();
+        const auto* registry=dynamic_cast<const AuthoredSceneGraph*>(graph.get());
+        if(!registry)throw std::logic_error("Managed scene requires its authored registration graph");
+        const auto& meshes=registry->DenseMeshes();
+        RtrDiagnostics::Scope placement(RtrDiagnostics::ResourceIndex,0,0,1,0,
+            RtrDiagnostics::Identity("native-geometry-block-placement"));
+        placement.event[9]=meshes.size();
+        m_displacedGeometryBlocks.clear();
+        m_unplacedGeometryBlocks.clear();
+        if(m_tableJournalReady&&m_geometryRegistryRevision==registry->MeshRegistryRevision()
+            &&m_geometryJournal.size()==graph->GetGeometryCount()){
+            // Reparenting changes the node hierarchy, not the registered meshes.
+            // Restore their proven published rows directly instead of building
+            // a complete displacement map and comparing it again.
+            for(const auto& entry:meshes){
+                const auto& mesh=entry.mesh;
+                if(mesh->geometries.empty())continue;
+                const auto* authored=entry.authored;
+                if(!authored||authored->publishedGeometryBase<0)
+                    throw std::logic_error("Unpublished mesh in unchanged geometry registry");
+                const size_t base=authored->publishedGeometryBase;
+                if(base>=m_geometryJournal.size()||mesh->geometries.size()>m_geometryJournal.size()-base
+                    ||!SameOwner(m_geometryJournal[base].owner,mesh->geometries.front()))
+                    throw std::logic_error("Stale geometry publication in unchanged registry");
+                if(mesh->geometries.front()->globalGeometryIndex==int(base))continue;
+                for(size_t group=0;group<mesh->geometries.size();++group)
+                    mesh->geometries[group]->globalGeometryIndex=int(base+group);
+                ++placement.event[8];
+            }
+            placement.event[11]|=RtrDiagnostics::CacheHit;return;
+        }
+        m_geometryBlockOwners.assign(graph->GetGeometryCount(),nullptr);
+        for(const auto& entry:meshes){
+            const auto& mesh=entry.mesh;
+            if(mesh->geometries.empty())continue;
+            const auto& first=mesh->geometries.front();
+            const size_t current=first->globalGeometryIndex;
+            m_geometryBlockOwners.at(current)=mesh.get();
+            auto* authored=entry.authored;
+            const size_t wanted=authored?static_cast<size_t>(authored->publishedGeometryBase):SIZE_MAX;
+            if(wanted>=m_geometryBlockOwners.size()||wanted>=m_geometryJournal.size()
+                ||!SameOwner(m_geometryJournal[wanted].owner,first))m_unplacedGeometryBlocks.push_back(&mesh);
+            else if(wanted!=current)m_displacedGeometryBlocks.push_back(&mesh);
+        }
+        for(const auto* tracked:m_displacedGeometryBlocks){
+            auto* mesh=static_cast<AuthoredMeshInfo*>(tracked->get());
+            const size_t wanted=mesh->publishedGeometryBase,current=mesh->geometries.front()->globalGeometryIndex;
+            auto* other=m_geometryBlockOwners[wanted];
+            if(current==wanted)continue;
+            if(!other||other->geometries.size()!=mesh->geometries.size()){
+                m_unplacedGeometryBlocks.push_back(tracked);continue;
+            }
+            for(size_t group=0;group<mesh->geometries.size();++group){
+                mesh->geometries[group]->globalGeometryIndex=static_cast<int>(wanted+group);
+                other->geometries[group]->globalGeometryIndex=static_cast<int>(current+group);
+            }
+            std::swap(m_geometryBlockOwners[wanted],m_geometryBlockOwners[current]);
+            ++placement.event[8];
+        }
+        m_displacedGeometryBlocks.clear();
+        m_geometryBlockOwners.clear();
+        // Unplaced blocks can keep or acquire another native base after a mesh
+        // registry edit. Their users, including shared meshes, need fresh input
+        // rows even when no instance was added, removed or moved.
+        for(const auto* tracked:m_unplacedGeometryBlocks)
+            registry->VisitMeshInstances(tracked->get(),[&](const auto& instance){m_dirtyInstanceInputs.push_back(instance);});
+    }
+    void RememberGeometry(const std::shared_ptr<donut::engine::MeshInfo>& mesh,bool upload=false){
+        if(auto* authored=dynamic_cast<AuthoredMeshInfo*>(mesh.get());authored&&!mesh->geometries.empty())
+            authored->publishedGeometryBase=mesh->geometries.front()->globalGeometryIndex;
         for(const auto& geometry:mesh->geometries) {
             const size_t index=geometry->globalGeometryIndex;
             if(m_geometryJournal.size()<=index)m_geometryJournal.resize(index+1);
             m_geometryJournal[index]={geometry,mesh->buffers,geometry->material?geometry->material->materialID:-1,GeometryRanges(*mesh,*geometry)};
+            if(upload)m_geometryUploadRuns.Add(index,[&]{return GetGeometryData(*geometry);});
         }
         RecordChangedMesh(mesh);
     }
@@ -466,18 +603,29 @@ private:
     static bool NeedsPoseConvergence(const InstanceJournal& row){
         return !std::equal(row.pose.begin(),row.pose.begin()+12,row.pose.begin()+12);
     }
-    void RememberNativeRows(){
-        // A complete native refresh supersedes every earlier pending change.
-        // Reuse these unavoidable loops; lighting must not rescan the graph.
-        AcknowledgeRowChanges();m_rowChanges.snapshot=true;
+    void RememberNativeRows(bool retainReceiverRows=false){
+        if(retainReceiverRows){
+            // Keep unpublished identity edits, including rebinding in the same row.
+            m_rowChangesNeedDedup|=!m_rowChanges.meshes.empty()||!m_rowChanges.instances.empty();
+            m_rowChanges.spatialSnapshot=true;
+        }else{
+            AcknowledgeRowChanges();m_rowChanges.snapshot=true;
+        }
         m_geometryJournal.resize(GetSceneGraph()->GetGeometryCount());
-        for(const auto& mesh:GetSceneGraph()->GetMeshes())RememberGeometry(mesh);
+        for(const auto& mesh:GetSceneGraph()->GetMeshes()){
+            if(retainReceiverRows&&std::all_of(mesh->geometries.begin(),mesh->geometries.end(),[&](const auto& geometry){
+                return MatchesGeometryRow(m_geometryJournal.at(geometry->globalGeometryIndex),*mesh,geometry);
+            }))continue;
+            RememberGeometry(mesh);
+        }
         m_materialJournal.resize(GetSceneGraph()->GetMaterials().size());
         for(const auto& material:GetSceneGraph()->GetMaterials())m_materialJournal.at(material->materialID)=material;
         m_dirtyInstanceInputs.clear();m_convergingInstances.clear();
         m_instanceJournal.resize(GetSceneGraph()->GetMeshInstances().size());
         for(const auto& instance:GetSceneGraph()->GetMeshInstances()){
-            auto& row=m_instanceJournal.at(instance->GetInstanceIndex());row=InstanceRow(instance);RecordChangedInstance(instance);
+            auto& row=m_instanceJournal.at(instance->GetInstanceIndex());
+            if(!retainReceiverRows||!SameOwner(row.owner,instance))RecordChangedInstance(instance);
+            row=InstanceRow(instance);
             if(auto* authored=dynamic_cast<AuthoredMeshInstance*>(instance.get())){
                 authored->publishedPose=row.pose;authored->publishedPoseValid=true;
             }
@@ -485,15 +633,21 @@ private:
         }
         m_tableJournalReady=true;m_materialRowsPending=false;CompleteRowPublication();
     }
-    void RefreshMaterialRows(nvrhi::ICommandList* commands,bool registryChanged=false){
+    bool RefreshMaterialRows(nvrhi::ICommandList* commands,bool registryChanged=false){
         uint64_t written=0;
         std::vector<std::pair<uint32_t,MaterialConstants>> dirty;
         RtrDiagnostics::Scope rows(RtrDiagnostics::SceneMaterialRows);
-        if(!registryChanged&&!m_materialRowsPending){rows.event[11]|=RtrDiagnostics::CacheHit;return;}
+        const auto* registry=dynamic_cast<const AuthoredSceneGraph*>(GetSceneGraph().get());
+        if(registry)registryChanged=registryChanged&&registry->MaterialRegistryRevision()!=m_materialRegistryRevision;
+        if(!registryChanged&&!m_materialRowsPending){rows.event[11]|=RtrDiagnostics::CacheHit;return false;}
+        const size_t previousRows=m_materialJournal.size();
+        bool reassigned=false;
         m_materialJournal.resize(GetSceneGraph()->GetMaterials().size());
         for(const auto& material:GetSceneGraph()->GetMaterials()) {
             auto& old=m_materialJournal.at(material->materialID);
-            if(material->dirty||!SameOwner(old,material)){
+            const bool newOwner=!SameOwner(old,material);
+            reassigned|=newOwner&&size_t(material->materialID)<previousRows;
+            if(material->dirty||newOwner){
                 UpdateMaterial(material);old=material;++written;
                 MaterialConstants data{};material->FillConstantBuffer(data,m_UseResourceDescriptorHeapBindless);
                 dirty.emplace_back(uint32_t(material->materialID),data);
@@ -506,6 +660,7 @@ private:
             }
         }
         rows.event[8]=written;rows.event[9]=GetSceneGraph()->GetMaterials().size();rows.event[11]|=RtrDiagnostics::CacheHit;
+        if(registry)m_materialRegistryRevision=registry->MaterialRegistryRevision();
         if(!dirty.empty()){
             RtrDiagnostics::Scope upload(RtrDiagnostics::SceneTableUpload,dirty.size());
             std::sort(dirty.begin(),dirty.end(),[](const auto& a,const auto& b){return a.first<b.first;});
@@ -520,60 +675,94 @@ private:
             }
         }
         m_materialRowsPending=false;
+        return reassigned;
     }
     void RefreshInstanceRows(nvrhi::ICommandList* commands,bool transformsPending=true,bool structureChanged=false,bool rootTransformChanged=false){
-        uint64_t written=0;m_dirtyInstanceRows.clear();
+        m_dirtyInstanceRows.clear();
         RtrDiagnostics::Scope rows(RtrDiagnostics::SceneInstanceRows);
         rows.event[11]|=RtrDiagnostics::CacheHit;
         // Keep an explicit zero-work event: no rows examined is distinguishable
         // from a missing diagnostic sample while every frame remains fresh.
         if(!transformsPending){rows.event[8]=0;rows.event[9]=0;return;}
         const auto& live=GetSceneGraph()->GetMeshInstances();
-        bool all=structureChanged||m_instanceJournal.size()!=live.size()
-            ||(m_dirtyInstanceInputs.empty()&&m_convergingInstances.empty());
+        const auto* registry=dynamic_cast<const AuthoredSceneGraph*>(GetSceneGraph().get());
+        const bool registeredStructure=structureChanged&&registry&&GetSceneGraph()->GetSkinnedMeshInstances().empty();
+        bool all=rootTransformChanged||(!registeredStructure&&(structureChanged||m_instanceJournal.size()!=live.size()
+            ||(m_dirtyInstanceInputs.empty()&&m_convergingInstances.empty())));
         m_instanceJournal.resize(live.size());
-        std::vector<std::shared_ptr<donut::engine::MeshInstance>> selected;
-        std::unordered_set<const donut::engine::MeshInstance*> seen;
-        if(!all){
-            const auto collect=[&](const auto& inputs){for(const auto& input:inputs)if(auto instance=input.lock()){
-                const int index=instance->GetInstanceIndex();
-                if(index<0||size_t(index)>=live.size()||live[index]!=instance){all=true;return;}
-                if(seen.insert(instance.get()).second)selected.push_back(std::move(instance));
-            }};
-            collect(m_dirtyInstanceInputs);if(!all)collect(m_convergingInstances);
-            if(selected.empty())all=true;
-        }
         // Dense table relocation does not change an existing node's pose. All
         // authored pose/leaf-bounds edits and previous-pose convergence already
         // enter these journals. Reuse the published pose only for the same owner
         // in the same row; new/recycled rows still read the original graph.
-        std::unordered_set<const donut::engine::MeshInstance*> poseInputs;
         const bool retainedPoses=structureChanged&&!rootTransformChanged;
-        if(retainedPoses){
-            const auto collectPose=[&](const auto& inputs){for(const auto& input:inputs)if(auto instance=input.lock())poseInputs.insert(instance.get());};
-            collectPose(m_dirtyInstanceInputs);collectPose(m_convergingInstances);
+        m_poseInputRows.clear();
+        if(!all||retainedPoses){
+            m_poseInputEpochs.resize(live.size());
+            if(++m_poseInputEpoch==0){std::fill(m_poseInputEpochs.begin(),m_poseInputEpochs.end(),0);++m_poseInputEpoch;}
+            const auto collectInstance=[&](const auto& instance){
+                    const int index=instance->GetInstanceIndex();
+                    if(index<0||size_t(index)>=live.size()||live[index]!=instance){all=true;return;}
+                    if(m_poseInputEpochs[index]==m_poseInputEpoch)return;
+                    m_poseInputEpochs[index]=m_poseInputEpoch;
+                    if(!all)m_poseInputRows.push_back(uint32_t(index));
+            };
+            const auto collect=[&](const auto& inputs){for(const auto& input:inputs)if(auto instance=input.lock())collectInstance(instance);};
+            collect(m_dirtyInstanceInputs);collect(m_convergingInstances);
+            if(registeredStructure)registry->VisitChangedInstanceRows(collectInstance);
+            if(m_poseInputRows.empty()&&!registeredStructure)all=true;
         }
         m_dirtyInstanceInputs.clear();m_convergingInstances.clear();
-        const auto& candidates=all?live:selected;
-        for(const auto& instance:candidates) {
-            auto& old=m_instanceJournal.at(instance->GetInstanceIndex());
+        const auto count=all?live.size():m_poseInputRows.size();
+        enum Publication : uint8_t { Bounds=1,Converging=2,Owner=4,Tlas=8,Upload=16 };
+        auto refresh=[&](size_t index){
+            uint8_t flags=0;
+            const auto& instance=live[index];
+            auto& old=m_instanceJournal[index];
             auto* authored=dynamic_cast<AuthoredMeshInstance*>(instance.get());
-            const bool retainedPose=retainedPoses&&authored&&authored->publishedPoseValid&&!poseInputs.contains(instance.get());
+            const bool retainedPose=retainedPoses&&authored&&authored->publishedPoseValid&&m_poseInputEpochs[index]!=m_poseInputEpoch;
             InstanceJournal row;
             if(retainedPose){row.owner=instance;row.pose=authored->publishedPose;row.geometry=InstanceGeometry(instance);}
             else row=InstanceRow(instance);
+            // Compare against this leaf's last published world transform. The
+            // previous occupant of its dense GPU row may be an unrelated leaf.
+            if(!retainedPose&&(!authored||!authored->publishedPoseValid||
+                    !std::equal(row.pose.begin(),row.pose.begin()+12,authored->publishedPose.begin())))
+                flags|=Bounds;
             if(authored){authored->publishedPose=row.pose;authored->publishedPoseValid=true;}
-            if(NeedsPoseConvergence(row))m_convergingInstances.push_back(instance);
+            if(NeedsPoseConvergence(row))flags|=Converging;
             const bool ownerChanged=!SameOwner(old.owner,instance);
-            if(ownerChanged)RecordChangedInstance(instance);
-            if(ownerChanged||old.geometry!=row.geometry||!std::equal(old.pose.begin(),old.pose.begin()+12,row.pose.begin()))
-                m_rowChanges.tlasInstances.push_back(instance);
+            if(ownerChanged)flags|=Owner;
+            // Owner changes are published separately and carry all TLAS inputs.
+            else if(old.geometry!=row.geometry||!std::equal(old.pose.begin(),old.pose.begin()+12,row.pose.begin()))
+                flags|=Tlas;
             if(ownerChanged||old.pose!=row.pose||old.geometry!=row.geometry) {
-                UpdateInstance(instance);old=std::move(row);++written;
-                m_dirtyInstanceRows.push_back(uint32_t(instance->GetInstanceIndex()));
+                UpdateInstance(instance);old=std::move(row);flags|=Upload;
+            }
+            return flags;
+        };
+        auto publish=[&](size_t index,uint8_t flags){
+            const auto& instance=live[index];
+            if(flags&Bounds)m_rowChanges.boundsInstances.push_back(instance);
+            if(flags&Converging)m_convergingInstances.push_back(instance);
+            if(flags&Owner)RecordChangedInstance(instance);
+            if(flags&Tlas)m_rowChanges.tlasInstances.push_back(instance);
+            if(flags&Upload)m_dirtyInstanceRows.push_back(uint32_t(index));
+        };
+        if(all&&m_frameWorkers&&count>=2048){
+            // Donut's UpdateInstance writes one assigned CPU row. The scene graph,
+            // native row indices and storage sizes are fixed until every lane joins.
+            m_publicationFlags.resize(count);
+            RunDenseRowRanges(m_frameWorkers,count,[&](size_t first,size_t end){
+                for(size_t i=first;i<end;++i)m_publicationFlags[i]=refresh(i);
+            });
+            for(size_t i=0;i<count;++i)if(m_publicationFlags[i])publish(i,m_publicationFlags[i]);
+        }else{
+            for(size_t n=0;n<count;++n){
+                const auto index=all?n:size_t(m_poseInputRows[n]);
+                publish(index,refresh(index));
             }
         }
-        rows.event[8]=written;rows.event[9]=candidates.size();
+        rows.event[8]=m_dirtyInstanceRows.size();rows.event[9]=count;
         if(!m_dirtyInstanceRows.empty()){
             if(!m_instanceUploadCommands)m_instanceUploadCommands.Attach(new scene_upload::SceneTableUploadCommands());
             RtrDiagnostics::Scope upload(RtrDiagnostics::SceneTableUpload);
@@ -769,24 +958,8 @@ public:
     void PrepareTextureStorage(){
         if(m_textureStoragePrepared)return;
         m_textureStoragePrepared=true;
-        // Small exact-layout images cover authored sprite/mip generations.
-        // Bound the reserve independently from the scene's live texture budget.
+        m_authoredTexturePool.Prepare(m_textureDevice);
         for(const auto format:{nvrhi::Format::RGBA8_UNORM,nvrhi::Format::SRGBA8_UNORM}){
-            for(const auto size:{4u,8u,16u,32u,64u,128u}){
-                uint32_t levels=1;for(auto n=size;n>1;n>>=1)++levels;
-                for(const auto mips:{1u,levels}){
-                    auto desc=TextureDescription(size,size,mips,format,"API authored texture reserve");
-                    auto& bucket=m_readyTextures[ImageKey(desc)];
-                    const uint32_t count=format==nvrhi::Format::RGBA8_UNORM&&mips==levels&&size==16?256:12;
-                    bucket.slots.reserve(count);
-                    for(uint32_t i=0;i<count;++i){
-                        RtrDiagnostics::Scope prepare(RtrDiagnostics::ResourcePrebuild,1);
-                        auto texture=m_textureDevice->createTexture(desc);
-                        if(!texture)break;
-                        bucket.slots.push_back(std::move(texture));
-                    }
-                }
-            }
             for(const auto size:{64u,256u}){
                 for(size_t i=0;i<(size==64?12:4);++i){
                     RtrDiagnostics::Scope prepare(RtrDiagnostics::ResourcePrebuild,1);
@@ -914,7 +1087,8 @@ public:
     // Call only after discarding the corresponding original scene, on its owner
     // thread. Never retain an ID mapping into a newly loaded scene graph.
     void Reset() {
-        m_nodes.clear();m_nodeGroups.clear();m_availableNodeGroups.clear();
+        m_pendingTransforms.clear();m_nodes.clear();m_nodeGroups.clear();
+        for(auto& groups:m_availableNodeGroups)groups.clear();
         m_meshes.clear();
         m_meshSources.clear();
         m_materials.clear();
@@ -927,7 +1101,6 @@ public:
         m_textureMaterials.clear();
         m_pendingMaterials.clear();
         m_pendingTextureMaterials.clear();
-        m_pendingTransforms.clear();
         m_graph.reset();
     }
 
@@ -935,11 +1108,13 @@ public:
     // refresh. Direct topology packets defer their graph/table preparation to
     // that boundary; complete renderer lifecycle fallbacks still stage poses.
     void ApplyPendingTransforms(donut::engine::Scene& scene) {
-        for(const auto& [name,input]:m_pendingTransforms)
-            if(auto node=m_nodes.find(name);node!=m_nodes.end()){
-                static_cast<ManagedScene&>(scene).MarkInstanceInput(node->second.node);
-                SetPose(node->second,input);
-            }
+        for(const auto& pending:m_pendingTransforms){
+            auto& owner=*pending.owner;
+            PromoteMovingInstance(owner);
+            static_cast<ManagedScene&>(scene).MarkInstanceInput(owner.node);
+            SetPose(owner,pending.pose);
+            owner.pendingPoseSlot=NoPendingPose;
+        }
         m_pendingTransforms.clear();
     }
 
@@ -1085,26 +1260,33 @@ public:
         // before changing any scene object.
         RtrDiagnostics::Scope applyScope(RtrDiagnostics::Resources,0,0,1,0,0,0,0,size);
         Packet packet;{RtrDiagnostics::Scope decodeScope(RtrDiagnostics::Import);packet=Decode(bytes,size,transferred);}
-        ValidateReferences(packet);
-        // A resident pose publication has no GPU resource work. Keep its complete
-        // packet/reference validation, then stage the exact authored transforms
-        // for the original frame refresh, without opening an upload command list.
+        // Resolve all owners before staging any edits. A matching resident mesh
+        // already holds a validated definition and this packet cannot retire it.
         const bool posesOnly=packet.textures.empty()&&packet.materials.empty()&&packet.meshes.empty()
             &&packet.removeNodes.empty()&&packet.coverage.empty()&&packet.removeTextures.empty()&&packet.removeMaterials.empty()&&packet.removeMeshes.empty()
-            &&std::all_of(packet.nodes.begin(),packet.nodes.end(),[&](const auto& input){
+            &&std::all_of(packet.nodes.begin(),packet.nodes.end(),[&](auto& input){
                 const auto old=m_nodes.find(input.name);
-                return old!=m_nodes.end()&&old->second.mesh==input.mesh;
+                if(old==m_nodes.end()||old->second.mesh!=input.mesh)return false;
+                input.resident=&old->second;return true;
             });
         if(posesOnly){
             bool transformsChanged=false;
             for(auto& input:packet.nodes){
-                transformsChanged|=StagePose(m_nodes.at(input.name),input);
+                transformsChanged|=StagePose(*input.resident,input);
             }
             m_graph=graph;
             if(packet.nodes.empty())++m_poseWork[2];
             else {++m_poseWork[0];m_poseWork[1]+=packet.nodes.size();}
             Changes changes;changes.transforms=transformsChanged;return changes;
         }
+        const PacketUsers usersAfterEdit(packet);
+        ValidateReferences(packet,usersAfterEdit);
+        const auto hasFinalUsers=[&](const std::string& mesh){
+            if(usersAfterEdit.incoming.contains(mesh))return true;
+            const auto users=m_meshNodes.find(mesh);
+            return users!=m_meshNodes.end()&&std::any_of(users->second.begin(),users->second.end(),
+                [&](const auto& name){return !usersAfterEdit.replaced.contains(name);});
+        };
         // Exact input equality avoids turning an unchanged material into a
         // scene reload. No epsilon or hash collision can suppress a real edit.
         for(auto i=packet.materials.begin();i!=packet.materials.end();)
@@ -1119,13 +1301,8 @@ public:
             // A new definition can gain graph users only through this packet's
             // meshes. Resolve their final users after removals and node rebinding;
             // keep the existing resource ownership/cleanup contract unchanged.
-            std::unordered_set<std::string> publishedMeshes,replacedNodes(packet.removeNodes.begin(),packet.removeNodes.end());
-            for(const auto& node:packet.nodes){publishedMeshes.insert(node.mesh);replacedNodes.insert(node.name);}
             for(const auto& [name,mesh]:packet.meshes) {
-                bool referenced=publishedMeshes.contains(name);
-                if(!referenced)if(auto users=m_meshNodes.find(name);users!=m_meshNodes.end())
-                    referenced=std::any_of(users->second.begin(),users->second.end(),[&](const auto& node){return !replacedNodes.contains(node);});
-                if(referenced)for(const auto& geometry:mesh->geometries)
+                if(hasFinalUsers(name))for(const auto& geometry:mesh->geometries)
                     if(!m_materials.contains(geometry->material->name))referencedNewMaterials.insert(geometry->material->name);
             }
         }
@@ -1145,7 +1322,7 @@ public:
         // Atomic replacement can reuse an actually vacated native container.
         // The live graph never contains a dead placeholder, and its dense IDs
         // remain authoritative. Unmatched topology keeps the original lifecycle.
-        const auto containerReuses=PlanContainerReuses(packet,domainChangedMaterials);
+        const auto containerReuses=PlanContainerReuses(packet,domainChangedMaterials,usersAfterEdit);
         std::unordered_map<std::string,std::string> reusedMeshes;
         std::unordered_set<std::string> reusedNodes;
         for(const auto& reuse:containerReuses){
@@ -1154,14 +1331,6 @@ public:
         }
         std::unordered_set<std::string> attributeMeshes,deformedMeshes,reshapedMeshes,unchangedMeshes;
         std::unordered_map<std::string,uint32_t> meshDirtyChannels;
-        std::unordered_set<std::string> finalPublishedMeshes,replacedNodeNames(packet.removeNodes.begin(),packet.removeNodes.end());
-        for(const auto& node:packet.nodes){finalPublishedMeshes.insert(node.mesh);replacedNodeNames.insert(node.name);}
-        const auto hasFinalUsers=[&](const std::string& name){
-            if(finalPublishedMeshes.contains(name))return true;
-            if(auto users=m_meshNodes.find(name);users!=m_meshNodes.end())
-                return std::any_of(users->second.begin(),users->second.end(),[&](const auto& node){return !replacedNodeNames.contains(node);});
-            return false;
-        };
         // Position changes are not graph topology changes when indices, groups,
         // materials and vertex layouts stay identical. The external direct path
         // can rebuild this one native BLAS without replacing its MeshInfo/leaf.
@@ -1381,6 +1550,8 @@ public:
                 resident.indexOffset=mesh->indexOffset;
                 m_meshSources.at(name)=MeshSource::Capture(*mesh);
                 if(deformedMeshes.contains(name)||reshapedMeshes.contains(name)) {
+                    const bool boundsChanged=dm::any(resident.objectSpaceBounds.m_mins!=mesh->objectSpaceBounds.m_mins)
+                        ||dm::any(resident.objectSpaceBounds.m_maxs!=mesh->objectSpaceBounds.m_maxs);
                     resident.objectSpaceBounds=mesh->objectSpaceBounds;
                     resident.totalVertices=mesh->totalVertices;
                     resident.totalIndices=mesh->totalIndices;
@@ -1399,14 +1570,15 @@ public:
                     }
                     if(reshapedMeshes.contains(name))changes.reshapedMeshes.push_back(m_meshes.at(name));
                     else changes.deformedMeshes.push_back(m_meshes.at(name));
-                    // A public no-value transform edit marks the new leaf bounds
-                    // dirty without unregistering/reordering any scene resource.
-                    // Consume it only in the normal Render refresh, preserving
-                    // the current/previous pose publication boundary.
-                    if(auto users=m_meshNodes.find(name);users!=m_meshNodes.end())
+                    // BLAS and channel updates above are independent of the scene graph.
+                    // Only a change to the mesh envelope affects its users' world bounds.
+                    if(auto users=m_meshNodes.find(name);boundsChanged&&users!=m_meshNodes.end())
                         for(const auto& instance:users->second){
-                            static_cast<ManagedScene&>(scene).MarkInstanceInput(m_nodes.at(instance).node);
-                            m_nodes.at(instance).node->SetTransform(nullptr,nullptr,nullptr);
+                            const auto& node=m_nodes.at(instance).node;
+                            auto& managed=static_cast<ManagedScene&>(scene);
+                            managed.RecordMeshBoundsInput(node);
+                            managed.MarkInstanceInput(node);
+                            node->SetTransform(nullptr,nullptr,nullptr);
                         }
                 }
                 if(!updateInPlace){
@@ -1444,8 +1616,8 @@ public:
                 m_meshNodes.at(i->second.mesh).erase(name);
                 graph->Detach(i->second.poseNode);
                 ReleaseNodeGroup(graph,i->second.group);
+                CancelPendingPose(i->second);
                 m_nodes.erase(i);
-                m_pendingTransforms.erase(name);
             }
         }}
         // Replacing a mesh must also replace all existing leaves referencing it.
@@ -1479,7 +1651,7 @@ public:
                 changes.topology = true;
             }
             if(created)
-                SetPose(old->second,input);
+                SetPose(old->second,input.pose);
             else
                 changes.transforms|=StagePose(old->second,input);
         }}
@@ -1634,33 +1806,55 @@ private:
         donut::math::float3 absorption = 0.f;
         int priority = 0;
     };
+    static constexpr size_t NoPendingPose=~size_t(0);
     struct Instance {
         std::string mesh;
         std::shared_ptr<Node> node,poseNode,group;
         AffinePose pose;
+        size_t pendingPoseSlot=NoPendingPose;
+        bool movingGroup=false;
     };
+    struct PendingPose {Instance* owner;AffinePose pose;};
     struct NodeInput {
         std::string name, mesh;
         AffinePose pose;
+        Instance* resident=nullptr;
     };
-    bool StagePose(const Instance& instance,const NodeInput& input){
+    // Owners are unordered_map entries, whose addresses survive rehash. Removal
+    // and rebinding unlink the slot before an entry's lifetime or identity ends.
+    void CancelPendingPose(Instance& owner){
+        const auto slot=owner.pendingPoseSlot;
+        if(slot==NoPendingPose)return;
+        if(slot+1!=m_pendingTransforms.size()){
+            m_pendingTransforms[slot]=std::move(m_pendingTransforms.back());
+            m_pendingTransforms[slot].owner->pendingPoseSlot=slot;
+        }
+        m_pendingTransforms.pop_back();owner.pendingPoseSlot=NoPendingPose;
+    }
+    bool StagePose(Instance& instance,const NodeInput& input){
         // Mesh/attribute publications also carry their existing users. Native
         // SetTransform always dirties the graph, even for identical values.
         // Keep actual pose edits (including a later packet reverting an earlier
         // staged edit), without making resource-only changes rebuild the TLAS.
-        if(SamePose(instance.pose,input.pose)){m_pendingTransforms.erase(input.name);return false;}
-        if(auto i=m_pendingTransforms.find(input.name);i!=m_pendingTransforms.end()&&SamePose(i->second.pose,input.pose))return false;
-        m_pendingTransforms.insert_or_assign(input.name,input);return true;
+        if(SamePose(instance.pose,input.pose)){CancelPendingPose(instance);return false;}
+        if(instance.pendingPoseSlot!=NoPendingPose){
+            auto& staged=m_pendingTransforms[instance.pendingPoseSlot].pose;
+            if(SamePose(staged,input.pose))return false;
+            staged=input.pose;
+        }else{
+            m_pendingTransforms.push_back({&instance,input.pose});
+            instance.pendingPoseSlot=m_pendingTransforms.size()-1;
+        }
+        return true;
     }
-    static void SetPose(Instance& instance,const NodeInput& input){
-        const auto& pose=input.pose;
+    static void SetPose(Instance& instance,const AffinePose& pose){
         // Ordinary authored TRS needs one node. Promote only real affine shear;
         // detach/attach uses Donut registration and retains native pose history.
         if(pose.split&&instance.poseNode==instance.node){
             auto graph=instance.node->GetGraph();
             graph->Detach(instance.node);
             instance.poseNode=std::make_shared<Node>();
-            instance.poseNode->SetName(input.name+"/affine");
+            instance.poseNode->SetName(instance.node->GetName()+"/affine");
             graph->Attach(instance.group,instance.poseNode);
             graph->Attach(instance.poseNode,instance.node);
         }
@@ -1668,32 +1862,51 @@ private:
         if(instance.poseNode!=instance.node){const dm::double3 zero{},one{1.};instance.node->SetTransform(&zero,&pose.inner,&one);}
         instance.pose=pose;
     }
-    // Bound sibling search in Donut::Detach, and let its dirty walker skip
-    // unchanged groups. Groups carry identity transforms and never own meshes.
-    // Stable membership avoids reparenting live leaves or dense-index churn.
+    // Donut refreshes every sibling of a dirty leaf, even when that sibling is
+    // unchanged. Keep observed moving leaves together so their recurring dirty
+    // flags do not force traversal of unrelated stationary geometry. Promotion
+    // happens once per live identity, using the native registration lifecycle;
+    // both parents have identity transforms, preserving current/previous poses.
     static constexpr size_t NodeGroupCapacity=64;
-    struct NodeGroupState {size_t members=0;};
+    static constexpr size_t MovingGroupMinimumInstances=NodeGroupCapacity*4;
+    struct NodeGroupState {size_t members=0;bool moving=false;};
     std::unordered_map<Node*,NodeGroupState> m_nodeGroups;
-    std::vector<std::shared_ptr<Node>> m_availableNodeGroups;
-    std::shared_ptr<Node> AcquireNodeGroup(const std::shared_ptr<donut::engine::SceneGraph>& graph){
-        if(m_availableNodeGroups.empty()){
+    std::array<std::vector<std::shared_ptr<Node>>,2> m_availableNodeGroups;
+    std::shared_ptr<Node> AcquireNodeGroup(const std::shared_ptr<donut::engine::SceneGraph>& graph,bool moving=false){
+        auto& available=m_availableNodeGroups[moving?1:0];
+        if(available.empty()){
             auto group=std::make_shared<Node>();
             graph->Attach(graph->GetRootNode(),group);
-            m_nodeGroups.emplace(group.get(),NodeGroupState{});
-            m_availableNodeGroups.push_back(group);
+            m_nodeGroups.emplace(group.get(),NodeGroupState{0,moving});
+            available.push_back(group);
         }
-        auto group=m_availableNodeGroups.back();
-        if(++m_nodeGroups.at(group.get()).members==NodeGroupCapacity)m_availableNodeGroups.pop_back();
+        auto group=available.back();
+        if(++m_nodeGroups.at(group.get()).members==NodeGroupCapacity)available.pop_back();
         return group;
     }
     void ReleaseNodeGroup(const std::shared_ptr<donut::engine::SceneGraph>& graph,const std::shared_ptr<Node>& group){
         auto state=m_nodeGroups.find(group.get());
         if(state==m_nodeGroups.end()||!state->second.members)throw std::logic_error("Invalid authored node group");
-        if(state->second.members--==NodeGroupCapacity)m_availableNodeGroups.push_back(group);
+        auto& available=m_availableNodeGroups[state->second.moving?1:0];
+        if(state->second.members--==NodeGroupCapacity)available.push_back(group);
         if(!state->second.members){
-            std::erase(m_availableNodeGroups,group);
+            std::erase(available,group);
             graph->Detach(group);m_nodeGroups.erase(state);
         }
+    }
+    void PromoteMovingInstance(Instance& instance){
+        // Tiny graphs cost less to refresh directly than to regroup. The
+        // fixed threshold also keeps their pose-only path allocation-free.
+        if(instance.movingGroup||m_nodes.size()<MovingGroupMinimumInstances)return;
+        RtrDiagnostics::Scope promotion(RtrDiagnostics::ResourceIndex,1,1,1,0,
+            RtrDiagnostics::Identity("native-pose-group-promotion"));
+        const auto graph=instance.node->GetGraph();
+        const auto previous=instance.group;
+        const auto group=AcquireNodeGroup(graph,true);
+        graph->Detach(instance.poseNode);
+        graph->Attach(group,instance.poseNode);
+        instance.group=group;instance.movingGroup=true;
+        ReleaseNodeGroup(graph,previous);
     }
     struct MeshSource {
         std::shared_ptr<const AuthoredMeshInputs> inputs;
@@ -1770,6 +1983,16 @@ private:
         std::vector<ReceiverGeometry> receivers;
     };
 
+    struct PacketUsers {
+        std::unordered_map<std::string,size_t> incoming;
+        std::unordered_set<std::string> replaced;
+        explicit PacketUsers(const Packet& packet){
+            if(packet.meshes.empty()&&packet.removeMeshes.empty()&&packet.removeMaterials.empty())return;
+            replaced.reserve(packet.removeNodes.size()+packet.nodes.size());
+            replaced.insert(packet.removeNodes.begin(),packet.removeNodes.end());
+            for(const auto& node:packet.nodes){replaced.insert(node.name);++incoming[node.mesh];}
+        }
+    };
     struct ContainerReuse {std::string oldNode,oldMesh,newNode,newMesh;bool retainNode;};
     static bool SamePose(const AffinePose& a,const AffinePose& b) {
         for(unsigned i=0;i<3;++i)if(a.translation[i]!=b.translation[i]||a.scaling[i]!=b.scaling[i])return false;
@@ -1806,11 +2029,10 @@ private:
         return value;
     }
     std::vector<ContainerReuse> PlanContainerReuses(const Packet& packet,
-        const std::unordered_set<std::string>& domainChanges) const {
+        const std::unordered_set<std::string>& domainChanges,const PacketUsers& usersAfterEdit) const {
         std::vector<ContainerReuse> result;
         if(!m_externalTextureSampling||packet.removeNodes.empty()||packet.meshes.empty())return result;
-        std::unordered_map<std::string,size_t> incomingUsers;
-        for(const auto& input:packet.nodes)++incomingUsers[input.mesh];
+        const auto& incomingUsers=usersAfterEdit.incoming;
         struct Candidate {const std::string* name;const Instance* instance;bool stationary,used=false;};
         struct Available {std::vector<size_t> all;std::unordered_map<size_t,std::vector<size_t>> poses;};
         std::vector<Candidate> candidates;candidates.reserve(packet.removeNodes.size());
@@ -1828,7 +2050,7 @@ private:
             // The layout key covers type, ordered geometry groups and materials.
             // Validate source ownership/skin exclusions once per outgoing mesh.
             if(!CanRetainGeometryLayout(meshName,mesh)){++layoutMismatch;continue;}
-            const bool stationary=!m_pendingTransforms.contains(name)&&StationaryPose(old->second);
+            const bool stationary=old->second.pendingPoseSlot==NoPendingPose&&StationaryPose(old->second);
             const size_t index=candidates.size();candidates.push_back({&name,&old->second,stationary});
             auto& bucket=available[ContainerLayout(mesh)];bucket.all.push_back(index);
             if(stationary)bucket.poses[PoseHash(old->second.pose)].push_back(index);
@@ -1898,10 +2120,10 @@ private:
                 continue;
             }
             users.mapped().erase(reuse.oldNode);users.mapped().insert(reuse.newNode);m_meshNodes.insert(std::move(users));
-            auto node=m_nodes.extract(reuse.oldNode);node.key()=reuse.newNode;node.mapped().mesh=reuse.newMesh;
+            auto node=m_nodes.extract(reuse.oldNode);CancelPendingPose(node.mapped());node.key()=reuse.newNode;node.mapped().mesh=reuse.newMesh;
             node.mapped().node->SetName(reuse.newNode);if(node.mapped().poseNode!=node.mapped().node)node.mapped().poseNode->SetName(reuse.newNode+"/affine");
             scene.RecordInstanceIdentityChange(std::dynamic_pointer_cast<donut::engine::MeshInstance>(node.mapped().node->GetLeaf()));
-            m_nodes.insert(std::move(node));m_pendingTransforms.erase(reuse.oldNode);
+            m_nodes.insert(std::move(node));
             changes.retiredInstances.push_back(reuse.oldNode);consumed.insert(reuse.oldNode);
             replacement.event[11]|=RtrDiagnostics::CacheHit;
         }
@@ -1917,26 +2139,6 @@ private:
     }
     static nvrhi::TextureDesc RectangleDescription(uint32_t width,uint32_t height,nvrhi::Format format){
         return TextureDescription(width,height,1,format,"API texture rectangle upload");
-    }
-    static uint64_t ImageKey(const nvrhi::TextureDesc& desc){
-        return uint64_t(desc.width)|(uint64_t(desc.height)<<16)|(uint64_t(desc.mipLevels)<<32)|(uint64_t(desc.format)<<40);
-    }
-    nvrhi::TextureHandle TakeImage(const nvrhi::TextureDesc& desc){
-        RtrDiagnostics::Scope acquire(RtrDiagnostics::PoolAcquire,1,0,2,0,0,0,RtrDiagnostics::Texture);
-        if(auto it=m_readyTextures.find(ImageKey(desc));it!=m_readyTextures.end()){
-            auto& [slots,next]=it->second;
-            for(size_t probe=0;probe<slots.size();++probe){
-                const size_t i=(next+probe)%slots.size();
-                // The sole remaining ref must be ours, after LoadedTexture,
-                // bindless descriptors and all submitted native lists release.
-                if(slots[i]->GetRefCount()==1){
-                    next=(i+1)%slots.size();acquire.event[11]|=RtrDiagnostics::CacheHit;return slots[i];
-                }
-            }
-        }
-        acquire.event[11]|=RtrDiagnostics::CacheMiss;
-        RtrDiagnostics::Scope allocate(RtrDiagnostics::TextureAllocate,1);
-        return m_textureDevice->createTexture(desc);
     }
     void UploadRectangle(nvrhi::ICommandList* commands,nvrhi::ITexture* texture,uint32_t mip,
         uint32_t x,uint32_t y,uint32_t width,uint32_t height,const uint8_t* pixels,size_t pitch){
@@ -1972,7 +2174,7 @@ private:
         loaded->loadOptions.sRGBMode=input.color?donut::engine::SRGBMode::ForceSRGB:donut::engine::SRGBMode::ForceLinear;
         auto desc=TextureDescription(input.width,input.height,input.mips,
             input.color?nvrhi::Format::SRGBA8_UNORM:nvrhi::Format::RGBA8_UNORM,loaded->path);
-        loaded->texture=TakeImage(desc);
+        loaded->texture=m_authoredTexturePool.Acquire(m_textureDevice,desc);
         if(!loaded->texture)throw std::runtime_error("Native authored texture allocation failed");
         loaded->bindlessDescriptor=m_textureDescriptors->CreateDescriptorHandle(nvrhi::BindingSetItem::Texture_SRV(0,loaded->texture));
         const bool compatible=previous&&previous->SameImageLayout(input);
@@ -2431,7 +2633,7 @@ private:
             input.name = Name(reader); input.mesh = Name(reader);
             if (!nodes.insert(input.name).second || removals.count(input.name))
                 throw std::invalid_argument("Duplicate or conflicting instance identity");
-            const auto values = reader.floats();
+            const auto values = reader.floatView();
             if (values.size() != 12) throw std::invalid_argument("Transform requires twelve floats");
             const double determinant = double(values[0]) * (double(values[5]) * values[10] - double(values[6]) * values[9])
                 - double(values[1]) * (double(values[4]) * values[10] - double(values[6]) * values[8])
@@ -2474,12 +2676,12 @@ private:
         return packet;
     }
 
-    void ValidateReferences(const Packet& packet) {
+    void ValidateReferences(const Packet& packet,const PacketUsers& usersAfterEdit) {
         const std::unordered_set<int64_t> removed(packet.removeTextures.begin(), packet.removeTextures.end());
         const std::unordered_set<std::string> removedMaterials(packet.removeMaterials.begin(),packet.removeMaterials.end());
         const std::unordered_set<std::string> removedMeshes(packet.removeMeshes.begin(),packet.removeMeshes.end());
-        std::unordered_set<std::string> replacedNodes(packet.removeNodes.begin(),packet.removeNodes.end()),publishedMeshes;
-        if(!removedMaterials.empty()||!removedMeshes.empty())for(const auto& node:packet.nodes){replacedNodes.insert(node.name);publishedMeshes.insert(node.mesh);}
+        const auto& replacedNodes=usersAfterEdit.replaced;
+        const auto& publishedMeshes=usersAfterEdit.incoming;
         for(const auto& name:packet.removeMeshes)if(auto users=m_meshNodes.find(name);users!=m_meshNodes.end())
             for(const auto& node:users->second)if(!replacedNodes.contains(node))
                 throw std::invalid_argument("Cannot remove a mesh referenced by a live instance");
@@ -2561,8 +2763,7 @@ private:
     std::array<uint64_t,3> m_poseWork{};
     nvrhi::IDevice* m_textureDevice=nullptr;
     std::shared_ptr<donut::engine::DescriptorTableManager> m_textureDescriptors;
-    struct ReadyImages {std::vector<nvrhi::TextureHandle> slots;size_t next=0;};
-    std::unordered_map<uint64_t,ReadyImages> m_readyTextures;
+    AuthoredTexturePool m_authoredTexturePool;
     std::vector<nvrhi::StagingTextureHandle> m_readyRectangles;
     bool m_textureStoragePrepared=false;
     std::weak_ptr<donut::engine::SceneGraph> m_graph;
@@ -2578,7 +2779,7 @@ private:
     std::unordered_set<std::string> m_pendingMaterials;
     std::unordered_set<std::string> m_pendingIndependentMaterials;
     std::unordered_set<std::string> m_pendingTextureMaterials;
-    std::unordered_map<std::string,NodeInput> m_pendingTransforms;
+    std::vector<PendingPose> m_pendingTransforms;
 };
 
 } // namespace rtr::upstream

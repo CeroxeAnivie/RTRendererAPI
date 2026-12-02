@@ -15,14 +15,16 @@
 
 class RtrDielectricProbe {
     static constexpr uint32_t MaxFrames=64;
+    // Two independent record lanes. Layout is shared with the pass-1 shader.
     static constexpr uint32_t HeaderWords=4,RecordWords=8,RecordCapacity=256;
-    static constexpr size_t BufferBytes=(HeaderWords+RecordWords*RecordCapacity)*sizeof(uint32_t);
+    static constexpr size_t CoarseBytes=(HeaderWords+RecordWords*RecordCapacity)*sizeof(uint32_t);
+    static constexpr size_t ViewportBytes=2*CoarseBytes;
     struct Selection {
         std::array<double,3> coordinates{};
         uint64_t firstSequence=0;
         int64_t firstTimeNanos=INT64_MIN;
         uint32_t count=1;
-        bool motion=false;
+        bool motion=false,viewport=false;
     };
     struct Frame {
         uint64_t sequence=0,revision=0;
@@ -97,14 +99,14 @@ public:
     nvrhi::IBuffer* Allocate(nvrhi::IDevice* renderer){
         auto& frame=frames[scheduled-1];
         nvrhi::BufferDesc gpuDesc;
-        gpuDesc.byteSize=BufferBytes;
+        gpuDesc.byteSize=Target()->viewport?ViewportBytes:CoarseBytes;
         gpuDesc.canHaveRawViews=true;
         gpuDesc.canHaveUAVs=true;
         gpuDesc.initialState=nvrhi::ResourceStates::UnorderedAccess;
         gpuDesc.keepInitialState=true;
         gpuDesc.debugName="Dielectric probe trace";
         nvrhi::BufferDesc stagingDesc;
-        stagingDesc.byteSize=BufferBytes;
+        stagingDesc.byteSize=gpuDesc.byteSize;
         stagingDesc.cpuAccess=nvrhi::CpuAccessMode::Read;
         stagingDesc.initialState=nvrhi::ResourceStates::CopyDest;
         stagingDesc.debugName="Dielectric probe readback";
@@ -120,6 +122,11 @@ public:
         const auto& frame=frames[scheduled-1];
         const std::array<uint32_t,HeaderWords> header{uint32_t(frame.texel.x),uint32_t(frame.texel.y),0,0};
         command->writeBuffer(frame.gpu,header.data(),sizeof(header));
+        if(Target()->viewport){
+            const std::array<uint32_t,HeaderWords> target{std::bit_cast<uint32_t>(float(frame.texel.u)),
+                std::bit_cast<uint32_t>(float(frame.texel.v)),0,0};
+            command->writeBuffer(frame.gpu,target.data(),sizeof(target),CoarseBytes);
+        }
     }
 
     void End(nvrhi::ICommandList* command){
@@ -127,7 +134,7 @@ public:
         // Submission arms this query on the same list as the copy. We only
         // poll its completion; no extra submission or timestamp read is needed.
         command->beginTimerQuery(frame.done);
-        command->copyBuffer(frame.staging,0,frame.gpu,0,BufferBytes);
+        command->copyBuffer(frame.staging,0,frame.gpu,0,Target()->viewport?ViewportBytes:CoarseBytes);
         command->endTimerQuery(frame.done);
         frame.recorded=true;
     }
@@ -158,6 +165,8 @@ private:
             if(const char* motion=std::getenv("RTR_DIELECTRIC_PROBE_MOTION")){
                 Selection selected;
                 selected.motion=true;
+                const char* viewport=std::getenv("RTR_DIELECTRIC_PROBE_VIEWPORT");
+                selected.viewport=viewport&&std::string_view(viewport)=="1";
                 if(const char* time=std::getenv("RTR_DIELECTRIC_PROBE_FIRST_TIME_NS")){
                     const std::string_view text(time);
                     const auto result=std::from_chars(text.data(),text.data()+text.size(),selected.firstTimeNanos);
@@ -197,6 +206,12 @@ private:
     }
 
     static void Log(const Frame& frame,const uint32_t* words)noexcept{
+        LogRay(frame,words,false);
+        if(Target()->viewport)LogRay(frame,words+CoarseBytes/sizeof(uint32_t),true);
+        std::fflush(stderr);
+    }
+
+    static void LogRay(const Frame& frame,const uint32_t* words,bool viewport)noexcept{
         const uint32_t count=std::min(words[2],RecordCapacity);
         const unsigned overflow=words[3]!=0||words[2]>RecordCapacity;
         static constexpr const char* names[]={"unknown","launch-origin","launch-direction","hit","normal","media",
@@ -206,21 +221,25 @@ private:
             "segment-transmittance","segment-power","terminal-texture-nearest","terminal-texture-linear",
             "terminal-emitter-support","terminal-local-light","terminal-dynamic-light","terminal-sun-visibility","terminal-moon-visibility",
             "medium-continuation"};
-        std::fprintf(stderr,"RTXPT_DIELECTRIC_PROBE sequence=%" PRIu64 " revision=%" PRIu64
+        const auto* records=words+HeaderWords;
+        const char* tag=viewport?"RTXPT_DIELECTRIC_VIEWPORT_PROBE":"RTXPT_DIELECTRIC_PROBE";
+        uint32_t width=viewport&&count>1?records[RecordWords+1]:frame.width;
+        uint32_t height=viewport&&count>1?records[RecordWords+2]:frame.height;
+        uint32_t x=viewport&&count?records[1]:words[0],y=viewport&&count?records[2]:words[1];
+        std::fprintf(stderr,"%s sequence=%" PRIu64 " revision=%" PRIu64
             " width=%" PRIu32 " height=%" PRIu32 " x=%" PRIu32 " y=%" PRIu32 " count=%" PRIu32 " overflow=%u\n",
-            frame.sequence,frame.revision,frame.width,frame.height,words[0],words[1],count,overflow);
+            tag,frame.sequence,frame.revision,width,height,x,y,count,overflow);
         const uint32_t* signal=nullptr;
         for(uint32_t slot=0;slot<count;++slot){
-            const auto* row=words+HeaderWords+slot*RecordWords;
+            const auto* row=records+slot*RecordWords;
             const auto* name=row[0]<sizeof(names)/sizeof(names[0])?names[row[0]]:names[0];
-            std::fprintf(stderr,"RTXPT_DIELECTRIC_PROBE sequence=%" PRIu64 " slot=%" PRIu32 " event=%" PRIu32
+            std::fprintf(stderr,"%s sequence=%" PRIu64 " slot=%" PRIu32 " event=%" PRIu32
                 " name=%s i0=%" PRIu32 " i1=%" PRIu32 " i2=%" PRIu32 " f0=%.9g f1=%.9g f2=%.9g f3=%.9g\n",
-                frame.sequence,slot,row[0],name,row[1],row[2],row[3],std::bit_cast<float>(row[4]),
+                tag,frame.sequence,slot,row[0],name,row[1],row[2],row[3],std::bit_cast<float>(row[4]),
                 std::bit_cast<float>(row[5]),std::bit_cast<float>(row[6]),std::bit_cast<float>(row[7]));
             if(row[0]==16)signal=row+4;
         }
-        if(Target()->motion)Output(frame,signal?"ok":"missing-signal",signal,overflow);
-        std::fflush(stderr);
+        if(!viewport&&Target()->motion)Output(frame,signal?"ok":"missing-signal",signal,overflow);
     }
 
     static void Output(const Frame& frame,const char* status,const uint32_t* signal=nullptr,unsigned overflow=0,const char* error="")noexcept{

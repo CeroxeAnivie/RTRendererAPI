@@ -53,6 +53,7 @@ final class RtxptDelta {
         final Map<Long,Map<String,RtxptScene.Item>> importedCache=new HashMap<>();
         private Map<Long,List<RtxptScene.Item>> transientByMesh;
         private Map<String,RtxptScene.Item> transientByName;
+        private boolean transientIndexed;
         long reads,dependencies;
         Selection(RtxptScene scene,List<RtxptScene.Item> items){this.scene=scene;this.items=items;}
         List<RtxptScene.Item> variants(long mesh){return cache.computeIfAbsent(mesh,id->{
@@ -70,7 +71,9 @@ final class RtxptDelta {
         // the immutable transient tail once rather than reading all P entries
         // for each of M changed meshes, variants and retiring node names.
         private void indexTransient(){
-            if(transientByMesh!=null)return;
+            if(transientIndexed)return;
+            transientIndexed=true;
+            if(items instanceof RtxptScene.Items snapshot){reads+=snapshot.ensureTransientIndex();return;}
             transientByMesh=new HashMap<>();transientByName=new HashMap<>();
             for(int index=scene.instances.size();index<items.size();index++){
                 var item=items.get(index);reads++;
@@ -78,8 +81,13 @@ final class RtxptDelta {
                 transientByName.put(item.name(),item);
             }
         }
-        List<RtxptScene.Item> transientUsers(long mesh){indexTransient();return transientByMesh.getOrDefault(mesh,List.of());}
-        RtxptScene.Item transientItem(String name){indexTransient();return transientByName.get(name);}
+        Iterable<RtxptScene.Item> transientUsers(long mesh){
+            indexTransient();return items instanceof RtxptScene.Items snapshot?snapshot.indexedTransientUsers(mesh):transientByMesh.getOrDefault(mesh,List.of());
+        }
+        RtxptScene.Item transientItem(String name){
+            if(items instanceof RtxptScene.Items snapshot)return snapshot.transientItem(name);
+            indexTransient();return transientByName.get(name);
+        }
         boolean contains(RtxptScene.Item item){
             // A pose in a mixed resource transaction keeps its existing variant;
             // do not enumerate every other instance sharing that mesh.

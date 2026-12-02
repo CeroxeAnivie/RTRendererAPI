@@ -15,6 +15,7 @@ import top.ceroxe.rt.renderer.api.*;
 /** Consolidated streaming contracts. Timings are observations, not a host FPS benchmark. */
 public final class RtxptBridgeMigrationNativeSelfTest {
     private static final int SIZE=64,FRAMES=40;
+    private static final int SURFACE_STATE_FIELDS=13;
     private static final long TEXTURE=7;
     private static final NativeLightingPublication.Instance CENTER=
             new NativeLightingPublication.Instance(22,23,.8f,0,.3f,.7f,.1f,.2f);
@@ -188,7 +189,7 @@ public final class RtxptBridgeMigrationNativeSelfTest {
                         require(snapshot.events().isEmpty()&&javaSnapshot.events().isEmpty(),"OFF continued collecting diagnostics");
                         require(javaSnapshot.level()==RtxptDiagnostics.Level.OFF,"Diagnostic OFF level was not visible");
                     }
-                    checkMetadata(handle,texture,masked,thirdPresent,sequence!=9);
+                    checkMetadata(handle,sequence,texture,masked,thirdPresent,sequence!=9);
                     if(sequence==9)require(RtxptNative.lightingMetadataWork(handle)[2]==geometryChecksBefore,
                             "Removing a neighbor rechecked surviving receiver material and triangle metadata");
                     if(sequence==11||sequence==12||sequence==35||sequence==36) {
@@ -441,11 +442,11 @@ public final class RtxptBridgeMigrationNativeSelfTest {
                 try{RtxptNative.meshResourceState(handle,"i99");}catch(IllegalStateException expected){retired=true;}
                 require(retired,"Removed unique instance still owns a native mesh identity");
             }else {
-                double[] metadata=RtxptNative.lightingMetadataState(handle,"i99",meshName(99)+":0");
-                double[] surface=RtxptNative.lightingSurfaceState(handle,meshName(99)+":0",0);
-                require(metadata.length==17&&metadata[3]==2&&surface.length==9&&surface[1]==4
-                        &&Math.abs(surface[5]-192/255.0)<1e-6&&metadata[9]==23&&metadata[10]==1,
-                        "New/re-added unique material lost triangle, sampler, opacity or receiver semantics");
+                String geometry=meshName(99)+":0";
+                double[] metadata=RtxptNative.lightingMetadataState(handle,"i99",geometry);
+                require(metadata.length==17&&metadata[3]==2&&metadata[9]==23&&metadata[10]==1,
+                        "New/re-added unique material lost triangle or receiver semantics");
+                checkTriangleSurface(RtxptNative.lightingSurfaceState(handle,geometry,0),4,192/255.0,sequence,geometry,0);
             }
             String name=remove?"remove-unique-material-without-reimport"
                     :sequence==FRAMES+7?"register-transparent-unique-material":"reregister-opaque-unique-material";
@@ -624,17 +625,17 @@ public final class RtxptBridgeMigrationNativeSelfTest {
         require(frame.width()==SIZE&&frame.height()==SIZE&&frame.planes().size()==2,"Output dimensions changed");
         require(frame.readyValue()<frame.completionValue()&&frame.planes().getFirst().memoryHandle()!=0,"Invalid output synchronization");
     }
-    private static void checkMetadata(long handle,TextureAsset texture,MaterialAsset masked,boolean thirdPresent,boolean firstPresent) {
-        double[] center=RtxptNative.lightingMetadataState(handle,"i22",meshName(2)+":0");
+    private static void checkMetadata(long handle,int sequence,TextureAsset texture,MaterialAsset masked,boolean thirdPresent,boolean firstPresent) {
+        String geometry=meshName(2)+":0";
+        double[] center=RtxptNative.lightingMetadataState(handle,"i22",geometry);
         require(center.length==17,"Unexpected adapter metadata state");
         int policy=(texture.addressU()==TextureAsset.AddressMode.CLAMP_TO_EDGE?1:0)
                 |(texture.addressV()==TextureAsset.AddressMode.CLAMP_TO_EDGE?2:0)
                 |(texture.filter()==TextureAsset.Filter.NEAREST?4:0);
         require(center[3]==2,"Dense geometry triangle layout was stale");
+        double opacity=((masked.baseColorRgba8()>>>24)&255)/255.0;
         for(int primitive=0;primitive<2;primitive++){
-            var surface=RtxptNative.lightingSurfaceState(handle,meshName(2)+":0",primitive);
-            require(surface.length==9&&surface[1]==policy,"Triangle surface sampler policy was stale");
-            require(Math.abs(surface[5]-((masked.baseColorRgba8()>>>24)&255)/255.0)<1e-6,"Triangle surface masked scalar was stale");
+            checkTriangleSurface(RtxptNative.lightingSurfaceState(handle,geometry,primitive),policy,opacity,sequence,geometry,primitive);
         }
         double[] expected={23,.8,0,0,.3,.7,.1,.2};
         for(int index=0;index<8;index++)require(Math.abs(center[9+index]-expected[index])<1e-6,
@@ -647,6 +648,13 @@ public final class RtxptBridgeMigrationNativeSelfTest {
             require(slots.add((int)state[0])&&geometries.add((int)state[1]),"Distinct identities alias metadata slots");
         }
         for(int index=0;index<slots.size();index++)require(slots.contains(index)&&geometries.contains(index),"Dense metadata indices contain a hole");
+    }
+    private static void checkTriangleSurface(double[] surface,int policy,double opacity,int sequence,String geometry,int primitive) {
+        String at=" at sequence="+sequence+" geometry="+geometry+" primitive="+primitive;
+        require(surface.length==SURFACE_STATE_FIELDS,"Unexpected lightingSurfaceState length"+at
+                +" expected="+SURFACE_STATE_FIELDS+" actual="+surface.length);
+        require(surface[1]==policy,"Triangle surface sampler policy was stale"+at+" expected="+policy+" actual="+surface[1]);
+        require(Math.abs(surface[5]-opacity)<1e-6,"Triangle surface masked scalar was stale"+at+" expected="+opacity+" actual="+surface[5]);
     }
     private static long count(RtxptDiagnostics.NativeSnapshot snapshot,String stage) {
         return snapshot.events().stream().filter(event->event.stage().equals(stage)).count();
