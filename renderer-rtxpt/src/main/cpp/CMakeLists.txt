@@ -41,10 +41,21 @@ set_target_properties(rtr_resource_protocol_selftest PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/adapter-tests"
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/adapter-tests")
 
-set(rtr_optical_test_dir "${CMAKE_CURRENT_LIST_DIR}/../../test/cpp")
+set(rtr_cpu_test_dir "${CMAKE_CURRENT_LIST_DIR}/../../test/cpp")
+add_executable(RtrAuthoredNodeGroupsSelfTest EXCLUDE_FROM_ALL
+    "${rtr_cpu_test_dir}/RtrAuthoredNodeGroupsSelfTest.cpp")
+target_compile_features(RtrAuthoredNodeGroupsSelfTest PRIVATE cxx_std_20)
+target_link_libraries(RtrAuthoredNodeGroupsSelfTest PRIVATE donut_engine)
+if(MSVC)
+    # Donut includes UTF-8 headers without a BOM.
+    target_compile_options(RtrAuthoredNodeGroupsSelfTest PRIVATE /utf-8)
+endif()
+set_target_properties(RtrAuthoredNodeGroupsSelfTest PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/adapter-tests"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/adapter-tests")
 add_custom_target(rtr_optical_cpu_check)
 foreach(test IN ITEMS RtrDielectricProbeProjectionSelfTest RtrDirectionalFluxGridSelfTest RtrFiniteOpticalEmissionSelfTest)
-    add_executable(${test} EXCLUDE_FROM_ALL "${rtr_optical_test_dir}/${test}.cpp")
+    add_executable(${test} EXCLUDE_FROM_ALL "${rtr_cpu_test_dir}/${test}.cpp")
     target_compile_features(${test} PRIVATE cxx_std_20)
     target_compile_definitions(${test} PRIVATE NOMINMAX)
     set_target_properties(${test} PROPERTIES

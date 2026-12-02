@@ -3,15 +3,16 @@
 #include <array>
 #include <cstddef>
 #include <exception>
+#include <utility>
 #include <donut/engine/ThreadPool.h>
 
 namespace rtr::upstream {
-// For disjoint CPU table rows only. GPU command recording and graph mutations stay on the owner.
-template<class Work> void RunDenseRowRanges(donut::engine::ThreadPool* workers,size_t count,Work&& work){
-    constexpr size_t MaxLanes=4,MinRowsPerLane=1024;
-    const size_t lanes=workers?std::clamp(count/MinRowsPerLane,size_t(1),MaxLanes):1;
+// For disjoint CPU ranges only. GPU command recording and graph mutations stay on the owner.
+inline constexpr size_t MaxFramePackingLanes=4;
+template<class Work> void RunCpuRanges(donut::engine::ThreadPool* workers,size_t count,size_t requestedLanes,Work&& work){
+    const size_t lanes=workers&&count>1?std::clamp(requestedLanes,size_t(1),std::min(count,MaxFramePackingLanes)):1;
     if(lanes==1){work(0,count);return;}
-    std::array<std::exception_ptr,MaxLanes> errors{};
+    std::array<std::exception_ptr,MaxFramePackingLanes> errors{};
     auto run=[&](size_t lane){
         try{work(count*lane/lanes,count*(lane+1)/lanes);}catch(...){errors[lane]=std::current_exception();}
     };
@@ -21,6 +22,9 @@ template<class Work> void RunDenseRowRanges(donut::engine::ThreadPool* workers,s
     }catch(...){workers->WaitForTasks();throw;}
     workers->WaitForTasks();
     for(const auto& error:errors)if(error)std::rethrow_exception(error);
+}
+template<class Work> void RunDenseRowRanges(donut::engine::ThreadPool* workers,size_t count,Work&& work){
+    RunCpuRanges(workers,count,count/1024,std::forward<Work>(work));
 }
 // Resource allocation/preparation stays on its device owner, as in the 5.0.0
 // publication lane. Batch data layout is preserved without worker admission,

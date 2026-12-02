@@ -18,6 +18,7 @@
 #include "SampleCommon/BlasPool.h"
 #include "SampleCommon/CaptureScriptManager.h"
 #include "rtxpt_upstream_resources.h"
+#include "rtxpt_d3d12_upload_maintenance.h"
 #include "rtxpt_blas_storage.h"
 #include "rtxpt_direct_frame.h"
 #include "rtxpt_gpu_profile.h"
@@ -415,6 +416,13 @@ public:
         // Finalize this Frame's resource packets after Animate and before any
         // renderer reads. The single native graph refresh sees the final pose.
         PollResourceRetirement();
+        constexpr unsigned UploadMaintenanceInterval = 16;
+        if (GetFrameIndex() % UploadMaintenanceInterval == 0) {
+            TrimCompletedUploads(m_graphicsCommandList);
+            TrimCompletedUploads(m_directGraphicsCommands);
+            TrimCompletedUploads(m_resourceCommands);
+            TrimCompletedUploads(m_structureCommands);
+        }
         if(!m_managedScene&&m_scene&&lighting.active){
             using Dirty=donut::engine::SceneGraphNode::DirtyFlags;
             const auto root=m_scene->GetSceneGraph()->GetRootNode();
@@ -615,7 +623,8 @@ public:
         return true;
     }
 
-    void ApplyResources(std::span<const uint8_t> packet,std::shared_ptr<const MeshInputBlocks> transferred={}) {
+    void ApplyResources(std::span<const uint8_t> packet,std::shared_ptr<const MeshInputBlocks> transferred={},
+        bool asynchronousPrefix=false) {
         if (!m_managedScene || !m_scene || !IsSceneLoaded())
             throw std::logic_error("In-memory resources require the loaded managed scene");
         RtrDiagnostics::Scope resourceScope(RtrDiagnostics::ResourcePlan);
@@ -671,6 +680,14 @@ public:
         for(const auto& name:changed.retiredInstances)lighting.RetireInstance(name);
         for(const auto& name:changed.retiredGeometries)lighting.RetireGeometry(name);
         lighting.PublishReceivers(changed.receivers);
+        if(asynchronousPrefix&&changed.pendingTopologyRefresh&&!changed.pendingUploadMeshes.empty()){
+            // Geometry buffers are independent of the later camera, poses and
+            // dense scene rows. Record their uploads on the resource owner
+            // while the submitter prepares the suffix. The pending mesh list
+            // still publishes the final rows and BLAS during frame preparation.
+            if(!commands)commands=OpenResourceCommands();
+            static_cast<ManagedScene&>(*m_scene).UploadDirectPrefix(commands,changed.pendingUploadMeshes);
+        }
         if(commands){
             commands->close();
             const auto submitted=GetDevice()->executeCommandList(commands);
@@ -1020,11 +1037,9 @@ private:
         if(!structuralResources&&lighting.active&&!m_ommBaker
             &&(!merged.deformedMeshes.empty()||!merged.reshapedMeshes.empty()))
             RefreshDeformedDirectStructures(merged,commands);
-        // Uploads, transitions and independent BLAS builds belong to the same
-        // graphics transaction. The native command list orders them and owns
-        // their inputs; no intermediate queue submission or compute wait is
-        // needed before recording those builds. Publish one dependency only
-        // after the complete scene preparation has been submitted.
+        // Prefix uploads already reside earlier on the graphics queue. The
+        // remaining uploads and dependent BLAS builds use this command list;
+        // the scene rows and TLAS consume the same resource generation.
         const bool structuresPrepared=!structuralResources||RefreshRetainedDirectStructures(merged,commands,true);
         RtrGpuProfile::End(commands,prepareTiming);
         if(!frameCommands){RtrDiagnostics::Scope submit(RtrDiagnostics::CommandSubmit);

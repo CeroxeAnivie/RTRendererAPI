@@ -504,7 +504,7 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_startResourcesOwned(JNIEnv* env,jc
         if(!bytes||size<=0||size>512ll*1024*1024)throw std::invalid_argument("Invalid borrowed resource packet");
         auto blocks=FindMeshTransfer(ticket);
         const bool accepted=Get(handle)->session->StartResources([view=std::span(bytes,size_t(size)),blocks](auto& app){
-            app.Renderer().ApplyResources(view,blocks);
+            app.Renderer().ApplyResources(view,blocks,true);
         });
         if(accepted)ReleaseMeshTransfer(ticket);return accepted?JNI_TRUE:JNI_FALSE;
     }catch(const std::exception& error){Throw(env,error);return JNI_FALSE;}
@@ -750,7 +750,7 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_startResources(JNIEnv* env,jclass,
         if(!bytes||size<=0||size>512ll*1024*1024)
             throw std::invalid_argument("Invalid borrowed resource packet");
         return Get(handle)->session->StartResources([view=std::span(bytes,size_t(size))](auto& app){
-            app.Renderer().ApplyResources(view);
+            app.Renderer().ApplyResources(view,{},true);
         });
     }catch(const std::exception& error){Throw(env,error);return JNI_FALSE;}
 }

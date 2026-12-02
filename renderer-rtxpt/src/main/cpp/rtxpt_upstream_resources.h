@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 #include "rtxpt_affine_adapter.h"
+#include "rtxpt_authored_node_groups.h"
 #include "rtxpt_registered_scene_graph.h"
 
 #include <donut/core/vfs/VFS.h>
@@ -36,6 +37,7 @@
 #include "rtxpt_scene_delta.h"
 #include "rtxpt_scene_table_upload.h"
 #include "rtxpt_geometry_row_runs.h"
+#include "rtxpt_geometry_block_layout.h"
 #include "rtxpt_mesh_input_lease.h"
 #include "rtxpt_flat_normals.h"
 #include <optional>
@@ -289,6 +291,10 @@ public:
             &&a.directLayout==input->Layout();
     }
     void PrepareMeshInputs(const std::vector<std::shared_ptr<donut::engine::MeshInfo>>& meshes){BatchMeshInputs(meshes);}
+    void UploadDirectPrefix(nvrhi::ICommandList* commands,
+        const std::vector<std::shared_ptr<donut::engine::MeshInfo>>& meshes){
+        m_directGeometry.Upload(m_Device,commands,m_DescriptorTable,meshes,m_frameWorkers);
+    }
     void RefreshAttributes(nvrhi::ICommandList* commands,
         const std::vector<std::shared_ptr<donut::engine::MeshInfo>>& meshes){
         UploadMeshes(commands,meshes);
@@ -428,9 +434,9 @@ private:
             &&row.authoredRanges==GeometryRanges(mesh,*geometry);
     }
     // Scratch pointers borrow the graph only during a topology refresh.
-    std::vector<donut::engine::MeshInfo*> m_geometryBlockOwners;
+    scene_upload::GeometryBlockLayout m_geometryLayout;
     using TrackedMesh=std::shared_ptr<donut::engine::MeshInfo>;
-    std::vector<const TrackedMesh*> m_displacedGeometryBlocks,m_unplacedGeometryBlocks;
+    std::vector<const TrackedMesh*> m_unplacedGeometryBlocks;
     scene_upload::GeometryRowRuns<GeometryData> m_geometryUploadRuns;
     std::vector<std::weak_ptr<donut::engine::Material>> m_materialJournal;
     std::vector<InstanceJournal> m_instanceJournal;
@@ -505,8 +511,7 @@ private:
     }
     void RestorePublishedGeometryBlocks(){
         // Donut numbers the geometry table by hash iteration when leaves change.
-        // The direct renderer addresses it by explicit first row + group. Swapping
-        // equal-sized blocks preserves that ABI, dense capacity and BLAS group order.
+        // The direct renderer addresses each contiguous block by first row + group.
         const auto graph=GetSceneGraph();
         const auto* registry=dynamic_cast<const AuthoredSceneGraph*>(graph.get());
         if(!registry)throw std::logic_error("Managed scene requires its authored registration graph");
@@ -514,7 +519,6 @@ private:
         RtrDiagnostics::Scope placement(RtrDiagnostics::ResourceIndex,0,0,1,0,
             RtrDiagnostics::Identity("native-geometry-block-placement"));
         placement.event[9]=meshes.size();
-        m_displacedGeometryBlocks.clear();
         m_unplacedGeometryBlocks.clear();
         if(m_tableJournalReady&&m_geometryRegistryRevision==registry->MeshRegistryRevision()
             &&m_geometryJournal.size()==graph->GetGeometryCount()){
@@ -538,36 +542,13 @@ private:
             }
             placement.event[11]|=RtrDiagnostics::CacheHit;return;
         }
-        m_geometryBlockOwners.assign(graph->GetGeometryCount(),nullptr);
-        for(const auto& entry:meshes){
-            const auto& mesh=entry.mesh;
-            if(mesh->geometries.empty())continue;
-            const auto& first=mesh->geometries.front();
-            const size_t current=first->globalGeometryIndex;
-            m_geometryBlockOwners.at(current)=mesh.get();
-            auto* authored=entry.authored;
-            const size_t wanted=authored?static_cast<size_t>(authored->publishedGeometryBase):SIZE_MAX;
-            if(wanted>=m_geometryBlockOwners.size()||wanted>=m_geometryJournal.size()
-                ||!SameOwner(m_geometryJournal[wanted].owner,first))m_unplacedGeometryBlocks.push_back(&mesh);
-            else if(wanted!=current)m_displacedGeometryBlocks.push_back(&mesh);
-        }
-        for(const auto* tracked:m_displacedGeometryBlocks){
-            auto* mesh=static_cast<AuthoredMeshInfo*>(tracked->get());
-            const size_t wanted=mesh->publishedGeometryBase,current=mesh->geometries.front()->globalGeometryIndex;
-            auto* other=m_geometryBlockOwners[wanted];
-            if(current==wanted)continue;
-            if(!other||other->geometries.size()!=mesh->geometries.size()){
-                m_unplacedGeometryBlocks.push_back(tracked);continue;
-            }
-            for(size_t group=0;group<mesh->geometries.size();++group){
-                mesh->geometries[group]->globalGeometryIndex=static_cast<int>(wanted+group);
-                other->geometries[group]->globalGeometryIndex=static_cast<int>(current+group);
-            }
-            std::swap(m_geometryBlockOwners[wanted],m_geometryBlockOwners[current]);
-            ++placement.event[8];
-        }
-        m_displacedGeometryBlocks.clear();
-        m_geometryBlockOwners.clear();
+        placement.event[8]=m_geometryLayout.Restore(meshes,static_cast<uint32_t>(graph->GetGeometryCount()),
+            graph->GetMaxGeometryCountPerMesh()==1,[&](const auto& entry)->size_t{
+                if(!entry.authored)return SIZE_MAX;
+                const size_t wanted=static_cast<size_t>(entry.authored->publishedGeometryBase);
+                return wanted<m_geometryJournal.size()&&SameOwner(m_geometryJournal[wanted].owner,entry.mesh->geometries.front())
+                    ?wanted:SIZE_MAX;
+            },m_unplacedGeometryBlocks);
         // Unplaced blocks can keep or acquire another native base after a mesh
         // registry edit. Their users, including shared meshes, need fresh input
         // rows even when no instance was added, removed or moved.
@@ -775,7 +756,7 @@ private:
     void UploadMeshes(nvrhi::ICommandList* commands,
         const std::vector<std::shared_ptr<donut::engine::MeshInfo>>& meshes){
         if(meshes.empty())return;
-        if(m_directGeometryEnabled){m_directGeometry.Upload(m_Device,commands,m_DescriptorTable,meshes);return;}
+        if(m_directGeometryEnabled){m_directGeometry.Upload(m_Device,commands,m_DescriptorTable,meshes,m_frameWorkers);return;}
         // Match GltfImporter's supported shared BufferGroup input, rather than
         // asking the original uploader for a committed buffer pair per mesh.
         // Batches are immutable generations, not a second GPU allocator/pool.
@@ -1087,8 +1068,7 @@ public:
     // Call only after discarding the corresponding original scene, on its owner
     // thread. Never retain an ID mapping into a newly loaded scene graph.
     void Reset() {
-        m_pendingTransforms.clear();m_nodes.clear();m_nodeGroups.clear();
-        for(auto& groups:m_availableNodeGroups)groups.clear();
+        m_pendingTransforms.clear();m_nodes.clear();m_nodeGroups.Clear();
         m_meshes.clear();
         m_meshSources.clear();
         m_materials.clear();
@@ -1108,9 +1088,15 @@ public:
     // refresh. Direct topology packets defer their graph/table preparation to
     // that boundary; complete renderer lifecycle fallbacks still stage poses.
     void ApplyPendingTransforms(donut::engine::Scene& scene) {
+        if(m_pendingTransforms.empty())return;
+        // Detach/Attach marks the root structurally dirty and makes Donut reindex
+        // every instance. Only regroup alongside an already pending structure edit.
+        // Snapshot before SetPose: a first affine split must not change the policy
+        // for unrelated poses later in the same batch.
+        const bool regroup=scene.GetSceneGraph()->HasPendingStructureChanges();
         for(const auto& pending:m_pendingTransforms){
             auto& owner=*pending.owner;
-            PromoteMovingInstance(owner);
+            if(regroup)PromoteMovingInstance(owner);
             static_cast<ManagedScene&>(scene).MarkInstanceInput(owner.node);
             SetPose(owner,pending.pose);
             owner.pendingPoseSlot=NoPendingPose;
@@ -1615,7 +1601,7 @@ public:
                 touchedMeshes.insert(i->second.mesh);
                 m_meshNodes.at(i->second.mesh).erase(name);
                 graph->Detach(i->second.poseNode);
-                ReleaseNodeGroup(graph,i->second.group);
+                m_nodeGroups.Release(*graph,i->second.group);
                 CancelPendingPose(i->second);
                 m_nodes.erase(i);
             }
@@ -1636,7 +1622,7 @@ public:
             auto old = m_nodes.find(input.name);
             const bool created=old==m_nodes.end();
             if (created) {
-                auto group=AcquireNodeGroup(graph);
+                auto group=m_nodeGroups.Acquire(*graph);
                 auto node=graph->AttachLeafNode(group,m_factory.CreateMeshInstance(m_meshes.at(input.mesh)));
                 node->SetName(input.name);
                 old=m_nodes.emplace(input.name,Instance{input.mesh,node,node,group}).first;
@@ -1862,51 +1848,20 @@ private:
         if(instance.poseNode!=instance.node){const dm::double3 zero{},one{1.};instance.node->SetTransform(&zero,&pose.inner,&one);}
         instance.pose=pose;
     }
-    // Donut refreshes every sibling of a dirty leaf, even when that sibling is
-    // unchanged. Keep observed moving leaves together so their recurring dirty
-    // flags do not force traversal of unrelated stationary geometry. Promotion
-    // happens once per live identity, using the native registration lifecycle;
-    // both parents have identity transforms, preserving current/previous poses.
-    static constexpr size_t NodeGroupCapacity=64;
-    static constexpr size_t MovingGroupMinimumInstances=NodeGroupCapacity*4;
-    struct NodeGroupState {size_t members=0;bool moving=false;};
-    std::unordered_map<Node*,NodeGroupState> m_nodeGroups;
-    std::array<std::vector<std::shared_ptr<Node>>,2> m_availableNodeGroups;
-    std::shared_ptr<Node> AcquireNodeGroup(const std::shared_ptr<donut::engine::SceneGraph>& graph,bool moving=false){
-        auto& available=m_availableNodeGroups[moving?1:0];
-        if(available.empty()){
-            auto group=std::make_shared<Node>();
-            graph->Attach(graph->GetRootNode(),group);
-            m_nodeGroups.emplace(group.get(),NodeGroupState{0,moving});
-            available.push_back(group);
-        }
-        auto group=available.back();
-        if(++m_nodeGroups.at(group.get()).members==NodeGroupCapacity)available.pop_back();
-        return group;
-    }
-    void ReleaseNodeGroup(const std::shared_ptr<donut::engine::SceneGraph>& graph,const std::shared_ptr<Node>& group){
-        auto state=m_nodeGroups.find(group.get());
-        if(state==m_nodeGroups.end()||!state->second.members)throw std::logic_error("Invalid authored node group");
-        auto& available=m_availableNodeGroups[state->second.moving?1:0];
-        if(state->second.members--==NodeGroupCapacity)available.push_back(group);
-        if(!state->second.members){
-            std::erase(available,group);
-            graph->Detach(group);m_nodeGroups.erase(state);
-        }
-    }
+    AuthoredNodeGroups m_nodeGroups;
     void PromoteMovingInstance(Instance& instance){
         // Tiny graphs cost less to refresh directly than to regroup. The
         // fixed threshold also keeps their pose-only path allocation-free.
-        if(instance.movingGroup||m_nodes.size()<MovingGroupMinimumInstances)return;
+        if(instance.movingGroup||m_nodes.size()<AuthoredNodeGroups::MovingMinimumInstances)return;
         RtrDiagnostics::Scope promotion(RtrDiagnostics::ResourceIndex,1,1,1,0,
             RtrDiagnostics::Identity("native-pose-group-promotion"));
         const auto graph=instance.node->GetGraph();
         const auto previous=instance.group;
-        const auto group=AcquireNodeGroup(graph,true);
+        const auto group=m_nodeGroups.Acquire(*graph,true);
         graph->Detach(instance.poseNode);
         graph->Attach(group,instance.poseNode);
         instance.group=group;instance.movingGroup=true;
-        ReleaseNodeGroup(graph,previous);
+        m_nodeGroups.Release(*graph,previous);
     }
     struct MeshSource {
         std::shared_ptr<const AuthoredMeshInputs> inputs;

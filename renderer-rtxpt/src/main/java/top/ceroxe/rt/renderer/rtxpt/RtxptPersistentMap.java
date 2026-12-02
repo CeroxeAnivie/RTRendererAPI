@@ -3,18 +3,38 @@ package top.ceroxe.rt.renderer.rtxpt;
 import java.util.*;
 import java.util.function.BiConsumer;
 
-/** Persistent AVL index. Transaction snapshots share untouched paths, never mutable nodes. */
+/** Copy-on-write AVL index. An edit generation can rewrite nodes only until they are shared. */
 class RtxptPersistentMap<V> extends AbstractMap<Long,V> {
-    private record Node<V>(long key,V value,Node<V> left,Node<V> right,int height,int count) {
-        Node(long key,V value,Node<V> left,Node<V> right) {
-            this(key,value,left,right,1+Math.max(height(left),height(right)),1+count(left)+count(right));
+    private static final class Node<V> {
+        final Object owner;
+        final long key;
+        V value;
+        Node<V> left,right;
+        int height,count;
+
+        Node(Object owner,long key,V value,Node<V> left,Node<V> right) {
+            this.owner=owner;
+            this.key=key;
+            this.value=value;
+            this.left=left;
+            this.right=right;
+            update();
+        }
+
+        void update() {
+            height=1+Math.max(height(left),height(right));
+            count=1+count(left)+count(right);
         }
         private static int height(Node<?> n){return n==null?0:n.height;}
         private static int count(Node<?> n){return n==null?0:n.count;}
     }
     private Node<V> root;
+    private Object owner;
     RtxptPersistentMap() { }
-    RtxptPersistentMap(RtxptPersistentMap<V> source){root=source.root;}
+    RtxptPersistentMap(RtxptPersistentMap<V> source){
+        root=source.root;
+        source.owner=null;
+    }
     boolean sameSnapshot(RtxptPersistentMap<?> other){return root==other.root;}
     V valueAt(int index){
         Objects.checkIndex(index,size());
@@ -37,29 +57,58 @@ class RtxptPersistentMap<V> extends AbstractMap<Long,V> {
         else if(previous==null||current.value!=previous.value)action.accept(current.key,current.value);
         return inspected+changed(current.left,other,action,removals)+changed(current.right,other,action,removals);
     }
-    private static <V> Node<V> rotateLeft(Node<V> n){var r=n.right;return new Node<>(r.key,r.value,new Node<>(n.key,n.value,n.left,r.left),r.right);}
-    private static <V> Node<V> rotateRight(Node<V> n){var l=n.left;return new Node<>(l.key,l.value,l.left,new Node<>(n.key,n.value,l.right,n.right));}
-    private static <V> Node<V> balance(Node<V> n){
+    private Node<V> editable(Node<V> n){
+        return n.owner==owner?n:new Node<>(owner,n.key,n.value,n.left,n.right);
+    }
+    private Node<V> rotateLeft(Node<V> n){
+        var right=editable(n.right);
+        n.right=right.left;
+        right.left=n;
+        n.update();
+        right.update();
+        return right;
+    }
+    private Node<V> rotateRight(Node<V> n){
+        var left=editable(n.left);
+        n.left=left.right;
+        left.right=n;
+        n.update();
+        left.update();
+        return left;
+    }
+    private Node<V> balance(Node<V> n){
+        n.update();
         int b=Node.height(n.left)-Node.height(n.right);
-        if(b>1){if(Node.height(n.left.left)<Node.height(n.left.right))n=new Node<>(n.key,n.value,rotateLeft(n.left),n.right);return rotateRight(n);}
-        if(b< -1){if(Node.height(n.right.right)<Node.height(n.right.left))n=new Node<>(n.key,n.value,n.left,rotateRight(n.right));return rotateLeft(n);}
+        if(b>1){
+            if(Node.height(n.left.left)<Node.height(n.left.right))n.left=rotateLeft(editable(n.left));
+            return rotateRight(n);
+        }
+        if(b< -1){
+            if(Node.height(n.right.right)<Node.height(n.right.left))n.right=rotateRight(editable(n.right));
+            return rotateLeft(n);
+        }
         return n;
     }
-    private static <V> Node<V> put(Node<V> n,long key,V value){
-        if(n==null)return new Node<>(key,value,null,null);
-        if(key==n.key)return value==n.value?n:new Node<>(key,value,n.left,n.right);
-        var l=key<n.key?put(n.left,key,value):n.left;var r=key>n.key?put(n.right,key,value):n.right;
-        return l==n.left&&r==n.right?n:balance(new Node<>(n.key,n.value,l,r));
+    private Node<V> put(Node<V> n,long key,V value){
+        if(n==null)return new Node<>(owner,key,value,null,null);
+        n=editable(n);
+        if(key==n.key){n.value=value;return n;}
+        if(key<n.key)n.left=put(n.left,key,value);
+        else n.right=put(n.right,key,value);
+        return balance(n);
     }
-    private static <V> Node<V> remove(Node<V> n,long key){
-        if(n==null)return null;
+    private Node<V> remove(Node<V> n,long key){
         if(key==n.key){
             if(n.left==null)return n.right;if(n.right==null)return n.left;
             var next=n.right;while(next.left!=null)next=next.left;
-            return balance(new Node<>(next.key,next.value,n.left,remove(n.right,next.key)));
+            var replacement=new Node<>(owner,next.key,next.value,n.left,n.right);
+            replacement.right=remove(n.right,next.key);
+            return balance(replacement);
         }
-        var l=key<n.key?remove(n.left,key):n.left;var r=key>n.key?remove(n.right,key):n.right;
-        return l==n.left&&r==n.right?n:balance(new Node<>(n.key,n.value,l,r));
+        n=editable(n);
+        if(key<n.key)n.left=remove(n.left,key);
+        else n.right=remove(n.right,key);
+        return balance(n);
     }
     @Override public V get(Object key){
         if(!(key instanceof Long k))return null;
@@ -67,14 +116,31 @@ class RtxptPersistentMap<V> extends AbstractMap<Long,V> {
         return null;
     }
     @Override public boolean containsKey(Object key){return get(key)!=null;}
-    @Override public V put(Long key,V value){Objects.requireNonNull(key);Objects.requireNonNull(value);var old=get(key);root=put(root,key,value);return old;}
-    @Override public V remove(Object key){var old=get(key);if(old!=null)root=remove(root,((Long)key).longValue());return old;}
+    @Override public V put(Long key,V value){
+        Objects.requireNonNull(key);Objects.requireNonNull(value);
+        var old=get(key);
+        if(old!=value){
+            if(owner==null)owner=new Object();
+            root=put(root,key,value);
+        }
+        return old;
+    }
+    @Override public V remove(Object key){
+        var old=get(key);
+        if(old!=null){
+            if(owner==null)owner=new Object();
+            root=remove(root,((Long)key).longValue());
+        }
+        return old;
+    }
     @Override public void clear(){root=null;}
     @Override public int size(){return Node.count(root);}
     @Override public Set<Entry<Long,V>> entrySet(){
         return new AbstractSet<>() {
             @Override public int size(){return RtxptPersistentMap.this.size();}
             @Override public Iterator<Entry<Long,V>> iterator(){
+                // Existing iterators retain their immutable view across edits.
+                owner=null;
                 return new Iterator<>() {
                     final ArrayDeque<Node<V>> stack=new ArrayDeque<>();
                     {push(root);}

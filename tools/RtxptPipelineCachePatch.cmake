@@ -1,4 +1,4 @@
-# Hash-locked build variant for persistent D3D12 compute pipeline libraries.
+# Hash-locked D3D12 build variant for the compute cache and upload maintenance hook.
 function(_rtr_pipeline_replace content_var anchor replacement output_var)
     set(content "${${content_var}}")
     string(FIND "${content}" "${anchor}" offset)
@@ -24,16 +24,17 @@ function(rtr_apply_authorized_pipeline_cache_patch adapter_root)
     set(variant_root "${CMAKE_BINARY_DIR}/rtrenderer-patches/pipeline-cache")
     file(MAKE_DIRECTORY "${variant_root}")
 
-    set(files d3d12-backend.h d3d12-device.cpp d3d12-resource-bindings.cpp d3d12-compute.cpp)
+    set(files d3d12-backend.h d3d12-device.cpp d3d12-resource-bindings.cpp d3d12-compute.cpp d3d12-upload.cpp)
     set(expected_hashes
         a382af4bdbf07f43467485c5dd6376f08eabcb67132d3ebd6cd2f37bbea365b8
         47c4083ffd390837f3067e0e13b5cc8e609ab26c89c6a58a448954b83772ef86
         9d2474b6278f118e60548bc94e833228e7da29ab779517016b1c87cfcfa81016
-        88c84e99061fd372756342fa692b10c799f99dcd1249973a328914bf182e1f1f)
+        88c84e99061fd372756342fa692b10c799f99dcd1249973a328914bf182e1f1f
+        d0ec7da676a521feef8baffd62759d7534fad1389c19ec9dd5ad41c2aaa0c603)
     set(variants)
     set(original_inputs)
     set(manifest_files "")
-    foreach(index RANGE 0 3)
+    foreach(index RANGE 0 4)
         list(GET files ${index} name)
         list(GET expected_hashes ${index} expected_hash)
         set(original "${source_root}/${name}")
@@ -49,6 +50,8 @@ function(rtr_apply_authorized_pipeline_cache_patch adapter_root)
             _rtr_pipeline_replace(content "#include <nvrhi/d3d12.h>\n" "#include <nvrhi/d3d12.h>\n#include <memory>\n\nnamespace rtr::upstream { class D3D12PipelineCache; }\n" content)
             _rtr_pipeline_replace(content "        size_t hash = 0;\n        static_vector<std::pair<BindingLayoutHandle, RootParameterIndex>, c_MaxBindingLayouts> pipelineLayouts;\n        RefCountPtr<ID3D12RootSignature> handle;\n" "        size_t hash = 0;\n        static_vector<std::pair<BindingLayoutHandle, RootParameterIndex>, c_MaxBindingLayouts> pipelineLayouts;\n        RefCountPtr<ID3D12RootSignature> handle;\n        std::vector<char> serialized;\n" content)
             _rtr_pipeline_replace(content "        Context m_Context;\n        DeviceResources m_Resources;\n" "        Context m_Context;\n        DeviceResources m_Resources;\n        std::unique_ptr<rtr::upstream::D3D12PipelineCache> m_PipelineCache;\n" content)
+            _rtr_pipeline_replace(content "        void submitChunks(uint64_t currentVersion, uint64_t submittedVersion);\n" "        void submitChunks(uint64_t currentVersion, uint64_t submittedVersion);\n        void trimCompletedUploads();\n" content)
+            _rtr_pipeline_replace(content "        bool allocateDxrScratchBuffer(size_t size, void** pCpuAddress, D3D12_GPU_VIRTUAL_ADDRESS* pGpuAddress);\n" "        bool allocateDxrScratchBuffer(size_t size, void** pCpuAddress, D3D12_GPU_VIRTUAL_ADDRESS* pGpuAddress);\n        void trimCompletedUploads();\n" content)
         elseif(name STREQUAL "d3d12-device.cpp")
             _rtr_pipeline_replace(content "#include \"d3d12-backend.h\"\n" "#include \"d3d12-backend.h\"\n#include \"rtxpt_embedded_startup.h\"\n#include \"rtxpt_d3d12_pipeline_cache.h\"\n" content)
             _rtr_pipeline_replace(content "        m_Context.messageCallback = desc.errorCB;\n" "        m_Context.messageCallback = desc.errorCB;\n\n        if (rtr::upstream::embeddedStartup && !rtr::upstream::embeddedStartup->pipelineCacheRoot.empty()) {\n            m_PipelineCache = std::make_unique<rtr::upstream::D3D12PipelineCache>();\n            if (!m_PipelineCache->Open(m_Context.device.Get(), rtr::upstream::embeddedStartup->pipelineCacheRoot))\n                m_Context.info(\"D3D12 compute pipeline library unavailable; using driver creation\");\n            else if (m_PipelineCache->CacheLoaded())\n                m_Context.info(\"D3D12 compute pipeline library loaded\");\n            else if (m_PipelineCache->CacheInvalidated())\n                m_Context.info(\"D3D12 compute pipeline library rejected; rebuilding it\");\n        }\n" content)
@@ -58,6 +61,11 @@ function(rtr_apply_authorized_pipeline_cache_patch adapter_root)
         elseif(name STREQUAL "d3d12-compute.cpp")
             _rtr_pipeline_replace(content "#include \"d3d12-backend.h\"\n" "#include \"d3d12-backend.h\"\n#include \"rtxpt_d3d12_pipeline_cache.h\"\n" content)
             _rtr_pipeline_replace(content "        const HRESULT hr = m_Context.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipelineState));\n" "        const auto cacheName = rtr::upstream::ComputePipelineCacheName(\n            pRS->serialized.data(), pRS->serialized.size(), desc.CS.pShaderBytecode, desc.CS.BytecodeLength, desc.NodeMask, desc.Flags);\n        const HRESULT hr = m_PipelineCache\n            ? m_PipelineCache->CreateComputePipeline(m_Context.device.Get(), cacheName, desc, &pipelineState)\n            : m_Context.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipelineState));\n" content)
+        elseif(name STREQUAL "d3d12-upload.cpp")
+            # Keep each completed upload's submission age until it gets reused.
+            _rtr_pipeline_replace(content "            if (VersionGetSubmitted(chunk->version)\n                && VersionGetInstance(chunk->version) <= completedInstance)\n" "            const bool completed = VersionGetSubmitted(chunk->version)\n                && VersionGetInstance(chunk->version) <= completedInstance;\n            if (m_IsScratchBuffer && completed)\n" content)
+            _rtr_pipeline_replace(content "            if (chunk->version == 0 && chunk->bufferSize >= size)\n" "            if ((chunk->version == 0 || completed) && chunk->bufferSize >= size)\n" content)
+            string(APPEND content "\n#include \"rtxpt_d3d12_upload_maintenance.inl\"\n")
         endif()
 
         set(variant "${variant_root}/${name}")
@@ -101,7 +109,7 @@ function(rtr_apply_authorized_pipeline_cache_patch adapter_root)
     target_include_directories(nvrhi_d3d12 PRIVATE "${adapter_root}" "${source_root}")
     target_link_libraries(nvrhi_d3d12 PUBLIC bcrypt)
     file(WRITE "${variant_root}/manifest.json"
-        "{\n  \"format\": \"rtr-authorized-d3d12-pipeline-cache-v1\",\n  \"target\": \"nvrhi_d3d12\",\n  \"copiedTargetSources\": ${copied_sources},\n  \"files\": {\n${manifest_files}    \"adapterHeader\": \"${adapter_root}/rtxpt_d3d12_pipeline_cache.h\"\n  },\n  \"officialSourcesUnmodified\": true\n}\n")
+        "{\n  \"format\": \"rtr-authorized-d3d12-bridge-v2\",\n  \"target\": \"nvrhi_d3d12\",\n  \"copiedTargetSources\": ${copied_sources},\n  \"files\": {\n${manifest_files}    \"adapterHeader\": \"${adapter_root}/rtxpt_d3d12_pipeline_cache.h\",\n    \"uploadMaintenance\": \"${adapter_root}/rtxpt_d3d12_upload_maintenance.inl\"\n  },\n  \"officialSourcesUnmodified\": true\n}\n")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RtxptPipelineCachePatch.cmake"
         "${adapter_root}/rtxpt_d3d12_pipeline_cache.h"

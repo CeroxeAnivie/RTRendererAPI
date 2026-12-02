@@ -98,6 +98,16 @@ public final class RtxptLocalPreparationSelfTest {
             require(reconstructed.equals(expected),"Persistent diff handles rotations, updates and removals");
             require(before.equals(previous),"Persistent diff preserves the old snapshot");
         }
+        var snapshot=new TreeMap<>(expected);
+        var iterator=actual.entrySet().iterator();
+        var fork=new RtxptPersistentMap<>(actual);
+        actual.put(-1L,1L);fork.put(-2L,2L);
+        require(!actual.containsKey(-2L)&&!fork.containsKey(-1L),"Fork edits stay isolated");
+        var visited=new TreeMap<Long,Long>();
+        while(iterator.hasNext()){var entry=iterator.next();visited.put(entry.getKey(),entry.getValue());}
+        require(visited.equals(snapshot),"Iterator keeps the pre-edit snapshot");
+        int index=0;
+        for(var value:actual.values())require(value.equals(actual.valueAt(index++)),"Rank lookup follows sorted iteration");
     }
     private static void sharedResources(Path output)throws Exception{
         var scene=new RtxptScene();var tx=SceneTransaction.builder(1).resetScene();

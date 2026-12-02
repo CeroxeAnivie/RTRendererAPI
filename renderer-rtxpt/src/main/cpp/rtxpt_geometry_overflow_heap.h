@@ -2,6 +2,7 @@
 
 #include <directx/d3d12.h>
 #include <nvrhi/nvrhi.h>
+#include <array>
 #include <chrono>
 #include <future>
 #include "rtxpt_diagnostics.h"
@@ -19,7 +20,7 @@ public:
         m_enabled = native && SUCCEEDED(native->CheckFeatureSupport(
             D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)))
             && options.ResourceHeapTier >= D3D12_RESOURCE_HEAP_TIER_2;
-        if (m_enabled && !m_next.valid()) Prefetch(device);
+        if (m_enabled) Refill(device);
     }
 
     nvrhi::BufferHandle Place(nvrhi::IDevice* device, nvrhi::BufferDesc desc) {
@@ -30,20 +31,19 @@ public:
         if (!memory.size || !memory.alignment || memory.size > PageBytes / 4 || memory.alignment > PageBytes) return {};
         uint64_t offset = (m_used + memory.alignment - 1) / memory.alignment * memory.alignment;
         if (!m_heap || offset > PageBytes - memory.size) {
-            const bool ready = m_next.valid() && m_next.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
             RtrDiagnostics::Scope acquire(RtrDiagnostics::PoolAcquire,
                 1, 0, 1, 0, 0, 0, RtrDiagnostics::Topology, PageBytes);
-            // On a burst, use the caller's independently backed resource for this
-            // allocation. Keep the outstanding page for the next request. Waiting
-            // for a background heap here serializes all remaining scene uploads.
-            if (!ready) {
-                acquire.event[11] |= RtrDiagnostics::CacheMiss;
-                if (!m_next.valid()) Prefetch(device);
-                return {};
+            nvrhi::HeapHandle next;
+            for (auto& reserve : m_reserves) {
+                if (!reserve.valid() || reserve.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                    continue;
+                next = reserve.get();
+                if (next) break;
             }
-            auto next = m_next.get();
-            Prefetch(device);
+            Refill(device);
             acquire.event[11] |= next ? RtrDiagnostics::CacheHit : RtrDiagnostics::CacheMiss;
+            // Both reserves can be in flight during a burst. Preserve the
+            // independently backed fallback without blocking on either future.
             if (!next) return {};
             m_heap = std::move(next);
             m_used = offset = 0;
@@ -56,19 +56,25 @@ public:
 
 private:
     static constexpr uint64_t PageBytes = 4 * 1024 * 1024;
+    // A second page covers a rollover while the first replacement is in flight.
+    static constexpr size_t ReservePages = 2;
     static nvrhi::HeapHandle Allocate(nvrhi::IDevice* device) {
         return device->createHeap(nvrhi::HeapDesc().setType(nvrhi::HeapType::DeviceLocal)
             .setCapacity(PageBytes).setDebugName("Direct geometry overflow"));
     }
-    void Prefetch(nvrhi::IDevice* device) {
-        try {
-            m_next = std::async(std::launch::async, [owner = nvrhi::DeviceHandle(device)] { return Allocate(owner); });
-        } catch (const std::system_error&) {
-            // The current request can use committed storage. Retry prefetch on demand.
+    void Refill(nvrhi::IDevice* device) {
+        for (auto& reserve : m_reserves) {
+            if (reserve.valid()) continue;
+            try {
+                reserve = std::async(std::launch::async, [owner = nvrhi::DeviceHandle(device)] { return Allocate(owner); });
+            } catch (const std::system_error&) {
+                // Leave the slot empty and retry on demand.
+                break;
+            }
         }
     }
     nvrhi::HeapHandle m_heap;
-    std::future<nvrhi::HeapHandle> m_next;
+    std::array<std::future<nvrhi::HeapHandle>, ReservePages> m_reserves;
     uint64_t m_used = 0;
     bool m_enabled = false;
 };

@@ -2,6 +2,7 @@
 
 #include "rtxpt_geometry_ranges.h"
 #include "rtxpt_geometry_overflow_heap.h"
+#include "rtxpt_frame_batch.h"
 
 namespace rtr::upstream {
 // Transaction inputs are packed straight into their final native layout.
@@ -12,6 +13,8 @@ class DirectGeometry final {
     using Mesh=donut::engine::MeshInfo;
     using Buffers=donut::engine::BufferGroup;
     using Attribute=donut::engine::VertexAttribute;
+    static constexpr size_t BatchMeshLimit=32;
+    static constexpr size_t PackingBytesPerLane=256*1024;
     std::vector<uint8_t> m_vertices;
     std::vector<uint32_t> m_indices;
     std::unordered_set<nvrhi::IBuffer*> m_written;
@@ -220,7 +223,7 @@ class DirectGeometry final {
     void Create(nvrhi::IDevice* device,nvrhi::ICommandList* commands,
         const std::shared_ptr<donut::engine::DescriptorTableManager>& descriptors,
         const std::vector<std::shared_ptr<Mesh>>& batch,uint32_t layout,size_t vertices,size_t indices,
-        RtrDiagnostics::Scope& total){
+        RtrDiagnostics::Scope& total,donut::engine::ThreadPool* workers){
         Buffers layoutRanges;
         uint64_t vertexBytes=0;
         const auto append=[&](Attribute attribute,size_t stride){auto& range=layoutRanges.getVertexBufferRange(attribute);
@@ -237,22 +240,41 @@ class DirectGeometry final {
             const size_t used=vertices*Stride(attribute);
             std::memset(m_vertices.data()+range.byteOffset+used,0,range.byteSize-used);
         }
+        struct Offsets { size_t vertices,indices; };
+        std::array<Offsets,BatchMeshLimit> offsets;
         size_t vertexOffset=0,indexOffset=0;
-        for(const auto& base:batch){auto& mesh=static_cast<AuthoredMeshInfo&>(*base);const auto& input=*mesh.pendingInputs;
-            for(auto attribute:{Attribute::Position,Attribute::Normal,Attribute::Tangent,Attribute::TexCoord1}){
-                const auto& range=shared->getVertexBufferRange(attribute);if(!range.byteSize)continue;
-                Pack(m_vertices.data()+range.byteOffset+vertexOffset*Stride(attribute),input,attribute);
+        for(size_t at=0;at<batch.size();++at){
+            offsets[at]={vertexOffset,indexOffset};
+            vertexOffset+=batch[at]->totalVertices;
+            indexOffset+=batch[at]->totalIndices;
+        }
+        // Workers only see immutable input and non-overlapping staging ranges.
+        // Publish BufferGroup offsets and record the two uploads after the join.
+        const uint64_t bytes=vertexBytes+indices*4;
+        const auto& ranges=*shared;
+        auto* vertexTarget=m_vertices.data();
+        auto* indexTarget=m_indices.data();
+        RunCpuRanges(workers,batch.size(),size_t(bytes/PackingBytesPerLane),[&](size_t first,size_t end){
+            for(size_t at=first;at<end;++at){
+                const auto& input=*PendingMeshInputs(*batch[at]);
+                const auto [firstVertex,firstIndex]=offsets[at];
+                for(auto attribute:{Attribute::Position,Attribute::Normal,Attribute::Tangent,Attribute::TexCoord1}){
+                    const auto& range=ranges.getVertexBufferRange(attribute);
+                    if(range.byteSize)Pack(vertexTarget+range.byteOffset+firstVertex*Stride(attribute),input,attribute);
+                }
+                PackIndices(indexTarget+firstIndex,input);
             }
-            PackIndices(m_indices.data()+indexOffset,input);
-            mesh.vertexOffset=uint32_t(vertexOffset);mesh.indexOffset=uint32_t(indexOffset);
-            mesh.buffers=shared;vertexOffset+=mesh.totalVertices;indexOffset+=mesh.totalIndices;
+        });
+        for(size_t at=0;at<batch.size();++at){
+            auto& mesh=*batch[at];
+            mesh.vertexOffset=uint32_t(offsets[at].vertices);
+            mesh.indexOffset=uint32_t(offsets[at].indices+index.offset/4);
+            mesh.buffers=shared;
         }
         shared->vertexBuffer=vertex.buffer;shared->indexBuffer=index.buffer;
         shared->vertexBufferDescriptor=vertex.descriptor;shared->indexBufferDescriptor=index.descriptor;
         for(auto attribute:{Attribute::Position,Attribute::Normal,Attribute::Tangent,Attribute::TexCoord1}){
             auto& range=shared->getVertexBufferRange(attribute);if(range.byteSize)range.byteOffset+=vertex.offset;}
-        for(const auto& base:batch)base->indexOffset+=uint32_t(index.offset/4);
-        const uint64_t bytes=vertexBytes+indices*4;
         {RtrDiagnostics::Scope upload(RtrDiagnostics::BufferUpload,2,0,1,0,0,0,0,bytes);
             commands->writeBuffer(shared->vertexBuffer,m_vertices.data(),m_vertices.size(),vertex.offset);
             commands->writeBuffer(shared->indexBuffer,m_indices.data(),m_indices.size()*4,index.offset);}
@@ -295,7 +317,7 @@ public:
     }
     void Upload(nvrhi::IDevice* device,nvrhi::ICommandList* commands,
         const std::shared_ptr<donut::engine::DescriptorTableManager>& descriptors,
-        const std::vector<std::shared_ptr<Mesh>>& meshes){
+        const std::vector<std::shared_ptr<Mesh>>& meshes,donut::engine::ThreadPool* workers){
         RtrDiagnostics::Scope preparation(RtrDiagnostics::SceneMeshPreparation,meshes.size());
         RtrDiagnostics::Scope upload(RtrDiagnostics::MeshBufferUpload);
         m_written.clear();
@@ -308,12 +330,13 @@ public:
             if(mesh.buffers->vertexBuffer||mesh.buffers->indexBuffer)throw std::logic_error("New direct geometry already owns native storage");
             layouts.at(mesh.pendingInputs->Layout()).push_back(base);
         }
-        std::vector<std::shared_ptr<Mesh>> batch;batch.reserve(32);
+        std::vector<std::shared_ptr<Mesh>> batch;
+        if(std::any_of(layouts.begin(),layouts.end(),[](const auto& meshes){return !meshes.empty();}))batch.reserve(BatchMeshLimit);
         for(uint32_t layout=0;layout<layouts.size();++layout){size_t vertices=0,indices=0,bytes=0;
-            const auto flush=[&](){if(batch.empty())return;Create(device,commands,descriptors,batch,layout,vertices,indices,upload);batch.clear();vertices=indices=bytes=0;};
+            const auto flush=[&](){if(batch.empty())return;Create(device,commands,descriptors,batch,layout,vertices,indices,upload,workers);batch.clear();vertices=indices=bytes=0;};
             for(const auto& mesh:layouts[layout]){
                 const auto sizes=PendingMeshInputs(*mesh)->AttributeSizes();const size_t size=sizes[0]+sizes[1]+sizes[2]+sizes[3]+size_t(mesh->totalIndices)*4;
-                if(!batch.empty()&&(batch.size()==32||bytes+size>1024*1024))flush();
+                if(!batch.empty()&&(batch.size()==BatchMeshLimit||bytes+size>1024*1024))flush();
                 batch.push_back(mesh);vertices+=mesh->totalVertices;indices+=mesh->totalIndices;bytes+=size;
                 if(size>1024*1024)flush();
             }

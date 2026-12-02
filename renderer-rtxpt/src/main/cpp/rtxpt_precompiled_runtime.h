@@ -8,6 +8,12 @@
 #include <sstream>
 
 namespace rtr::upstream {
+inline std::filesystem::path PrecompiledIoPath(const std::filesystem::path& path) {
+    auto native = std::filesystem::absolute(path).lexically_normal().make_preferred().native();
+    if (native.starts_with(L"\\\\?\\")) return native;
+    if (native.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + native.substr(2);
+    return L"\\\\?\\" + native;
+}
 inline std::filesystem::path PrecompiledInstallPath(const std::filesystem::path& directory) {
     // A shader's hashed filename can already be close to the Windows path limit.
     // Keep the temporary sibling short and unique across sessions in this process.
@@ -16,7 +22,7 @@ inline std::filesystem::path PrecompiledInstallPath(const std::filesystem::path&
         std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)) + ".tmp");
 }
 inline std::string ReadPrecompiledFile(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream input(PrecompiledIoPath(path), std::ios::binary);
     if (!input) throw std::runtime_error("Missing precompiled runtime input: " + path.string());
     std::ostringstream data; data << input.rdbuf();
     if (input.bad()) throw std::runtime_error("Cannot read precompiled runtime input: " + path.string());
@@ -83,12 +89,14 @@ inline void InstallPrecompiledShaders(const std::filesystem::path& bin) {
             throw std::runtime_error("Precompiled shader SHA-256 mismatch: "+prefix);
         const auto target=bin/"ShaderDynamic/Bin/dxil"/(prefix+"_"+
             ShaderCompilerUtils::ComputeSha256Hex(command).substr(0,24)+".bin");
-        std::filesystem::create_directories(target.parent_path());
+        const auto targetIo=PrecompiledIoPath(target);
+        std::filesystem::create_directories(targetIo.parent_path());
         // Never promote an unknown or corrupted existing cache binary.
-        if(!std::filesystem::exists(target)||ReadPrecompiledFile(target)!=payload){
+        if(!std::filesystem::exists(targetIo)||ReadPrecompiledFile(target)!=payload){
             const auto temporary=PrecompiledInstallPath(target.parent_path());
+            const auto temporaryIo=PrecompiledIoPath(temporary);
             {
-                std::ofstream output(temporary,std::ios::binary|std::ios::trunc);
+                std::ofstream output(temporaryIo,std::ios::binary|std::ios::trunc);
                 if(!output)throw std::runtime_error("Cannot open temporary precompiled shader; errno="+
                     std::to_string(errno)+": "+temporary.string());
                 output.write(payload.data(),payload.size());
@@ -96,19 +104,19 @@ inline void InstallPrecompiledShaders(const std::filesystem::path& bin) {
                 if(!output){
                     const auto error=errno;
                     std::error_code ignored;
-                    std::filesystem::remove(temporary,ignored);
+                    std::filesystem::remove(temporaryIo,ignored);
                     throw std::runtime_error("Cannot write temporary precompiled shader; errno="+
                         std::to_string(error)+": "+temporary.string());
                 }
             }
-            if(!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+            if(!MoveFileExW(temporaryIo.c_str(),targetIo.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
                 const auto error=GetLastError();
                 std::error_code ignored;
-                std::filesystem::remove(temporary,ignored);
+                std::filesystem::remove(temporaryIo,ignored);
                 throw std::runtime_error("Cannot publish precompiled shader; Win32="+std::to_string(error));
             }
         }
-        std::filesystem::last_write_time(target,std::filesystem::file_time_type::clock::now());
+        std::filesystem::last_write_time(targetIo,std::filesystem::file_time_type::clock::now());
         ++count;
     }
     if(!count)throw std::runtime_error("Empty precompiled runtime catalogue");
