@@ -1,9 +1,12 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
 #include <vector>
 #include <donut/engine/SceneGraph.h>
+#include <donut/engine/ThreadPool.h>
 #include <nvrhi/nvrhi.h>
 #include <nvrhi/common/misc.h>
 #include "rtxpt_scene_delta.h"
@@ -19,6 +22,11 @@ class DirectFrameInputs final {
     nvrhi::BufferHandle m_instances;
     std::vector<nvrhi::rt::InstanceDesc> m_rows;
     std::vector<uint32_t> m_dirty;
+    // Full reconciliation reads an immutable, densely reindexed graph. Each
+    // lane owns disjoint descriptor rows and appends only to its own journal.
+    // Only the owner merges them and records NVRHI commands.
+    static constexpr size_t MinRowsPerLane=1024, MaxLanes=4;
+    std::array<std::vector<uint32_t>,MaxLanes> m_denseChanges;
     std::vector<uint64_t> m_marks;
     uint64_t m_epoch=0,m_blasRevision=0;
     bool m_policy=false,m_valid=false;
@@ -26,7 +34,7 @@ public:
     void Reset(){m_instances=nullptr;m_rows.clear();m_dirty.clear();m_marks.clear();m_valid=false;}
     template<class CopyCurrentPose,class FindInstance,class MaskLookup,class ChangedMasks>
     void Build(nvrhi::IDevice* device,nvrhi::ICommandList* commands,
-        nvrhi::rt::IAccelStruct* tlas,const donut::engine::SceneGraph& graph,bool forceOpaque,
+        nvrhi::rt::IAccelStruct* tlas,const donut::engine::SceneGraph& graph,donut::engine::ThreadPool& workers,bool forceOpaque,
         const RtrSceneRowChanges& changes,uint64_t blasRevision,CopyCurrentPose&& copyCurrentPose,
         FindInstance&& findInstance,MaskLookup&& instanceMask,const ChangedMasks& changedMasks){
         const auto& instances=graph.GetMeshInstances();
@@ -45,15 +53,16 @@ public:
         // Native reindexing, policy changes and complete AS recreation retain
         // full reconciliation. Local BLAS-address and pose edits use the exact
         // instance users recorded by Resources, without inspecting other rows.
-        const bool full=allocate||!m_valid||previousCount!=instances.size()||m_policy!=forceOpaque
-            ||m_blasRevision!=blasRevision||changes.snapshot||!changes.instances.empty();
+        const bool full=allocate||!m_valid||m_policy!=forceOpaque||m_blasRevision!=blasRevision
+            ||changes.RequiresSpatialSnapshot();
         m_marks.resize(instances.size());if(++m_epoch==0){std::fill(m_marks.begin(),m_marks.end(),0);++m_epoch;}
         {RtrDiagnostics::Scope pack(RtrDiagnostics::PayloadPack,full?instances.size():changes.tlasInstances.size()+changedMasks.size(),0,1,0,
             RtrDiagnostics::Identity("Direct TLAS input rows"));
         size_t examined=0;
-        const auto reconcile=[&](size_t i,const auto& instance){
-            if(i>=instances.size()||instances[i]!=instance)throw std::logic_error("Stale direct TLAS row journal");
-            if(m_marks[i]==m_epoch)return;m_marks[i]=m_epoch;++examined;
+        const bool republish=allocate||!m_valid;
+        // A partially prepared CPU array cannot serve as the published GPU baseline.
+        m_valid=false;
+        const auto packRow=[&](size_t i,const auto& instance,std::vector<uint32_t>& dirty){
             const auto& mesh=instance->GetMesh();
             if(!mesh->accelStruct)throw std::logic_error("Direct TLAS input is not prepared");
             nvrhi::rt::InstanceDesc row;
@@ -62,17 +71,52 @@ public:
             row.instanceContributionToHitGroupIndex=instance->GetGeometryInstanceIndex();
             row.flags=forceOpaque?nvrhi::rt::InstanceFlags::ForceOpaque:nvrhi::rt::InstanceFlags::None;
             copyCurrentPose(instance,row.transform);
-            if(allocate||i>=previousCount||std::memcmp(&m_rows[i],&row,sizeof(row))!=0){
-                m_rows[i]=row;m_dirty.push_back(uint32_t(i));
+            if(republish||i>=previousCount||std::memcmp(&m_rows[i],&row,sizeof(row))!=0){
+                m_rows[i]=row;dirty.push_back(uint32_t(i));
             }
         };
-        if(full)for(size_t i=0;i<instances.size();++i)reconcile(i,instances[i]);
-        else{
-            for(const auto& instance:changes.tlasInstances)reconcile(size_t(instance->GetInstanceIndex()),instance);
-            for(const auto& name:changedMasks)if(auto instance=findInstance(name))reconcile(size_t(instance->GetInstanceIndex()),instance);
+        if(full){
+            examined=instances.size();
+            const size_t lanes=std::clamp(examined/MinRowsPerLane,size_t(1),MaxLanes);
+            if(lanes==1){
+                for(size_t i=0;i<examined;++i)packRow(i,instances[i],m_dirty);
+            }else{
+                std::array<std::exception_ptr,MaxLanes> errors{};
+                auto packRange=[&](size_t lane){
+                    auto& dirty=m_denseChanges[lane];dirty.clear();
+                    try{
+                        for(size_t i=examined*lane/lanes,end=examined*(lane+1)/lanes;i<end;++i)
+                            packRow(i,instances[i],dirty);
+                    }catch(...){errors[lane]=std::current_exception();}
+                };
+                // This is the sample's dedicated frame pool. Join already queued
+                // work even if allocating a later task fails.
+                try{
+                    for(size_t lane=1;lane<lanes;++lane)workers.AddTask([&,lane]{packRange(lane);});
+                    packRange(0);
+                }catch(...){workers.WaitForTasks();throw;}
+                workers.WaitForTasks();
+                for(size_t lane=0;lane<lanes;++lane){
+                    if(errors[lane])std::rethrow_exception(errors[lane]);
+                    const auto& dirty=m_denseChanges[lane];m_dirty.insert(m_dirty.end(),dirty.begin(),dirty.end());
+                }
+            }
         }
-        std::sort(m_dirty.begin(),m_dirty.end());pack.event[8]=m_dirty.size();pack.event[9]=examined;}
-        m_policy=forceOpaque;m_blasRevision=blasRevision;m_valid=true;
+        else{
+            const auto reconcile=[&](size_t i,const auto& instance){
+                if(i>=instances.size()||instances[i]!=instance)throw std::logic_error("Stale direct TLAS row journal");
+                if(m_marks[i]==m_epoch)return;
+                m_marks[i]=m_epoch;++examined;packRow(i,instance,m_dirty);
+            };
+            // A row that changed owner may keep the same pose. Repack its ID,
+            // BLAS and mask from the live owner, including dense swap/removal.
+            for(const auto& instance:changes.instances)reconcile(size_t(instance->GetInstanceIndex()),instance);
+            for(const auto& instance:changes.tlasInstances)reconcile(size_t(instance->GetInstanceIndex()),instance);
+            for(size_t i=previousCount;i<instances.size();++i)reconcile(i,instances[i]);
+            for(const auto& name:changedMasks)if(auto instance=findInstance(name))reconcile(size_t(instance->GetInstanceIndex()),instance);
+            std::sort(m_dirty.begin(),m_dirty.end());
+        }
+        pack.event[8]=m_dirty.size();pack.event[9]=examined;}
         // Like the 5.0 upload planner, combine adjacent dirty rows. A fragmented
         // change uses one full upload rather than hundreds of tiny writes.
         size_t runs=0;
@@ -87,6 +131,7 @@ public:
         commands->setBufferState(m_instances,nvrhi::ResourceStates::AccelStructBuildInput);
         commands->setAccelStructState(tlas,nvrhi::ResourceStates::AccelStructWrite);commands->commitBarriers();
         commands->buildTopLevelAccelStructFromBuffer(tlas,m_instances,0,instances.size(),nvrhi::rt::AccelStructBuildFlags::AllowEmptyInstances);
+        m_policy=forceOpaque;m_blasRevision=blasRevision;m_valid=true;
     }
 };
 }

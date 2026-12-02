@@ -8,6 +8,7 @@ namespace rtr::dielectric_probe {
 struct Texel {
     int32_t x=-1,y=-1;
     const char* status=nullptr;
+    double u=0,v=0;
 };
 
 // Invert the shader's ray construction using its packed, row-major matrices.
@@ -54,6 +55,6 @@ inline Texel Project(const std::array<double,3>& world,const float* words,uint32
     const double u=(ndcX-words[37]+1.)*.5;
     const double v=(1.-(ndcY-words[38]))*.5;
     if(!(u>=0&&u<1&&v>=0&&v<1))return {-1,-1,"offscreen"};
-    return {std::min(int32_t(width)-1,int32_t(u*width)),std::min(int32_t(height)-1,int32_t(v*height))};
+    return {std::min(int32_t(width)-1,int32_t(u*width)),std::min(int32_t(height)-1,int32_t(v*height)),nullptr,u,v};
 }
 }

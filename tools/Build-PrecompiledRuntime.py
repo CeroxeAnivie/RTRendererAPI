@@ -8,13 +8,230 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
+import time
+
+
+# Keep DXC's process-tree memory conservative under the repository's 10 GiB build cap.
+# Raise this only after measuring peak memory per compiler process.
+DEFAULT_DXC_JOBS = 2
+MAX_DXC_JOBS = 2
+DXC_TERMINATE_GRACE_SECONDS = 1.0
 
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def configured_dxc_jobs(cli_value):
+    value = cli_value
+    if value is None:
+        value = os.environ.get('RTR_PRECOMPILED_DXC_JOBS')
+    if value is None:
+        return DEFAULT_DXC_JOBS
+    try:
+        jobs = int(value)
+    except (TypeError, ValueError) as failure:
+        raise ValueError('DXC job count must be an integer from 1 to ' + str(MAX_DXC_JOBS)) from failure
+    if not 1 <= jobs <= MAX_DXC_JOBS:
+        raise ValueError('DXC job count must be from 1 to ' + str(MAX_DXC_JOBS))
+    return jobs
+
+
+def _dxc_arguments(arguments, output):
+    result = []
+    skip_output = False
+    for value in arguments:
+        if skip_output:
+            skip_output = False
+        elif value.lower() in ('-fo', '/fo'):
+            skip_output = True
+        else:
+            result.append(value)
+    if skip_output:
+        raise ValueError('DXC command has an output flag without a path')
+    return [*result, '-Fo', str(output)]
+
+
+def _dxc_log_tail(path):
+    try:
+        with path.open('rb') as log:
+            size = log.seek(0, os.SEEK_END)
+            log.seek(max(0, size - 4096))
+            return log.read().decode('utf-8', errors='replace').strip()
+    except OSError:
+        return ''
+
+
+def _stop_dxc_processes(active):
+    running = []
+    for process in active:
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            running.append(process)
+    for process in running:
+        try:
+            process.wait(timeout=DXC_TERMINATE_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    return len(running)
+
+
+def _cleanup_dxc_states(states):
+    failures = []
+    for state in states:
+        handle = state.get('log_handle')
+        if handle and not handle.closed:
+            try:
+                handle.close()
+            except OSError as failure:
+                failures.append(str(failure))
+        for key in ('temporary_output', 'log_path'):
+            path = state.get(key)
+            if path:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as failure:
+                    failures.append(str(path) + ': ' + str(failure))
+    if failures:
+        raise RuntimeError('Could not clean DXC temporary files: ' + '; '.join(failures))
+
+
+def run_dxc_batch(compiler, jobs, concurrency, progress_label):
+    """Compile independent DXC jobs, publishing outputs only after full success."""
+    if not 1 <= concurrency <= MAX_DXC_JOBS:
+        raise ValueError('DXC concurrency must be from 1 to ' + str(MAX_DXC_JOBS))
+    if not jobs:
+        return
+
+    unique_jobs = []
+    jobs_by_target = {}
+    for job in jobs:
+        target = job['target']
+        previous = jobs_by_target.get(target)
+        if previous is not None:
+            if previous['arguments'] != job['arguments']:
+                raise ValueError('Conflicting DXC commands target the same output: ' + str(target))
+            continue
+        jobs_by_target[target] = job
+        unique_jobs.append(job)
+
+    states = []
+    active = {}
+    finished = {}
+    failures = []
+    next_job = 0
+    completed_count = 0
+    try:
+        while next_job < len(unique_jobs) or active:
+            while not failures and next_job < len(unique_jobs) and len(active) < concurrency:
+                job = unique_jobs[next_job]
+                job_index = next_job
+                next_job += 1
+                state = dict(job=job, index=job_index, process=None, log_handle=None,
+                             log_path=None, temporary_output=None)
+                states.append(state)
+                try:
+                    job['target'].parent.mkdir(parents=True, exist_ok=True)
+                    descriptor, output_name = tempfile.mkstemp(
+                        prefix='.' + job['target'].name + '.', suffix='.tmp',
+                        dir=job['target'].parent)
+                    os.close(descriptor)
+                    state['temporary_output'] = Path(output_name)
+                    state['temporary_output'].unlink()
+                    descriptor, log_name = tempfile.mkstemp(prefix='rtr-dxc-', suffix='.log')
+                    state['log_path'] = Path(log_name)
+                    state['log_handle'] = os.fdopen(descriptor, 'wb')
+                    process = subprocess.Popen(
+                        [str(compiler), *_dxc_arguments(job['arguments'], state['temporary_output'])],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=state['log_handle'])
+                    state['process'] = process
+                    active[process] = state
+                except Exception as failure:
+                    if state['log_handle'] and not state['log_handle'].closed:
+                        state['log_handle'].close()
+                    failures.append(f"{job['label']}: could not start DXC: {failure}")
+                    break
+
+            if failures:
+                break
+
+            completed = []
+            for process, state in list(active.items()):
+                return_code = process.poll()
+                if return_code is None:
+                    continue
+                process.wait()
+                if state['log_handle'] and not state['log_handle'].closed:
+                    state['log_handle'].close()
+                completed.append(process)
+                completed_count += 1
+                if return_code != 0:
+                    detail = _dxc_log_tail(state['log_path']) if state['log_path'] else ''
+                    message = f"{state['job']['label']}: DXC exited with code {return_code}"
+                    if detail:
+                        message += '; compiler output: ' + detail
+                    failures.append(message)
+                elif (not state['temporary_output'].is_file()
+                      or state['temporary_output'].stat().st_size == 0):
+                    failures.append(f"{state['job']['label']}: DXC succeeded without producing output")
+                else:
+                    finished[state['index']] = state
+                if completed_count % 25 == 0:
+                    print(progress_label, completed_count, '/', len(unique_jobs), flush=True)
+            for process in completed:
+                del active[process]
+
+            if failures:
+                break
+            if active:
+                time.sleep(0.025)
+
+        cancelled = _stop_dxc_processes(active)
+        active.clear()
+        if failures:
+            not_started = len(unique_jobs) - next_job
+            summary = '; '.join(failures)
+            raise RuntimeError(
+                f"DXC batch failed: {summary}; terminated={cancelled}; not_started={not_started}")
+
+        published = []
+        try:
+            for index, job in enumerate(unique_jobs):
+                target = job['target']
+                if target.exists():
+                    raise FileExistsError('DXC output appeared before publish: ' + str(target))
+                os.replace(finished[index]['temporary_output'], target)
+                published.append(target)
+        except OSError as failure:
+            rollback_failures = []
+            for target in published:
+                try:
+                    target.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as rollback_failure:
+                    rollback_failures.append(str(target) + ': ' + str(rollback_failure))
+            if rollback_failures:
+                raise RuntimeError('DXC publish failed and rollback was incomplete: ' +
+                                   '; '.join(rollback_failures)) from failure
+            raise RuntimeError('Could not publish the complete DXC batch: ' + str(failure)) from failure
+    except BaseException:
+        _stop_dxc_processes(active)
+        raise
+    finally:
+        _cleanup_dxc_states(states)
 
 
 def llvm_text(value):
@@ -84,10 +301,10 @@ def global_names(sdk):
     return sorted(set(names))
 
 
-def build(runtime, sdk, compiler, output, plan_only=False):
+def build(runtime, sdk, compiler, output, plan_only=False, dxc_jobs=DEFAULT_DXC_JOBS):
     checked_plan = Path(__file__).with_name('rtxpt-precompiled-commands.json')
     if checked_plan.exists():
-        return build_plan(runtime, compiler, output, checked_plan, plan_only)
+        return build_plan(runtime, compiler, output, checked_plan, plan_only, dxc_jobs)
     cache = runtime/'ShaderDynamic/Bin/dxil'
     output.mkdir(parents=True, exist_ok=True)
     debug = output/'metadata'
@@ -102,6 +319,7 @@ def build(runtime, sdk, compiler, output, plan_only=False):
         blobs.mkdir(parents=True, exist_ok=True)
     names = global_names(sdk)
     entries, globals_, skipped, plans = {}, set(), [], {}
+    dxc_jobs_by_target = {}
     candidates = sorted(cache.rglob('*.bin'))
     if not candidates:
         raise ValueError('No official runtime shader cache inputs')
@@ -141,7 +359,7 @@ def build(runtime, sdk, compiler, output, plan_only=False):
                 signature = ''.join(name+'='+defs[name]+'\n' for name in names)
                 globals_.add(sha(signature.encode()))
             if not alias.exists() and not plan_only:
-                # Build-time only, single process, unchanged upstream source and flags.
+                # Keep the upstream command and flags intact; only redirect output.
                 # Parse the known emitted command using the Windows argv parser.
                 import ctypes
                 shell = ctypes.WinDLL('shell32', use_last_error=True)
@@ -157,12 +375,18 @@ def build(runtime, sdk, compiler, output, plan_only=False):
                 finally:
                     kernel.LocalFree(ctypes.cast(argv, ctypes.c_void_p))
                 alias.parent.mkdir(parents=True, exist_ok=True)
-                subprocess.run([str(compiler), *values, '-Qstrip_debug', '-Fo', str(alias)], check=True)
+                job = dict(
+                    label=str(alias.relative_to(compiled)), target=alias,
+                    arguments=[*values, '-Qstrip_debug'])
+                previous = dxc_jobs_by_target.get(alias)
+                if previous is not None and previous['arguments'] != job['arguments']:
+                    raise ValueError('Conflicting DXC commands target the same output: ' + str(alias))
+                dxc_jobs_by_target.setdefault(alias, job)
             template = raw.replace(str(runtime), '${BIN}')
             if '${BIN}' not in template or old_root in template and old_root != str(runtime):
                 raise ValueError('Non-relocatable command')
             payload = alias if alias.exists() else binary
-            entries[(prefix, template)] = (payload, sha(payload.read_bytes()))
+            entries[(prefix, template)] = (payload, None)
             plans[(prefix, template)] = dict(prefix=prefix, command=template)
         except (ValueError, IndexError) as failure:
             skipped.append({'file': str(binary), 'reason': str(failure)})
@@ -173,6 +397,9 @@ def build(runtime, sdk, compiler, output, plan_only=False):
     (output/'report.json').write_text(json.dumps(report, indent=2)+'\n', encoding='utf-8')
     if skipped:
         raise ValueError('Unverified runtime cache inputs; see ' + str(output/'report.json'))
+    if not plan_only:
+        run_dxc_batch(compiler, list(dxc_jobs_by_target.values()), dxc_jobs, 'PRECOMPILED_DXC')
+    entries = {key: (payload, sha(payload.read_bytes())) for key, (payload, _) in entries.items()}
     (output/'commands.json').write_text(json.dumps(dict(format='rtr-precompiled-build-v1',
         upstream_commit='303b408ab81790a5051abd7573830b7a4112eb8e',
         compiler_sha256=sha(compiler.read_bytes()), global_names=names,
@@ -197,7 +424,7 @@ def build(runtime, sdk, compiler, output, plan_only=False):
     print('PRECOMPILED_RUNTIME_BUILD_OK', json.dumps(report), flush=True)
 
 
-def build_plan(runtime, compiler, output, checked_plan, plan_only):
+def build_plan(runtime, compiler, output, checked_plan, plan_only, dxc_jobs):
     """A clean checkout builds from checked commands, never from a warm cache."""
     import ctypes
     import shutil
@@ -223,7 +450,8 @@ def build_plan(runtime, compiler, output, checked_plan, plan_only):
         shutil.rmtree(blobs, ignore_errors=True)
         compiled.mkdir(parents=True, exist_ok=True)
         blobs.mkdir(parents=True, exist_ok=True)
-    lines = ['rtr-precompiled-runtime-v1']
+    prepared = []
+    compile_jobs = []
     for number, item in enumerate(plan['commands'], 1):
         prefix, template = item['prefix'], item['command']
         if not re.fullmatch(r'[A-Za-z0-9_/]+', prefix) or '${BIN}' not in template:
@@ -243,7 +471,14 @@ def build_plan(runtime, compiler, output, checked_plan, plan_only):
             finally:
                 kernel.LocalFree(ctypes.cast(argv, ctypes.c_void_p))
             values = [value for value in values if value not in ('-Zi', '-Qembed_debug')]
-            subprocess.run([str(compiler), *values, '-Qstrip_debug', '-Fo', str(target)], check=True)
+            compile_jobs.append(dict(label=f'{prefix} ({key[:12]})', target=target,
+                                     arguments=[*values, '-Qstrip_debug']))
+        prepared.append((prefix, template, target))
+    if not plan_only:
+        run_dxc_batch(compiler, compile_jobs, dxc_jobs, 'PRECOMPILED_CHECKED_DXC')
+
+    lines = ['rtr-precompiled-runtime-v1']
+    for number, (prefix, template, target) in enumerate(prepared, 1):
         if not plan_only:
             digest = sha(target.read_bytes())
             blob = blobs/(digest+'.bin')
@@ -277,5 +512,13 @@ if __name__ == '__main__':
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--plan-only', action='store_true')
+    parser.add_argument('--dxc-jobs', type=int, default=None,
+                        help='Concurrent DXC processes (1-%d; default %d; env: RTR_PRECOMPILED_DXC_JOBS)' %
+                             (MAX_DXC_JOBS, DEFAULT_DXC_JOBS))
     a = parser.parse_args()
-    build(a.runtime.resolve(), a.sdk.resolve(), a.compiler.resolve(), a.output.resolve(), a.plan_only)
+    try:
+        dxc_jobs = configured_dxc_jobs(a.dxc_jobs)
+    except ValueError as failure:
+        parser.error(str(failure))
+    build(a.runtime.resolve(), a.sdk.resolve(), a.compiler.resolve(), a.output.resolve(),
+          a.plan_only, dxc_jobs)

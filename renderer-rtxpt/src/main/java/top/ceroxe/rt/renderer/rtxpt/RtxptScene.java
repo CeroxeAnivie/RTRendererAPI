@@ -1,5 +1,6 @@
 package top.ceroxe.rt.renderer.rtxpt;
 
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.nio.*;
 import java.util.*;
 import top.ceroxe.rt.renderer.api.*;
@@ -13,7 +14,61 @@ final class RtxptScene {
     final RtxptSceneTable<SceneInstance> instances;
     final RtxptLightMap lights;
     final RtxptPersistentMap<SparseLightSource> sparseSources;
-    private record MeshMaterials(MeshAsset mesh,Set<Long> ids,List<RtxptAttributeBatch.Group> groups) { }
+    private static final int MAX_CACHED_MESH_NAME_VARIANTS=16;
+    private static final int MAX_CACHED_PRIMITIVE_NAMES=4096;
+    private static final int OPAQUE_VISIBILITY_BITS=Float.floatToIntBits(1f);
+    private static final String[] PRIMITIVE_NAMES=primitiveNames();
+    private record ItemNameVariant(MediumBoundary boundary,int visibilityBits,String name) { }
+    private static final ItemNameVariant[] NO_NAME_VARIANTS=new ItemNameVariant[0];
+    // Retained scene snapshots share the names of the same mesh asset.
+    private static final class MeshNameCache {
+        private final long meshId;
+        private volatile String opaqueName;
+        private volatile ItemNameVariant[] variants=NO_NAME_VARIANTS;
+        MeshNameCache(long meshId){this.meshId=meshId;}
+        String name(MediumBoundary boundary,float visibility){
+            int visibilityBits=Float.floatToIntBits(visibility);
+            if(boundary==null&&visibilityBits==OPAQUE_VISIBILITY_BITS){
+                String cached=opaqueName;if(cached!=null)return cached;
+                synchronized(this){if(opaqueName==null)opaqueName=createName(meshId,null,visibility);return opaqueName;}
+            }
+            var names=variants;var cached=findName(names,boundary,visibilityBits);if(cached!=null)return cached;
+            if(names.length>=MAX_CACHED_MESH_NAME_VARIANTS)return createName(meshId,boundary,visibility);
+            synchronized(this){
+                names=variants;cached=findName(names,boundary,visibilityBits);if(cached!=null)return cached;
+                String created=createName(meshId,boundary,visibility);
+                if(names.length<MAX_CACHED_MESH_NAME_VARIANTS){
+                    var updated=Arrays.copyOf(names,names.length+1);
+                    updated[names.length]=new ItemNameVariant(boundary,visibilityBits,created);
+                    variants=updated;
+                }
+                return created;
+            }
+        }
+        private static String findName(ItemNameVariant[] names,MediumBoundary boundary,int visibilityBits){
+            for(var variant:names)if(variant.visibilityBits()==visibilityBits&&Objects.equals(variant.boundary(),boundary))return variant.name();
+            return null;
+        }
+        private static String createName(long meshId,MediumBoundary boundary,float visibility){
+            return "mesh"+meshId+suffix(boundary,visibility);
+        }
+    }
+    private static final class MeshMaterials {
+        private final MeshAsset mesh;
+        private final Set<Long> ids;
+        private final List<RtxptAttributeBatch.Group> groups;
+        private final MeshNameCache names;
+        MeshMaterials(MeshAsset mesh,Set<Long> ids,List<RtxptAttributeBatch.Group> groups){
+            this(mesh,ids,groups,new MeshNameCache(mesh.id()));
+        }
+        MeshMaterials(MeshAsset mesh,Set<Long> ids,List<RtxptAttributeBatch.Group> groups,MeshNameCache names){
+            this.mesh=mesh;this.ids=ids;this.groups=groups;this.names=names;
+        }
+        MeshAsset mesh(){return mesh;}
+        Set<Long> ids(){return ids;}
+        List<RtxptAttributeBatch.Group> groups(){return groups;}
+        String meshName(MediumBoundary boundary,float visibility){return names.name(boundary,visibility);}
+    }
     private final RtxptPersistentMap<MeshMaterials> meshMaterials;
     private final RtxptPersistentMap<RtxptPersistentMap<Boolean>> textureUsers,materialUsers,meshUsers;
     private final RtxptPersistentMap<Item> itemTable;
@@ -23,16 +78,17 @@ final class RtxptScene {
     Set<Long> materialIds(MeshAsset mesh){
         var cached=meshMaterials.get(mesh.id());if(cached!=null&&cached.mesh()==mesh)return cached.ids();
         if(cached!=null&&cached.mesh().triangleMaterialIds().equals(mesh.triangleMaterialIds())){
-            meshMaterials.put(mesh.id(),new MeshMaterials(mesh,cached.ids(),cached.groups()));return cached.ids();
+            meshMaterials.put(mesh.id(),new MeshMaterials(mesh,cached.ids(),cached.groups(),cached.names));return cached.ids();
         }
         var groups=RtxptAttributeBatch.groups(mesh);var ids=new LinkedHashSet<Long>();for(var group:groups)ids.add(group.material());
-        var result=Set.copyOf(ids);meshMaterials.put(mesh.id(),new MeshMaterials(mesh,result,groups));return result;
+        var result=Set.copyOf(ids);meshMaterials.put(mesh.id(),new MeshMaterials(mesh,result,groups,
+            cached==null?new MeshNameCache(mesh.id()):cached.names));return result;
     }
     List<RtxptAttributeBatch.Group> attributeGroups(MeshAsset mesh){materialIds(mesh);return meshMaterials.get(mesh.id()).groups();}
     private List<SceneLight> sortedLights;
     private List<Item> residentItems;
     private FramePrimitiveBatch cachedPrimitiveBatch;
-    private List<Item> cachedFrameItems;
+    private Items cachedFrameItems;
     private Object cachedResidentItems;
     private RtxptSceneTable<MeshAsset> cachedPrimitiveMeshes;
     void selectNativeLighting(){
@@ -43,7 +99,8 @@ final class RtxptScene {
         for(var instance:instances.values()){
             var old=itemTable.get(instance.id());
             if(old!=null&&old.visibility()!=1){
-                itemTable.put(instance.id(),new Item(old.name(),old.mesh(),old.transform(),old.boundary(),1));
+                itemTable.put(instance.id(),new Item(old.name(),old.mesh(),old.transform(),old.boundary(),1,
+                    meshName(old.mesh(),old.boundary(),1)));
                 itemStructure=new Object();
             }
         }
@@ -65,6 +122,8 @@ final class RtxptScene {
         sparseSources=new RtxptPersistentMap<>(src.sparseSources);
         itemTable=new RtxptPersistentMap<>(src.itemTable);itemStructure=src.itemStructure;
         geometryBytes=src.geometryBytes;textureBytes=src.textureBytes;
+        cachedPrimitiveBatch=src.cachedPrimitiveBatch;cachedFrameItems=src.cachedFrameItems;
+        cachedResidentItems=src.cachedResidentItems;cachedPrimitiveMeshes=src.cachedPrimitiveMeshes;
     }
     static <T> void remove(Map<Long,T> m,LongBuffer ids){while(ids.hasRemaining())m.remove(ids.get());}
     void retain(SceneTransaction tx) {
@@ -88,6 +147,7 @@ final class RtxptScene {
         meshMaterials.clear();textureUsers.clear();materialUsers.clear();meshUsers.clear();
         textures.clear();materials.clear();meshes.clear();instances.clear();lights.clear();sparseSources.clear();itemTable.clear();
         itemStructure=new Object();residentItems=null;geometryBytes=textureBytes=0;
+        cachedPrimitiveBatch=null;cachedFrameItems=null;cachedResidentItems=null;cachedPrimitiveMeshes=null;
     }
     private RetainChanges changes(SceneTransaction tx){
         var removals=tx.removals();var upserts=tx.upserts();
@@ -156,8 +216,10 @@ final class RtxptScene {
     private void updateResidentItems(Set<Long> changedInstances){
         for(long id:changedInstances){
             var instance=instances.get(id);var before=itemTable.get(id);
-            var after=instance==null?null:new Item("i"+id,instance.meshAssetId(),instance.transform(),instance.mediumBoundary().orElse(null),
-                nativeLighting?1:instance.surfaceVisibility());
+            var boundary=instance==null?null:instance.mediumBoundary().orElse(null);
+            float visibility=instance==null?1:nativeLighting?1:instance.surfaceVisibility();
+            var after=instance==null?null:new Item(before==null?"i"+id:before.name(),instance.meshAssetId(),instance.transform(),boundary,
+                visibility,meshName(instance.meshAssetId(),boundary,visibility));
             if(Objects.equals(before,after))continue;
             if(!sameStructure(before,after))itemStructure=new Object();
             if(after==null)itemTable.remove(id);else itemTable.put(id,after);
@@ -219,10 +281,34 @@ final class RtxptScene {
             this(name,mesh,transform,boundary,visibility,"mesh"+mesh+suffix(boundary,visibility));
         }
     }
-    private static final class Items extends AbstractList<Item> implements RandomAccess {
+    static final class Items extends AbstractList<Item> implements RandomAccess {
         final RtxptPersistentMap<Item> values;final Object structure;final List<Item> dynamic;
+        private volatile Long2ObjectOpenHashMap<ArrayList<Item>> transientByMesh;
         Items(RtxptPersistentMap<Item> source,Object structure){values=new RtxptPersistentMap<>(source);this.structure=structure;dynamic=List.of();}
-        Items(Items source,List<Item> dynamic){values=source.values;structure=source.structure;this.dynamic=List.copyOf(dynamic);}
+        // The caller owns this immutable tail. Resident scene edits can share it across frames.
+        private Items(Items source,List<Item> dynamic){values=source.values;structure=source.structure;this.dynamic=dynamic;}
+        int ensureTransientIndex(){
+            if(dynamic.isEmpty()||transientByMesh!=null)return 0;
+            synchronized(this){
+                if(transientByMesh!=null)return 0;
+                var index=new Long2ObjectOpenHashMap<ArrayList<Item>>();
+                for(var item:dynamic)index.computeIfAbsent(item.mesh(),id->new ArrayList<>(1)).add(item);
+                transientByMesh=index;
+                return dynamic.size();
+            }
+        }
+        // Buckets are populated before publication and only iterated by the delta builder.
+        Iterable<Item> indexedTransientUsers(long mesh){
+            var index=transientByMesh;
+            var users=index==null?null:index.get(mesh);
+            return users==null?List.of():users;
+        }
+        Item transientItem(String name){
+            // Snapshot names are generated from the ordinal in this tail.
+            if(name.length()<2||name.charAt(0)!='p')return null;
+            int index=Integer.parseInt(name,1,name.length(),10);
+            return index>=0&&index<dynamic.size()?dynamic.get(index):null;
+        }
         @Override public int size(){return values.size()+dynamic.size();}
         @Override public Item get(int index){Objects.checkIndex(index,size());return index<values.size()?values.valueAt(index):dynamic.get(index-values.size());}
         @Override public Iterator<Item> iterator(){var retained=values.values().iterator();var transientItems=dynamic.iterator();
@@ -230,17 +316,35 @@ final class RtxptScene {
     }
     List<Item> items(RenderFrameRequest f) {
         if(residentItems==null)residentItems=new Items(itemTable,itemStructure);
-        if(f.primitiveBatch().primitives().isEmpty())return residentItems;
-        if(cachedPrimitiveBatch==f.primitiveBatch()&&cachedResidentItems==residentItems
-                &&cachedPrimitiveMeshes!=null&&cachedPrimitiveMeshes.sameSnapshot(meshes))return cachedFrameItems;
-        var a=new ArrayList<Item>(f.primitiveBatch().primitives().size());
-        int k=0;for(var i:f.primitiveBatch().primitives()) {
-            validateInstance(i.meshAssetId(),i.transform(),i.mediumBoundary().orElse(null),i.castsShadow(),i.visibilityMask());
-            a.add(new Item("p"+k++,i.meshAssetId(),i.transform(),i.mediumBoundary().orElse(null),nativeLighting?1:i.surfaceVisibility()));
+        var primitives=f.primitiveBatch().primitives();
+        if(primitives.isEmpty()){
+            cachedPrimitiveBatch=null;cachedFrameItems=null;cachedResidentItems=null;cachedPrimitiveMeshes=null;
+            return residentItems;
+        }
+        boolean sameMeshes=cachedPrimitiveMeshes!=null&&cachedPrimitiveMeshes.sameSnapshot(meshes);
+        if(sameMeshes&&cachedPrimitiveBatch==f.primitiveBatch()){
+            if(cachedResidentItems!=residentItems){
+                cachedFrameItems=new Items((Items)residentItems,cachedFrameItems.dynamic);
+                cachedResidentItems=residentItems;
+            }
+            return cachedFrameItems;
+        }
+        var prior=cachedPrimitiveBatch==null?List.<PrimitiveInstance>of():cachedPrimitiveBatch.primitives();
+        Item[] rows=new Item[primitives.size()];
+        for(int slot=0;slot<rows.length;slot++){
+            var primitive=primitives.get(slot);
+            boolean samePrimitive=slot<prior.size()&&primitive==prior.get(slot);
+            if(samePrimitive&&sameMeshes){rows[slot]=cachedFrameItems.dynamic.get(slot);continue;}
+            var boundary=primitive.mediumBoundary().orElse(null);
+            long mesh=primitive.meshAssetId();
+            validateInstance(mesh,primitive.transform(),boundary,primitive.castsShadow(),primitive.visibilityMask());
+            if(samePrimitive){rows[slot]=cachedFrameItems.dynamic.get(slot);continue;}
+            float visibility=nativeLighting?1:primitive.surfaceVisibility();
+            rows[slot]=new Item(primitiveName(slot),mesh,primitive.transform(),boundary,visibility,meshName(mesh,boundary,visibility));
         }
         cachedPrimitiveBatch=f.primitiveBatch();cachedResidentItems=residentItems;
         cachedPrimitiveMeshes=new RtxptSceneTable<>(meshes);
-        return cachedFrameItems=new Items((Items)residentItems,a);
+        return cachedFrameItems=new Items((Items)residentItems,Collections.unmodifiableList(Arrays.asList(rows)));
     }
     static boolean sameStructure(List<Item> a,List<Item> b) {
         if(a==b)return true;
@@ -260,10 +364,30 @@ final class RtxptScene {
         long nodes=scene.itemTable.forEachChanged(old.itemTable,(id,value)->{
             if(value==null)removals.add("i"+id);else if(!value.equals(old.itemTable.get(id)))upserts.add(value);
         });
+        if(current instanceof Items next&&(previous instanceof Items||previous.isEmpty())){
+            var prior=previous instanceof Items snapshot?snapshot.dynamic:List.<Item>of();
+            int shared=Math.min(prior.size(),next.dynamic.size());
+            // These names encode the ordinal, so a change at the same ordinal is an upsert.
+            for(int i=0;i<shared;i++){
+                var item=next.dynamic.get(i);
+                if(!item.equals(prior.get(i)))upserts.add(item);
+            }
+            for(int i=shared;i<next.dynamic.size();i++)upserts.add(next.dynamic.get(i));
+            for(int i=shared;i<prior.size();i++)removals.add(prior.get(i).name());
+            return new ItemChanges(upserts,removals,nodes,(long)prior.size()+next.dynamic.size());
+        }
         var oldDynamic=new HashMap<String,Item>();long reads=0;
-        for(int index=old.instances.size();index<previous.size();index++){var item=previous.get(index);oldDynamic.put(item.name(),item);reads++;}
-        for(int index=scene.instances.size();index<current.size();index++){var item=current.get(index);if(!item.equals(oldDynamic.remove(item.name())))upserts.add(item);reads++;}
-        removals.addAll(oldDynamic.keySet());return new ItemChanges(upserts,removals,nodes,reads);
+        for(int i=old.instances.size();i<previous.size();i++){
+            var item=previous.get(i);
+            oldDynamic.put(item.name(),item);reads++;
+        }
+        for(int i=scene.instances.size();i<current.size();i++){
+            var item=current.get(i);
+            if(!item.equals(oldDynamic.remove(item.name())))upserts.add(item);
+            reads++;
+        }
+        removals.addAll(oldDynamic.keySet());
+        return new ItemChanges(upserts,removals,nodes,reads);
     }
     record Variant(long material,MediumBoundary boundary,float visibility,String name) {
         Variant(long material,MediumBoundary boundary,float visibility){
@@ -276,6 +400,17 @@ final class RtxptScene {
         var m=boundary.medium();var a=m.absorption();
         return value+"_b"+Integer.toHexString(Float.floatToIntBits(m.indexOfRefraction()))+"_"+boundary.priority()
             +"_"+Integer.toHexString(Float.floatToIntBits(a.red()))+"_"+Integer.toHexString(Float.floatToIntBits(a.green()))+"_"+Integer.toHexString(Float.floatToIntBits(a.blue()));
+    }
+    private String meshName(long meshId,MediumBoundary boundary,float visibility){
+        var cached=meshMaterials.get(meshId);
+        if(cached==null){var mesh=meshes.get(meshId);if(mesh==null)throw new IllegalStateException("Missing mesh "+meshId);materialIds(mesh);cached=meshMaterials.get(meshId);}
+        return cached.meshName(boundary,visibility);
+    }
+    static String primitiveName(int index){return index<PRIMITIVE_NAMES.length?PRIMITIVE_NAMES[index]:"p"+index;}
+    private static String[] primitiveNames(){
+        var names=new String[MAX_CACHED_PRIMITIVE_NAMES];
+        for(int index=0;index<names.length;index++)names[index]="p"+index;
+        return names;
     }
     static String meshName(Item i){return i.meshName();}
 }

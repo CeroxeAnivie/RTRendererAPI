@@ -1,6 +1,7 @@
 #pragma once
 #include "rtxpt_retained_light_tree.h"
 #include "rtxpt_sparse_regions.h"
+#include "rtxpt_sparse_region_scatter.h"
 #include "rtxpt_upload_ranges.h"
 #include <array>
 #include <cstring>
@@ -23,6 +24,7 @@ public:
     rtr::RetainedLightTree tree;
     std::vector<rtr::LightTreeNode> queryNodes;
     RtrSparseRegions regions;
+    RtrSparseRegionScatter regionScatter;
     double normalization=1;
     std::vector<uint32_t> dirtyRecords,dirtyNodes;
     bool full=true,headerDirty=true;
@@ -156,7 +158,7 @@ public:
         else{while(rc<records.size())rc*=2;while(nc<tree.nodes.size())nc*=2;while(gc<regions.packed.size())gc*=2;}
         nvrhi::BufferDesc d;d.structStride=sizeof(Record);d.byteSize=(size_t(rc)+1)*sizeof(Record);d.debugName="Rtr sparse sources";
         d.initialState=nvrhi::ResourceStates::ShaderResource;d.keepInitialState=true;auto sources=device->createBuffer(d);
-        d.structStride=64;d.byteSize=(size_t(nc)+gc)*64;d.debugName="Rtr sparse support index";auto nodes=device->createBuffer(d);
+        d.structStride=64;d.byteSize=(size_t(nc)+gc)*64;d.canHaveUAVs=true;d.debugName="Rtr sparse support index";auto nodes=device->createBuffer(d);
         if(!sources||!nodes)throw std::runtime_error("Could not allocate sparse lighting buffers");
         if(sourceBuffer){Retired old;old.sources=sourceBuffer;old.nodes=treeBuffer;old.graphics=device->createEventQuery();old.compute=device->createEventQuery();
             device->setEventQuery(old.graphics,nvrhi::CommandQueue::Graphics);device->setEventQuery(old.compute,nvrhi::CommandQueue::Compute);retired.push_back(std::move(old));}
@@ -175,7 +177,7 @@ public:
             WriteBounded(command,buffer,&data.at(first),count*sizeof(T),(offset+first)*sizeof(T));work[counter]+=count*sizeof(T);},
             CoalesceUploads()?rtr::UploadRanges::MergeGapBytes:0);
     }
-    void Upload(nvrhi::ICommandList* command){
+    void Upload(nvrhi::IDevice* device,nvrhi::ICommandList* command){
         if(!headerDirty)return;
         RtrDiagnostics::Scope evidence(RtrDiagnostics::SparseUpload,dirtyRecords.size(),regions.dirtyNodes.size(),1,0,0,0,
             full||regions.full?RtrDiagnostics::CapacityGrowth:RtrDiagnostics::PoolHit,
@@ -194,7 +196,9 @@ public:
         UploadSpans(command,sourceBuffer,records,dirtyRecords,1,5);UploadSpans(command,treeBuffer,queryNodes,dirtyNodes,0,6);
         if(!regions.packed.empty()){
             if(full||regions.full){const auto bytes=regions.packed.size()*64;WriteBounded(command,treeBuffer,regions.packed.data(),bytes,size_t(nodeCapacity)*64);work[6]+=bytes;regions.work[8]+=bytes;}
-            else{
+            else if(CoalesceUploads()&&regionScatter.Record(device,command,treeBuffer,nodeCapacity,regions)){
+                const auto bytes=regions.dirtyNodes.size()*68;work[6]+=bytes;regions.work[8]+=bytes;
+            }else{
                 rtr::UploadRanges::ForEachRegional(regions.dirtyNodes,regions.packed.size(),[&](size_t first,size_t count){
                     const auto bytes=count*64;WriteBounded(command,treeBuffer,&regions.packed[first],bytes,(size_t(nodeCapacity)+first)*64);work[6]+=bytes;regions.work[8]+=bytes;},
                     CoalesceUploads());

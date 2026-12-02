@@ -44,6 +44,7 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
     private boolean lightingAttributeReset=true;
     private final Map<Long,NativeLightingPublication.Instance> lightingInstances=new HashMap<>();
     private final Map<Long,float[]> lightingBaselines=new HashMap<>();
+    private final RtxptLightingAttributeRows lightingRows=new RtxptLightingAttributeRows();
     private final Set<Long> pendingLightingInstances=new HashSet<>(),pendingLightingBaselines=new HashSet<>(),pendingLightingColors=new HashSet<>();
     private List<RtxptScene.Item> pendingGeometryVariants=List.of();
     private boolean geometryReceiversPacked;
@@ -61,11 +62,11 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
     RtxptRenderer(RendererConfig config,boolean externalPresentation){this(config,externalPresentation,false);}
     RtxptRenderer(RendererConfig config,boolean externalPresentation,boolean officialOnly){this(config,externalPresentation,officialOnly,null);}
     RtxptRenderer(RendererConfig config,boolean externalPresentation,boolean officialOnly,Path runtimeCacheRoot){
+        if(officialOnly)RtxptOptions.requireOfficial(config);
         this.externalPresentation=externalPresentation;
         this.officialOnly=officialOnly;
         this.runtimeCacheRoot=RtxptRuntimeBundle.cacheRoot(runtimeCacheRoot);
         runtimeBin=RtxptRuntime.binDirectory(this.runtimeCacheRoot);
-        if(officialOnly)RtxptOptions.requireOfficial(config);
         resources=config.resources();
         featureProfile=RtxptOptions.profile(config);
         options=RtxptOptions.resolve(featureProfile);
@@ -125,12 +126,18 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
         ready();Objects.requireNonNull(frame);
         if(handle!=0&&nativeLightingPlan!=null&&!RtxptNative.nativeLightingCanPublish(handle))
             return new FrameSubmissionDeferred(SubmissionDeferralReason.FRAME_RING_FULL,"Return lighting leases before submitting another frame");
-        return new FrameSubmitted(submit(frame,true));
+        return new FrameSubmitted(submit(frame,true,null));
+    }
+    @Override public FrameSubmissionAttempt trySubmitLighting(RenderFrameRequest frame,java.util.function.Consumer<LightingFrameLease> output){
+        nativeLightingPlan();Objects.requireNonNull(frame);Objects.requireNonNull(output);
+        if(handle!=0&&!RtxptNative.nativeLightingCanPublish(handle))
+            return new FrameSubmissionDeferred(SubmissionDeferralReason.FRAME_RING_FULL,"Return lighting leases before submitting another frame");
+        return new FrameSubmitted(submit(frame,true,output));
     }
     @Override public FrameSubmissionResult submit(RenderFrameRequest frame){
-        return submit(frame,false);
+        return submit(frame,false,null);
     }
-    private FrameSubmissionResult submit(RenderFrameRequest frame,boolean admitted){
+    private FrameSubmissionResult submit(RenderFrameRequest frame,boolean admitted,java.util.function.Consumer<LightingFrameLease> output){
         ready();Objects.requireNonNull(frame);long begin=recorder.clock();
         RtxptInputContract.validateFrame(frame,nativeLightingPlan!=null);
         if(frame.sequence()<=submitted||frame.minimumSceneRevision()>revision)throw new IllegalArgumentException("Frame sequence or resident revision mismatch");
@@ -159,6 +166,23 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
         int nativeHeight=nativeLightingPlan==null?frame.height():nativeLightingPlan.height();
         boolean reset=fullReset,first=handle==0,extentChanged=width!=nativeWidth||height!=nativeHeight;
         RtxptMemoryResources.PacketPool.Borrow resourceBorrow=null;
+        boolean reserved=false;
+        // Offer before queuing any changes for this frame. A rejected reservation can then be retried.
+        if(output!=null&&!first&&!extentChanged&&!reset&&lightingReconstruction==NativeLightingReconstruction.NONE){
+            var plan=nativeLightingPlan;
+            var packet=RtxptNative.reserveLightingOutput(handle,frame.sequence(),revision,lightingAttributeGeneration,
+                    frame.clock().timeNanos(),frame.clock().deltaNanos(),plan.width(),plan.height(),plan.signalMask(),
+                    plan.encoding().ordinal(),plan.style().maximumGi(),plan.diffuseOutput()==NativeLightingPlan.DiffuseOutput.MATERIAL_INDEPENDENT);
+            if(packet.length!=0){
+                try{RtxptLightingFrameLease.fromNative(handle,packet).offerTo(output);}
+                catch(RuntimeException|Error failure){
+                    try{RtxptNative.abortLightingOutput(handle,frame.sequence());}catch(RuntimeException|Error cleanup){failure.addSuppressed(cleanup);}
+                    throw failure;
+                }
+                reserved=true;
+            }
+        }
+        FrameSubmissionResult result;
         try{
             if(first){
                 sessionRequiresStreamline=nativeLightingPlan==null||lightingReconstruction==NativeLightingReconstruction.DLSS_RR;
@@ -196,6 +220,8 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
                     RtxptNative.nativeLightingContainment(handle,parameters,volumes);
                 }
             }
+            // Clear previous lighting attributes before importing any new receiver data.
+            if(nativeLightingPlan!=null&&lightingAttributeReset)RtxptNative.nativeLightingClearAttributes(handle);
             var before=reset?new RtxptScene():residentScene;
             RtxptDelta.Prepared pendingMeshImport=null;
             var items=nativeScene==null?scene.items(frame):List.<RtxptScene.Item>of();
@@ -203,7 +229,7 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
             if(resourcesChanged){
                 begin=recorder.clock();
                 if(reset){memoryTextures.clear();memoryMaterialVariants.clear();memoryMeshVariants.clear();}
-                geometryReceiversPacked=nativeLightingPlan!=null&&!lightingAttributeReset;
+                geometryReceiversPacked=nativeLightingPlan!=null;
                 resourcePackets.meshTransfers(geometryReceiversPacked);
                 var delta=RtxptDelta.prepare(before,scene,reset?List.of():previous,items,memoryTextures,memoryMaterialVariants,memoryMeshVariants,resourcePackets,
                         geometryReceiversPacked?lightingBaselines:null);
@@ -265,13 +291,20 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
             else if(resourcesChanged)reasons.add(HistoryInvalidationReason.SCENE_CONTENT_CHANGED);
             if(extentChanged)reasons.add(HistoryInvalidationReason.OUTPUT_EXTENT_CHANGED);
             for(var reason:frame.temporalHistoryResets())reasons.add(HistoryInvalidationReason.valueOf(reason.name()));
-            return FrameSubmissionResult.accepted(submitted,revision,reasons);
+            result=FrameSubmissionResult.accepted(submitted,revision,reasons);
         }catch(RuntimeException|Error failure){
+            if(reserved)try{RtxptNative.abortLightingOutput(handle,frame.sequence());}catch(RuntimeException|Error cleanup){failure.addSuppressed(cleanup);}
             if(resourceBorrow!=null){RtxptNative.waitResources(handle);resourceBorrow.close();}
             resourcePackets.releaseMeshTransfer();
             try{close();}catch(RuntimeException|Error cleanup){failure.addSuppressed(cleanup);}
             throw failure;
         }
+        if(output!=null&&!reserved){
+            var packet=RtxptNative.nativeLightingFrame(handle);
+            if(packet.length==0)throw new IllegalStateException("Submitted lighting frame has no output");
+            RtxptLightingFrameLease.fromNative(handle,packet).offerTo(output);
+        }
+        return result;
     }
     private void publishLights(RtxptScene before,EnvironmentState nextEnvironment,boolean reset){
         boolean nativeLighting=nativeLightingPlan!=null;
@@ -362,56 +395,60 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
         appliedLightingPlan=nativeLightingPlan;
         RtxptNative.nativeLightingClock(handle,frame.clock().timeNanos(),frame.clock().deltaNanos());
         boolean reset=lightingAttributeReset;
-        if(reset)RtxptNative.nativeLightingClearAttributes(handle);
-        var variants=new LinkedHashMap<String,RtxptScene.Item>();
-        if(reset)for(var item:items)variants.putIfAbsent(RtxptScene.meshName(item),item);
-        else {
-            if(!geometryReceiversPacked)for(var item:pendingGeometryVariants)variants.putIfAbsent(RtxptScene.meshName(item),item);
-            var meshIds=new HashSet<>(pendingLightingBaselines);meshIds.addAll(pendingLightingColors);
-            for(long mesh:meshIds)for(long id:scene.instancesUsingMesh(mesh)){
-                var item=scene.item(id);variants.putIfAbsent(RtxptScene.meshName(item),item);
+        boolean geometryInputsChanged=reset||!pendingGeometryVariants.isEmpty()||!pendingLightingBaselines.isEmpty()||!pendingLightingColors.isEmpty();
+        if(geometryInputsChanged){
+            var variants=new LinkedHashMap<String,RtxptScene.Item>();
+            if(reset)for(var item:items)variants.putIfAbsent(RtxptScene.meshName(item),item);
+            else {
+                if(!geometryReceiversPacked)for(var item:pendingGeometryVariants)variants.putIfAbsent(RtxptScene.meshName(item),item);
+                var meshIds=new HashSet<>(pendingLightingBaselines);meshIds.addAll(pendingLightingColors);
+                for(long mesh:meshIds)for(long id:scene.instancesUsingMesh(mesh)){
+                    var item=scene.item(id);variants.putIfAbsent(RtxptScene.meshName(item),item);
+                }
+                if(!meshIds.isEmpty())for(int index=scene.instances.size();index<items.size();index++){
+                    var item=items.get(index);if(meshIds.contains(item.mesh()))variants.putIfAbsent(RtxptScene.meshName(item),item);
+                }
             }
-            if(!meshIds.isEmpty())for(int index=scene.instances.size();index<items.size();index++){
-                var item=items.get(index);if(meshIds.contains(item.mesh()))variants.putIfAbsent(RtxptScene.meshName(item),item);
+            var geometryNames=new HashSet<String>();for(var item:pendingGeometryVariants)geometryNames.add(RtxptScene.meshName(item));
+            var batch=new ArrayList<RtxptAttributeBatch.Entry>();
+            for(var item:variants.values()){
+                String name=RtxptScene.meshName(item);
+                if(geometryReceiversPacked&&geometryNames.contains(name))continue;
+                boolean baseline=reset||geometryNames.contains(name)||pendingLightingBaselines.contains(item.mesh());
+                boolean color=reset||geometryNames.contains(name)||pendingLightingColors.contains(item.mesh());
+                var mesh=scene.meshes.get(item.mesh());
+                batch.add(RtxptAttributeBatch.canonical(name+":0",mesh,lightingBaselines.get(item.mesh()),baseline,color));
             }
+            RtxptAttributeBatch.submit(handle,revision,batch);
         }
-        var geometryNames=new HashSet<String>();for(var item:pendingGeometryVariants)geometryNames.add(RtxptScene.meshName(item));
-        var batch=new ArrayList<RtxptAttributeBatch.Entry>();
-        for(var item:variants.values()){
-            String name=RtxptScene.meshName(item);
-            if(geometryReceiversPacked&&geometryNames.contains(name))continue;
-            boolean baseline=reset||geometryNames.contains(name)||pendingLightingBaselines.contains(item.mesh());
-            boolean color=reset||geometryNames.contains(name)||pendingLightingColors.contains(item.mesh());
-            var mesh=scene.meshes.get(item.mesh());
-            batch.add(RtxptAttributeBatch.canonical(name+":0",mesh,lightingBaselines.get(item.mesh()),baseline,color));
-        }
-        RtxptAttributeBatch.submit(handle,revision,batch);
         pendingGeometryVariants=List.of();geometryReceiversPacked=false;
         applicationData.flushPatches(lightingAttributeGeneration,(generation,offset,bytes)->RtxptNative.nativeLightingApplicationPatch(handle,generation,offset,bytes));
         var primitiveBatch=frame.primitiveBatch();
         for(long mesh:pendingLightingBaselines)pendingLightingInstances.addAll(scene.instancesUsingMesh(mesh));
-        var primitiveRoleChanges=new ArrayList<Integer>();
-        if(reset||primitiveBatch!=appliedLightingPrimitives||!pendingLightingBaselines.isEmpty())for(int i=0;i<primitiveBatch.size();i++){
-            if(reset||i>=appliedLightingPrimitives.size()||pendingLightingBaselines.contains(primitiveBatch.primitives().get(i).meshAssetId())
-                    ||!RtxptLightingRoles.same(primitiveBatch.primitives().get(i),appliedLightingPrimitives.primitives().get(i)))
-                primitiveRoleChanges.add(i);
-        }
+        boolean primitiveRolesChanged=reset||primitiveBatch!=appliedLightingPrimitives||!pendingLightingBaselines.isEmpty();
         if(reset||appliedLightingAttributeGeneration!=lightingAttributeGeneration||!pendingLightingInstances.isEmpty()
-                ||!primitiveRoleChanges.isEmpty()){
+                ||primitiveRolesChanged){
             var instanceIds=reset?scene.instances.keySet():pendingLightingInstances;
-            var names=new ArrayList<String>();float[] packed=new float[Math.multiplyExact(instanceIds.size()+primitiveRoleChanges.size(),24)];int offset=0;
-            for(long id:instanceIds){var instance=scene.instances.get(id);if(instance==null)continue;
-                var value=lightingInstances.get(id);if(value==null)value=RtxptLightingRoles.defaults(id,instance.packedLight(),instance.surfaceVisibility(),
-                    scene.meshes.get(instance.meshAssetId()),lightingBaselines.containsKey(instance.meshAssetId()));
-                names.add("i"+id);RtxptLightingRoles.pack(packed,offset,value,instance.visibilityMask(),instance.castsShadow());packed[offset+20]=instance.surfaceVisibility();offset+=24;}
-            for(int i:primitiveRoleChanges){
-                var primitive=primitiveBatch.primitives().get(i);
-                names.add("p"+i);var value=RtxptLightingRoles.defaults(i,primitive.packedLight(),primitive.surfaceVisibility(),
-                    scene.meshes.get(primitive.meshAssetId()),lightingBaselines.containsKey(primitive.meshAssetId()));
-                RtxptLightingRoles.pack(packed,offset,value,primitive.visibilityMask(),primitive.castsShadow());
-                RtxptLightingRoles.packHistory(packed,offset,primitive);packed[offset+20]=primitive.surfaceVisibility();offset+=24;
+            try{
+                for(long id:instanceIds){
+                    var instance=scene.instances.get(id);
+                    if(instance==null)continue;
+                    long mesh=instance.meshAssetId();
+                    lightingRows.add(scene.item(id).name(),lightingInstances.get(id),instance.packedLight(),instance.surfaceVisibility(),
+                            scene.meshes.get(mesh),lightingBaselines.containsKey(mesh),instance.visibilityMask(),instance.castsShadow(),null);
+                }
+                if(primitiveRolesChanged)for(int i=0;i<primitiveBatch.size();i++){
+                    var primitive=primitiveBatch.primitives().get(i);
+                    long mesh=primitive.meshAssetId();
+                    if(!reset&&i<appliedLightingPrimitives.size()&&!pendingLightingBaselines.contains(mesh)
+                            &&RtxptLightingRoles.same(primitive,appliedLightingPrimitives.primitives().get(i)))continue;
+                    lightingRows.add(RtxptScene.primitiveName(i),null,primitive.packedLight(),primitive.surfaceVisibility(),
+                            scene.meshes.get(mesh),lightingBaselines.containsKey(mesh),primitive.visibilityMask(),primitive.castsShadow(),primitive);
+                }
+                lightingRows.publish(handle,lightingAttributeGeneration,pendingBaselineLookup,applicationData.fullPublication());
+            }finally{
+                lightingRows.clear();
             }
-            RtxptNative.nativeLightingAttributes(handle,lightingAttributeGeneration,names.toArray(String[]::new),offset==packed.length?packed:Arrays.copyOf(packed,offset),pendingBaselineLookup,applicationData.fullPublication());
             appliedLightingAttributeGeneration=lightingAttributeGeneration;
             applicationData.publicationApplied();
         }
@@ -423,7 +460,7 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
     }
 
     @Override public Execution nativeLightingExecution(){ready();var n=handle==0?new long[8]:RtxptNative.nativeLightingTelemetry(handle);return new Execution(n[0]!=0,(int)n[1],(int)n[2],(int)n[3],n[4],n[5],n[6],n[7]);}
-    @Override public Optional<LightingFrameLease> acquireLightingFrame(){ready();nativeLightingPlan();if(handle==0)return Optional.empty();var packet=RtxptNative.nativeLightingFrame(handle);return packet.length==0?Optional.empty():Optional.of(new RtxptLightingFrameLease(handle,packet));}
+    @Override public Optional<LightingFrameLease> acquireLightingFrame(){ready();nativeLightingPlan();if(handle==0)return Optional.empty();var packet=RtxptNative.nativeLightingFrame(handle);return packet.length==0?Optional.empty():Optional.of(RtxptLightingFrameLease.fromNative(handle,packet));}
     @Override public void lightingReconstruction(NativeLightingReconstruction value){
         ready();Objects.requireNonNull(value);
         validateDiffuseReconstruction(nativeLightingPlan,value);

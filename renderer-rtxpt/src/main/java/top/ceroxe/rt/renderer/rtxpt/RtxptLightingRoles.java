@@ -6,9 +6,11 @@ import top.ceroxe.rt.renderer.api.*;
 final class RtxptLightingRoles {
     static final int LEGACY_TRAVERSAL=7;
     static final int TRAVERSAL=LEGACY_TRAVERSAL|NativeLightingPublication.Instance.DIELECTRIC_BOUNDARY;
+    private static final int DEFAULT_ROLES=23;
     private RtxptLightingRoles() { }
     static int restrict(int requested,int mask,boolean castsShadow) {
         if(mask!=255&&(mask&~TRAVERSAL)!=0)throw new IllegalArgumentException("Unsupported native lighting ray mask");
+        if(mask==0)return 0;
         int allowed=mask==255?TRAVERSAL:mask;
         if(!castsShadow)allowed&=~2;
         return requested&(allowed|~TRAVERSAL);
@@ -18,10 +20,15 @@ final class RtxptLightingRoles {
             &&a.surfaceVisibility()==b.surfaceVisibility()&&a.meshAssetId()==b.meshAssetId()&&a.packedLight()==b.packedLight()
             &&a.previousTransform().equals(b.previousTransform());
     }
-    static NativeLightingPublication.Instance defaults(long id,int packedLight,float visibility,MeshAsset mesh,boolean explicitBaseline) {
-        if(explicitBaseline||mesh.lightmapCoordinates().hasRemaining())
-            return new NativeLightingPublication.Instance(id,23,visibility,0,1,1,0,0);
-        return new NativeLightingPublication.Instance(id,23,visibility,0,0,0,(packedLight&0xffff)/240f,(packedLight>>>16)/240f);
+    static void packDefaults(float[] packed,int offset,int packedLight,float visibility,MeshAsset mesh,boolean explicitBaseline,
+            int mask,boolean shadow) {
+        boolean vertexBaseline=explicitBaseline||mesh.lightmapCoordinates().hasRemaining();
+        packed[offset]=restrict(DEFAULT_ROLES,mask,shadow);
+        packed[offset+1]=visibility;
+        packed[offset+4]=vertexBaseline?1:0;
+        packed[offset+5]=packed[offset+4];
+        packed[offset+6]=vertexBaseline?0:(packedLight&0xffff)/240f;
+        packed[offset+7]=vertexBaseline?0:(packedLight>>>16)/240f;
     }
     static void pack(float[] packed,int offset,NativeLightingPublication.Instance value,int mask,boolean shadow) {
         packed[offset]=restrict(value.roles(),mask,shadow);packed[offset+1]=value.visibility();packed[offset+2]=value.fog();
@@ -31,6 +38,6 @@ final class RtxptLightingRoles {
     }
     static void packHistory(float[] packed,int offset,PrimitiveInstance primitive) {
         packed[offset+3]=3; // Dynamic coverage, with an authoritative previous object-to-world transform.
-        primitive.previousTransform().elements().get(packed,offset+8,12);
+        primitive.previousTransform().copyTo(packed,offset+8);
     }
 }

@@ -59,6 +59,8 @@ public final class RtxptMaterialMutationNativeSelfTest {
             // Retained material/texture updates preserve the existing corner policy cache.
             // These cases must reach fresh pixels without rebuilding policy metadata.
             List<Mutation> mutations=List.of(
+                    // At normal incidence a 1.5 dielectric transmits 1 - ((1.5-1)/(1.5+1))^2.
+                    change("dielectric-interface",initial.toBuilder().indexOfRefraction(1.5f).build(),new float[]{.96f,.96f,.96f},0,0),
                     change("scalar-red",red,new float[]{1,0,0},0,0),
                     change("scalar-green",material(0xff00ff00,WHITE_TEXTURE,1),new float[]{0,1,0},0,0),
                     change("scalar-white-restored",initial,new float[]{1,1,1},0,0),
@@ -117,7 +119,7 @@ public final class RtxptMaterialMutationNativeSelfTest {
                     "Material mutation unexpectedly executed full beauty");
         }
         Files.write(output.resolve("material-mutation.csv"),rows,StandardCharsets.UTF_8);
-        System.out.println("MATERIAL_MUTATION_NATIVE PASS freshFrames=20 scalarColor=true textureId=true pixelContent=true"
+        System.out.println("MATERIAL_MUTATION_NATIVE PASS freshFrames="+rows.size()+" scalarColor=true textureId=true pixelContent=true"
                 +" transmission=true opacity=true globalMaterialRegistration=0 sceneFullRefresh=0 unchangedBlas=true"
                 +" materialDependencyScope=true noUnrelatedPolicyReads=true roughnessGpuVerified=false emissionGpuVerified=false");
     }
@@ -145,7 +147,8 @@ public final class RtxptMaterialMutationNativeSelfTest {
         // true domain changes may legitimately require conservative rebuilding.
         return MaterialAsset.builder(MATERIAL).blendMode(MaterialAsset.BlendMode.TRANSLUCENT)
                 .baseColorRgba8(rgba).baseColorTextureId(texture).transmission(transmission)
-                .roughness(.4f).doubleSided(true).build();
+                // Match the exterior index to isolate color, opacity and scalar transmission.
+                .indexOfRefraction(1).roughness(.4f).doubleSided(true).build();
     }
     private static TextureAsset texture(long id,int red,int green,int blue) {
         return texture(id,red,green,blue,TextureAsset.Filter.NEAREST);

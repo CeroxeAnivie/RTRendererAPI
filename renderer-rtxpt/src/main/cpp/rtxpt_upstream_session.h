@@ -105,7 +105,7 @@ public:
     // The Java submit lane has one owner. This call waits for the exact batch,
     // including asynchronous original scene/shader loading, rather than returning
     // a cached previous frame under the new request's identity.
-    bool Frame(Completed completed = {},Action prepare = {}) {
+    bool Frame(Completed completed = {},Action prepare = {},uint64_t sequence=UINT64_MAX,uint64_t revision=UINT64_MAX) {
         const auto waitBegin = std::chrono::steady_clock::now();
         std::unique_lock lock(m_mutex);
         Check();
@@ -113,6 +113,9 @@ public:
         if(prepare)m_pending.push_back(std::move(prepare));
         m_requestActions.swap(m_pending);
         m_afterRender = std::move(completed);
+        m_frameRequestBegin=RtrDiagnostics::level.load(std::memory_order_relaxed)?RtrDiagnostics::Now():0;
+        m_frameSequence=sequence==UINT64_MAX?RtrDiagnostics::frame.load(std::memory_order_relaxed):sequence;
+        m_frameRevision=revision==UINT64_MAX?RtrDiagnostics::revision.load(std::memory_order_relaxed):revision;
         const auto request = ++m_requested;
         m_condition.notify_all();
         m_condition.wait(lock, [this, request] { return m_completed >= request || m_stopped; });
@@ -244,6 +247,8 @@ private:
             bool actionsApplied = false;
             std::vector<Action> actions, prefix;
             std::chrono::steady_clock::time_point renderBegin;
+            uint64_t frameRequestBegin=0,frameOwnerBegin=0,frameOwnerCpuBegin=UINT64_MAX;
+            uint64_t frameSequence=0,frameRevision=0;
             application.ObserveFrames([&](auto& manager, auto) {
                 {
                     std::lock_guard lock(m_mutex);
@@ -296,6 +301,13 @@ private:
                         active = true;
                         actionsApplied = false;
                         renderBegin = std::chrono::steady_clock::now();
+                        frameRequestBegin=m_frameRequestBegin;
+                        frameSequence=m_frameSequence;
+                        frameRevision=m_frameRevision;
+                        if(frameRequestBegin){
+                            frameOwnerBegin=RtrDiagnostics::Now();
+                            frameOwnerCpuBegin=RtrDiagnostics::ThreadCpuNow();
+                        }
                         break;
                     }
                     // Only the owner thread polls GLFW. Waiting for a host request
@@ -306,6 +318,8 @@ private:
                     lock.unlock();
                     glfwPollEvents();
                 }
+                if(frameRequestBegin)RtrDiagnostics::RecordInterval(RtrDiagnostics::FrameOwnerDispatch,
+                    frameSequence,frameRevision,frameRequestBegin,frameOwnerBegin,0,UINT64_MAX);
                 manager.RenderNextFrameWhileUnfocused();
                 RtrGpuProfile::Configure(manager.GetDevice(),RtrDiagnostics::level.load(std::memory_order_relaxed),true);
                 // SceneLoaded sets the sample's async flag, which its next
@@ -326,15 +340,25 @@ private:
                     application.Renderer().HasAsyncLoadingInProgress()) {RtrGpuProfile::FrameBoundary();return;}
                 if (m_afterRender) m_afterRender(application);
                 RtrGpuProfile::FrameBoundary();
-                std::lock_guard lock(m_mutex);
-                ++m_statistics.requests;
-                m_statistics.renderedNanoseconds += Nanoseconds(renderBegin);
-                m_statistics.vsyncEnabled = application.DeviceManager().IsVsyncEnabled();
-                m_afterRender = {};
-                m_completed = m_requested;
-                m_canStartResources = true;
-                active = false;
-                m_condition.notify_all();
+                if(frameRequestBegin){
+                    const auto ownerEnd=RtrDiagnostics::Now();
+                    const auto ownerCpuEnd=RtrDiagnostics::ThreadCpuNow();
+                    const auto ownerCpu=frameOwnerCpuBegin!=UINT64_MAX&&ownerCpuEnd>=frameOwnerCpuBegin
+                        ?ownerCpuEnd-frameOwnerCpuBegin:UINT64_MAX;
+                    RtrDiagnostics::RecordInterval(RtrDiagnostics::FrameOwnerExecute,frameSequence,frameRevision,
+                        frameOwnerBegin,ownerEnd,RtrDiagnostics::ThreadIdentity(),ownerCpu);
+                }
+                {
+                    std::lock_guard lock(m_mutex);
+                    ++m_statistics.requests;
+                    m_statistics.renderedNanoseconds += Nanoseconds(renderBegin);
+                    m_statistics.vsyncEnabled = application.DeviceManager().IsVsyncEnabled();
+                    m_afterRender = {};
+                    m_completed = m_requested;
+                    m_canStartResources = true;
+                    active = false;
+                    m_condition.notify_all();
+                }
             });
             {
                 std::lock_guard lock(m_mutex);
@@ -376,6 +400,7 @@ private:
     std::exception_ptr m_failure;
     const std::exception_ptr m_closedFailure = std::make_exception_ptr(ClosedError());
     uint64_t m_requested = 0, m_completed = 0;
+    uint64_t m_frameRequestBegin=0,m_frameSequence=0,m_frameRevision=0;
     bool m_initialized = false, m_stop = false, m_stopped = false;
 };
 

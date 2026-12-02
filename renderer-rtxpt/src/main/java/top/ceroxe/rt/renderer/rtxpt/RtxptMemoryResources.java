@@ -99,7 +99,7 @@ final class RtxptMemoryResources {
         }
     }
     private record MaterialTransfer(byte[] name,RtxptScene.Variant variant,MaterialAsset material) { }
-    private record NodeTransfer(byte[] name,byte[] mesh,FloatBuffer transform) { }
+    private record NodeTransfer(byte[] name,byte[] mesh,AffineTransform transform) { }
     private record GroupTransfer(byte[] material,RtxptAttributeBatch.Group triangles) { }
     private record Geometry(byte[] name,MeshAsset data,
                             List<GroupTransfer> groups,byte[] inheritedFrom,float[] baseline) { }
@@ -162,12 +162,12 @@ final class RtxptMemoryResources {
         var transfers=new ArrayList<TextureTransfer>(textures.size());
         for(var texture:textures.values())transfers.add(TextureTransfer.prepare(texture,resident.get(texture.id())));
         // Sizing and writing use one immutable transport view. Native names,
-        // UTF-8 bytes and read-only transform views are prepared once, rather
+        // UTF-8 bytes and immutable transforms are prepared once, rather
         // than reconstructed while walking the same packet a second time.
         var materialTransfers=new ArrayList<MaterialTransfer>(materials.size());
         for(var variant:materials)materialTransfers.add(new MaterialTransfer(name(variant.name()),variant,scene.materials.get(variant.material())));
         var nodeTransfers=new ArrayList<NodeTransfer>(nodes.size());
-        for(var node:nodes)nodeTransfers.add(new NodeTransfer(name(node.name()),name(RtxptScene.meshName(node)),node.transform().elements()));
+        for(var node:nodes)nodeTransfers.add(new NodeTransfer(name(node.name()),name(RtxptScene.meshName(node)),node.transform()));
         var byStorage=new HashMap<Channels,InputSource>();
         var byName=new HashMap<String,InputSource>();
         var byPose=new HashMap<AffineTransform,InputSource>();
@@ -274,7 +274,7 @@ final class RtxptMemoryResources {
                 if(w.data==null)w.offset+=(long)group.triangles().triangleCount()*4;
                 else for(int i=0;i<group.triangles().triangleCount();i++)w.i(group.triangles().triangle(i));}}
         w.i(removals.size());for(var name:removals)w.s(name);
-        w.i(nodes.size());for(var node:nodes){w.s(node.name());w.s(node.mesh());w.floats(node.transform());}
+        w.i(nodes.size());for(var node:nodes){w.s(node.name());w.s(node.mesh());w.affine(node.transform());}
         w.i(coverage.size());for(var name:coverage)w.s(name);
         w.i(removedTextures.size());for(long id:removedTextures)w.l(id);
         w.i(removedMaterials.size());for(var name:removedMaterials)w.s(name);
@@ -294,6 +294,13 @@ final class RtxptMemoryResources {
         void s(byte[] bytes){i(bytes.length);offset+=bytes.length;if(data!=null)data.put(bytes);}
         void bytes(ByteBuffer value){i(value.remaining());offset+=value.remaining();if(data!=null)data.put(value);}
         void floats(FloatBuffer value){i(value.remaining());offset+=(long)value.remaining()*4;if(data!=null){int bytes=value.remaining()*4;data.asFloatBuffer().put(value);data.position(data.position()+bytes);}}
+        void affine(AffineTransform transform) {
+            i(12);
+            if(data==null){offset+=12L*Float.BYTES;return;}
+            f(transform.element(0));f(transform.element(1));f(transform.element(2));f(transform.element(3));
+            f(transform.element(4));f(transform.element(5));f(transform.element(6));f(transform.element(7));
+            f(transform.element(8));f(transform.element(9));f(transform.element(10));f(transform.element(11));
+        }
         void ints(IntBuffer value){i(value.remaining());offset+=(long)value.remaining()*4;if(data!=null){int bytes=value.remaining()*4;data.asIntBuffer().put(value);data.position(data.position()+bytes);}}
         void geometry(MeshAsset mesh){
             var positions=mesh.positions();var normals=mesh.normals();var tangents=mesh.tangents();

@@ -549,11 +549,15 @@ public:
                 lighting.textureSamplers[policy]=GetDevice()->createSampler(desc);
             }
         }
-        sparse.Ensure(GetDevice());
-        lighting.Prepare(GetDevice(), *m_adapterShaders, m_bindlessLayout, &sparse, uint32_t(analytic.records.size()));
-        analytic.Upload(GetDevice(),commands);
+        {
+            RtrDiagnostics::Scope prepare(RtrDiagnostics::LightingPrepare,1,0,2);
+            sparse.Ensure(GetDevice());
+            if(sparse.regions.buckets)sparse.regionScatter.Prepare(GetDevice(),*m_adapterShaders);
+            lighting.Prepare(GetDevice(), *m_adapterShaders, m_bindlessLayout, &sparse, uint32_t(analytic.records.size()));
+            analytic.Upload(GetDevice(),commands);
+        }
         if (!m_scene || m_scene->GetSceneGraph()->GetMeshInstances().empty()) {
-            lighting.retainedSignals=false;
+            lighting.ResetDirectionalBounds();
             if (lighting.direct) commands->clearTextureFloat(lighting.direct, nvrhi::AllSubresources, nvrhi::Color(1,1,1,0));
             if (lighting.indirect) commands->clearTextureFloat(lighting.indirect, nvrhi::AllSubresources, nvrhi::Color(0));
             if (lighting.directionalSpecular) commands->clearTextureFloat(lighting.directionalSpecular, nvrhi::AllSubresources, nvrhi::Color(0));
@@ -571,7 +575,7 @@ public:
             ++lighting.executedFrames;
         } else {
             const auto& rows=LightingRowChanges();
-            lighting.Dispatch(GetDevice(), commands, m_scene, rows, m_topLevelAS, sparse,
+            lighting.Dispatch(GetDevice(), commands, m_scene, rows, m_managedScene, m_topLevelAS, sparse,
                 m_CommonPasses->m_LinearWrapSampler, analytic.buffer, uint32_t(analytic.records.size()),
                 analytic.tree.root==rtr::RetainedLightTree::None?0:analytic.tree.root,analytic.treeBase,m_CommonPasses->m_BlackTexture.Get());
             AcknowledgeLightingRows();
@@ -595,7 +599,7 @@ public:
         m_currentSceneName = "API managed scene";
         m_scene = std::make_shared<ManagedScene>(GetDevice(), *m_shaderFactory,
             std::move(fs), m_TextureCache, m_DescriptorTable,
-            std::make_shared<ExtendedSceneTypeFactory>());
+            std::make_shared<AuthoredSceneTypeFactory>());
         static_cast<ManagedScene&>(*m_scene).SetFrameWorkers(&m_frameWorkerPool);
         static_cast<ManagedScene&>(*m_scene).SetDirectGeometry(lighting.active,false);
         auto graph = m_scene->CreateSceneGraph();
@@ -724,36 +728,7 @@ public:
         if (changed.topology || changed.transforms || changed.attributes) ++lighting.geometryGeneration;
         if(changed.topology||changed.materials||changed.textures||changed.transforms||changed.attributes)
             m_ui.ResetAccumulation = true;
-        if(changed.pendingTopologyRefresh)m_pendingDirectPreparation.push_back(std::move(changed));
-    }
-
-    void PrepareNewDirectMeshes() {
-        static const bool enabled=[] {
-            const char* value=std::getenv("RTR_RTXPT_EARLY_MESH_PREPARATION");
-            return value&&std::string_view(value)=="1";
-        }();
-        if(!enabled||m_pendingDirectPreparation.empty()||m_pendingDirectGraphRefresh||!m_topLevelAS
-            ||!m_blasPool||!CanRenderNativeLightingLean(nullptr)||m_lastFrameAsyncPrefix)return;
-        Resources::Changes preparation;
-        std::unordered_set<donut::engine::MeshInfo*> seen;
-        for(const auto& change:m_pendingDirectPreparation){
-            for(const auto& mesh:change.buildMeshes){
-                if(!mesh->accelStruct&&PendingMeshInputs(*mesh)&&m_resources.IsLiveMesh(mesh)
-                    &&!mesh->isSkinPrototype&&!bvh::IsSkinnedMesh(*mesh)&&seen.insert(mesh.get()).second)
-                    preparation.buildMeshes.push_back(mesh);
-            }
-        }
-        if(preparation.buildMeshes.empty())return;
-        // Prepare fresh geometry on the owner timeline while the caller assembles
-        // the frame suffix. Scene tables, transforms and TLAS still publish in Render.
-        auto commands=OpenResourceCommands();
-        const auto timing=RtrGpuProfile::Begin(commands,"NativeEarlyMeshPreparation",-1);
-        static_cast<ManagedScene&>(*m_scene).UploadDirectPreparation(commands,preparation.buildMeshes);
-        BuildDirectMeshes(preparation,commands,false);
-        RtrGpuProfile::End(commands,timing);
-        commands->close();
-        const auto submitted=GetDevice()->executeCommandList(commands);
-        GetDevice()->queueWaitForCommandList(nvrhi::CommandQueue::Compute,nvrhi::CommandQueue::Graphics,submitted);
+        if(changed.pendingTopologyRefresh)m_pendingDirectPreparation.Add(changed);
     }
 
     std::unique_ptr<SampleUI> CreateUI(donut::app::DeviceManager* manager,
@@ -860,8 +835,12 @@ private:
         {RtrDiagnostics::Scope phase(RtrDiagnostics::CommandAcquire,1,0,1,0,HostDiagnosticIdentity("native-frame-command-open"));
             m_commandList->open();}
         if(retainedDirectInputs){
-            FlushPendingDirectPreparation(true,m_commandList);
             m_resources.ApplyPendingTransforms(*m_scene);
+            // First-motion regrouping uses the ordinary graph lifecycle. Include
+            // that pending topology in this same delta publication, even when
+            // this frame otherwise contains only poses and no resource packet.
+            m_pendingDirectGraphRefresh|=m_scene->GetSceneGraph()->HasPendingStructureChanges();
+            FlushPendingDirectPreparation(true,m_commandList);
         }
         if(!m_topLevelAS)m_ui.AccelerationStructRebuildRequested=true;
         if(m_ui.AccelerationStructRebuildRequested)m_directTlasDirty=true;
@@ -909,7 +888,7 @@ private:
             tlasScope.event[11]|=buildTlas?RtrDiagnostics::CacheMiss:RtrDiagnostics::CacheHit;
             const auto tlasTiming=buildTlas?RtrGpuProfile::Begin(m_commandList,"NativeTlas",-1):RtrGpuProfile::Token{};
             if(buildTlas){
-                if(retainedDirectInputs)m_directFrameInputs.Build(GetDevice(),m_commandList,m_topLevelAS,*graph,m_ui.AS.ForceOpaque,
+                if(retainedDirectInputs)m_directFrameInputs.Build(GetDevice(),m_commandList,m_topLevelAS,*graph,m_frameWorkerPool,m_ui.AS.ForceOpaque,
                     static_cast<ManagedScene&>(*m_scene).RowChanges(),m_directBlasRevision,
                     [](const auto& instance,float* transform){ManagedScene::CopyPublishedCurrentPose(instance,transform);},
                     [&](const auto& name){return m_resources.FindMeshInstance(name);},
@@ -925,12 +904,19 @@ private:
         const auto& attachments=framebuffer->getDesc().colorAttachments;
         if(!attachments.empty())m_commandList->clearTextureFloat(attachments[0].texture,
             nvrhi::AllSubresources,nvrhi::Color(0));
-        if(m_leanSignalArmed&&m_recordLeanSignal)m_recordLeanSignal(m_commandList);
+        if(m_leanSignalArmed&&m_recordLeanSignal){
+            RtrDiagnostics::Scope phase(RtrDiagnostics::SharedPublish,1,0,2,0,HostDiagnosticIdentity("native-record-shared-output"));
+            m_recordLeanSignal(m_commandList);
+        }
         GpuProfiler::End(m_commandList);
         {RtrDiagnostics::Scope phase(RtrDiagnostics::CommandSubmit,1,0,1,0,HostDiagnosticIdentity("native-frame-submit"));
-            m_commandList->close();
+            {RtrDiagnostics::Scope close(RtrDiagnostics::CommandSubmit,1,0,2,0,HostDiagnosticIdentity("native-close-commands"));m_commandList->close();}
+            RtrDiagnostics::Scope execute(RtrDiagnostics::CommandSubmit,1,0,2,0,HostDiagnosticIdentity("native-execute-commands"));
             m_lastGraphicsSubmit=GetDevice()->executeCommandList(m_commandList);}
-        if(m_leanSignalArmed&&m_publishLeanSignal){m_publishLeanSignal();m_leanSignalPublished=true;m_leanSignalArmed=false;}
+        if(m_leanSignalArmed&&m_publishLeanSignal){
+            RtrDiagnostics::Scope publish(RtrDiagnostics::SharedPublish,1,0,2,0,HostDiagnosticIdentity("native-signal-ready"));
+            m_publishLeanSignal();m_leanSignalPublished=true;m_leanSignalArmed=false;
+        }
         m_directTlasDirty=false;m_directTlasIdentity=m_topLevelAS.Get();m_directTlasPolicy=tlasPolicy;
         if(retainedDirectInputs)lighting.traversalMaskChanges.clear();
         m_lastFrameAsyncPrefix=false;
@@ -968,43 +954,60 @@ private:
         std::vector<std::shared_ptr<donut::engine::LoadedTexture>> textures;
     };
     std::deque<RetiredResources> m_resourceRetirement;
-    // These records never cross a completed Frame. They keep authored resources
-    // alive while all packets are collected; only the final live graph is packed.
-    std::vector<Resources::Changes> m_pendingDirectPreparation;
+    // One owner-side publication record per edited mesh, independent of packet
+    // boundaries. The journal holds mesh identities until scene preparation;
+    // resources consumed by older submissions are owned by the retirement queue.
+    struct DirectPreparation {
+        using Mesh = donut::engine::MeshInfo;
+        enum Work : uint8_t { Upload=1, Build=2, Deform=4, Reshape=8 };
+        struct Entry { std::shared_ptr<Mesh> mesh; uint8_t work=0; };
+        std::vector<Entry> entries;
+        std::unordered_map<const Mesh*,size_t> slots;
+        bool pending=false, structural=false;
+
+        void Add(const Resources::Changes& changes){
+            pending=true;
+            structural|=changes.topology||!changes.buildMeshes.empty();
+            const auto append=[&](const auto& meshes,Work work){
+                for(const auto& mesh:meshes){
+                    const auto [slot,inserted]=slots.try_emplace(mesh.get(),entries.size());
+                    if(inserted)entries.push_back({mesh,work});
+                    else entries[slot->second].work|=work;
+                }
+            };
+            append(changes.pendingUploadMeshes,Upload);
+            append(changes.buildMeshes,Build);
+            append(changes.deformedMeshes,Deform);
+            append(changes.reshapedMeshes,Reshape);
+        }
+
+        bool empty()const {return !pending;}
+        void clear(){
+            entries.clear();
+            slots.clear();
+            pending=structural=false;
+        }
+    } m_pendingDirectPreparation;
     bool m_pendingDirectGraphRefresh=false;
     void FlushPendingDirectPreparation(bool finalFramePreparation=false,nvrhi::ICommandList* frameCommands=nullptr){
         if(m_pendingDirectPreparation.empty()&&!m_pendingDirectGraphRefresh)return;
         if(!m_managedScene||!m_scene||!IsSceneLoaded())
             throw std::logic_error("Pending native preparation requires its managed scene");
-        RtrDiagnostics::Scope preparation(RtrDiagnostics::ResourcePlan);
-        bool structuralResources=false;
+        RtrDiagnostics::Scope preparation(RtrDiagnostics::ResourcePlan,m_pendingDirectPreparation.entries.size());
         // Complete-renderer/resize/lifecycle boundaries retain the established
         // late pose staging. Only the final lean frame consumes poses here.
         if(finalFramePreparation)m_resources.ApplyPendingTransforms(*m_scene);
         Resources::Changes merged;merged.topology=true;
         std::vector<std::shared_ptr<donut::engine::MeshInfo>> uploads;
-        std::unordered_set<donut::engine::MeshInfo*> uploaded,built,deformed,reshaped;
-        const auto appendLive=[&](auto& target,auto& seen,const auto& source){
-            for(const auto& mesh:source)if(m_resources.IsLiveMesh(mesh)&&seen.insert(mesh.get()).second)target.push_back(mesh);
-        };
-        for(const auto& changes:m_pendingDirectPreparation){
-            structuralResources|=changes.topology||!changes.buildMeshes.empty();
-            appendLive(uploads,uploaded,changes.pendingUploadMeshes);
-            appendLive(merged.buildMeshes,built,changes.buildMeshes);
-            appendLive(merged.deformedMeshes,deformed,changes.deformedMeshes);
-            appendLive(merged.reshapedMeshes,reshaped,changes.reshapedMeshes);
-            merged.retiredMeshes.insert(merged.retiredMeshes.end(),changes.retiredMeshes.begin(),changes.retiredMeshes.end());
+        for(const auto& [mesh,work]:m_pendingDirectPreparation.entries){
+            if(!m_resources.IsLiveMesh(mesh))continue;
+            if(work&DirectPreparation::Upload)uploads.push_back(mesh);
+            if(!mesh->accelStruct&&(work&(DirectPreparation::Build|DirectPreparation::Deform|DirectPreparation::Reshape)))
+                merged.buildMeshes.push_back(mesh);
+            else if(work&DirectPreparation::Reshape)merged.reshapedMeshes.push_back(mesh);
+            else if(work&DirectPreparation::Deform)merged.deformedMeshes.push_back(mesh);
         }
-        // Several packets can edit the same live identity before its first
-        // upload. Build its final inputs once: new meshes use the ordinary build
-        // path, while a reshape subsumes an earlier deformation of an old mesh.
-        const auto newBuild=[&](const auto& mesh){
-            if(mesh->accelStruct)return false;
-            if(built.insert(mesh.get()).second)merged.buildMeshes.push_back(mesh);
-            return true;
-        };
-        std::erase_if(merged.deformedMeshes,[&](const auto& mesh){return newBuild(mesh)||reshaped.contains(mesh.get());});
-        std::erase_if(merged.reshapedMeshes,[&](const auto& mesh){return newBuild(mesh);});
+        const bool structuralResources=m_pendingDirectPreparation.structural||!merged.buildMeshes.empty();
         nvrhi::CommandListHandle commands;
         if(frameCommands)commands=frameCommands;else commands=OpenResourceCommands();
         const auto prepareTiming=RtrGpuProfile::Begin(commands,"NativeScenePreparation",-1);
@@ -1014,14 +1017,15 @@ private:
             RtrDiagnostics::Scope attributes(RtrDiagnostics::AttributePreparation,uploads.size());
             static_cast<ManagedScene&>(*m_scene).RefreshAttributes(commands,uploads);
         }
-        if(lighting.active&&!m_ommBaker&&(!merged.deformedMeshes.empty()||!merged.reshapedMeshes.empty()))
+        if(!structuralResources&&lighting.active&&!m_ommBaker
+            &&(!merged.deformedMeshes.empty()||!merged.reshapedMeshes.empty()))
             RefreshDeformedDirectStructures(merged,commands);
         // Uploads, transitions and independent BLAS builds belong to the same
         // graphics transaction. The native command list orders them and owns
         // their inputs; no intermediate queue submission or compute wait is
         // needed before recording those builds. Publish one dependency only
         // after the complete scene preparation has been submitted.
-        const bool structuresPrepared=!structuralResources||RefreshRetainedDirectStructures(merged,commands);
+        const bool structuresPrepared=!structuralResources||RefreshRetainedDirectStructures(merged,commands,true);
         RtrGpuProfile::End(commands,prepareTiming);
         if(!frameCommands){RtrDiagnostics::Scope submit(RtrDiagnostics::CommandSubmit);
             commands->close();
@@ -1140,7 +1144,8 @@ private:
         commands->commitBarriers();
         if(!builds.empty())m_tlasInstanceDataDirty=true;
     }
-    bool RefreshRetainedDirectStructures(Resources::Changes& changed,nvrhi::ICommandList* preparedCommands=nullptr) {
+    bool RefreshRetainedDirectStructures(Resources::Changes& changed,nvrhi::ICommandList* preparedCommands=nullptr,
+        bool includeDeformations=false) {
         RtrDiagnostics::Scope structureScope(RtrDiagnostics::Acceleration);
         if(!lighting.active||m_ommBaker||!m_blasPool)return false;
         const auto& instances=m_scene->GetSceneGraph()->GetMeshInstances();
@@ -1157,9 +1162,8 @@ private:
         auto* commands=preparedCommands?preparedCommands:m_structureCommands.Get();
         if(!preparedCommands){RtrDiagnostics::Scope acquire(RtrDiagnostics::CommandAcquire);commands->open();}
         const auto structureTiming=RtrGpuProfile::Begin(commands,"NativeStructures",-1);
-        BuildDirectMeshes(changed,commands,false);
-        size_t subInstances=0;
-        for(const auto& instance:instances)subInstances+=instance->GetMesh()->geometries.size();
+        BuildDirectMeshes(changed,commands,includeDeformations);
+        const size_t subInstances=m_scene->GetSceneGraph()->GetGeometryInstancesCount();
         // These native descriptors state capacity, while the original builders
         // consume the live graph counts. Keep the same 1024-row growth boundary
         // as ManagedScene's native tables, instead of replacing both allocations
@@ -1471,17 +1475,32 @@ public:
         auto& callbacks = DeviceManager().m_callbacks;
         auto previousBefore = callbacks.beforeFrame;
         auto previousAfter = callbacks.afterRender;
-        callbacks.beforeFrame = [previousBefore, callback = std::move(beforeFrame)](auto& manager, auto frame) {
+        callbacks.beforeFrame = [this,previousBefore, callback = std::move(beforeFrame)](auto& manager, auto frame) {
             if (previousBefore) previousBefore(manager, frame);
             if (callback) callback(manager, frame);
+            m_phaseBegin=0;
+            AdvanceOwnerPhase(nullptr);
         };
+        auto chainPhase=[this](FrameCallback& slot,const char* completed){
+            slot=[this,previous=std::move(slot),completed](auto& manager,auto frame){
+                AdvanceOwnerPhase(completed);
+                if(previous)previous(manager,frame);
+            };
+        };
+        chainPhase(callbacks.beforeAnimate,"owner-before-animation");
+        chainPhase(callbacks.afterAnimate,"owner-animation");
+        chainPhase(callbacks.beforeRender,"owner-acquire-backbuffer");
         callbacks.afterRender = [this,previousAfter, callback = std::move(afterRender)](auto& manager, auto frame) {
+            AdvanceOwnerPhase("owner-render-passes");
             if (previousAfter) previousAfter(manager, frame);
             // All registered render passes, including ConsumerUI, have finished.
             // Retain the actual final buffer rather than the pre-UI DisplayColor.
             Renderer().RecordWindowOutput(manager.GetCurrentBackBuffer());
+            AdvanceOwnerPhase("owner-capture-window-output");
             if (callback) callback(manager, frame);
         };
+        chainPhase(callbacks.beforePresent,"owner-post-render-callback");
+        chainPhase(callbacks.afterPresent,"owner-present");
         m_observing = true;
     }
 
@@ -1578,6 +1597,18 @@ private:
     bool m_managedScene = false;
     bool m_requiresStreamline = true;
     bool m_observing = false;
+    uint64_t m_phaseBegin=0,m_phaseCpu=0,m_phaseSequence=0,m_phaseRevision=0;
+    void AdvanceOwnerPhase(const char* completed){
+        if(RtrDiagnostics::level.load(std::memory_order_relaxed)<2){m_phaseBegin=0;return;}
+        const auto now=RtrDiagnostics::Now(),cpu=RtrDiagnostics::ThreadCpuNow();
+        if(completed&&m_phaseBegin){
+            const auto delta=cpu!=UINT64_MAX&&m_phaseCpu!=UINT64_MAX&&cpu>=m_phaseCpu?cpu-m_phaseCpu:UINT64_MAX;
+            RtrDiagnostics::RecordInterval(RtrDiagnostics::Preparation,m_phaseSequence,m_phaseRevision,
+                m_phaseBegin,now,RtrDiagnostics::ThreadIdentity(),delta,HostDiagnosticIdentity(completed));
+        }
+        if(!completed){m_phaseSequence=RtrDiagnostics::frame.load();m_phaseRevision=RtrDiagnostics::revision.load();}
+        m_phaseBegin=now;m_phaseCpu=cpu;
+    }
     std::filesystem::path m_runtimeBin;
 };
 

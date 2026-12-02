@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdint>
@@ -27,7 +28,7 @@ class RtrAsyncOutput {
         });
     }
 public:
-    uint64_t dropped=0;
+    std::atomic<uint64_t> dropped{0};
     explicit RtrAsyncOutput(const char* path,bool append=false){
         if(fopen_s(&file,path,append?"ab":"wb")!=0)throw std::runtime_error("Cannot open GPU diagnostic output");
         Start();

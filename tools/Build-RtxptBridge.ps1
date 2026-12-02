@@ -10,7 +10,7 @@ Legacy overlay build arguments are intentionally unsupported.
 param(
     [string]$SdkRoot='build/upstream-rtxpt/source',
     [string]$BuildRoot='build/upstream-rtxpt/native',
-    [string]$CMakeExecutable='build/native-build-tools/cmake-4.1.2-windows-x86_64/bin/cmake.exe',
+    [string]$CMakeExecutable='',
     [ValidateRange(1,10)][double]$MemoryLimitGB=10,
     [switch]$ConfigureOnly,
     [switch]$CheckPaths

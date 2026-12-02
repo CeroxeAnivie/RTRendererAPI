@@ -424,13 +424,13 @@ public final class RtxptProductionProof {
         if(max-min<2||changed<16)throw new AssertionError("Beauty output lacks actual dynamic content: range="+min+".."+max+" changed="+changed);
         System.out.println("Beauty capture: channel range="+min+".."+max+", transform changed pixels="+changed+"/36864");
     }
-    private static void attributes(long handle,long generation){
+    static void attributes(long handle,long generation){
         RtxptNative.nativeLightingAttributes(handle,generation,new String[]{INSTANCE},
                 new float[]{23,1,0,0,1,1,0,0},null,null);
         RtxptNative.nativeLightingAttributeBatch(handle,generation,new String[]{MESH+":0"},
                 new float[][]{{.1f,.2f,.1f,.2f,.1f,.2f}},new int[][]{{-1,-1,-1}});
     }
-    private static void render(long handle,long revision,int width,int height,int format){
+    static void render(long handle,long revision,int width,int height,int format){
         if(!RtxptNative.nativeLightingCanPublish(handle))throw new AssertionError("No publish capacity");
         RtxptNative.frameContext(handle,++sequence,revision);
         RtxptNative.nativeLightingClock(handle,System.nanoTime(),16_666_667);
@@ -442,14 +442,14 @@ public final class RtxptProductionProof {
         if(RtxptNative.nativeLightingFrame(handle).length!=0)throw new AssertionError("Lease acquired twice");
         RtxptNative.nativeLightingRelease(handle,(int)p[1],p[2],p[3],false);
     }
-    private static float[] parameters(int width,int height){
-        float[] p=new float[80];p[0]=p[5]=.57735026f;p[11]=-1;p[14]=-1000;p[15]=1000;
+    static float[] parameters(int width,int height){
+        float[] p=new float[99];p[0]=p[5]=.57735026f;p[11]=-1;p[14]=-1000;p[15]=1000;
         p[16]=p[21]=p[26]=p[31]=1;p[36]=.9999f;p[40]=width;p[41]=height;p[42]=5;
         p[46]=p[47]=p[48]=p[49]=p[50]=1;p[53]=1;p[56]=32;p[58]=.003f;
         p[60]=p[61]=p[62]=p[63]=1;p[64]=p[65]=p[66]=1;
-        p[68]=.04f;p[69]=12;p[70]=2;return p;
+        p[68]=.04f;p[69]=12;p[70]=2;p[89]=1;p[93]=1;return p;
     }
-    private static ByteBuffer packet(boolean mesh,boolean remove){
+    static ByteBuffer packet(boolean mesh,boolean remove){
         return packet(mesh,remove,false);
     }
     private static ByteBuffer packet(boolean mesh,boolean remove,boolean originalSampler){

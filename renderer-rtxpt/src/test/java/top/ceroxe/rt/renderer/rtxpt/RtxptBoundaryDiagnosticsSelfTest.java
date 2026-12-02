@@ -19,6 +19,14 @@ public final class RtxptBoundaryDiagnosticsSelfTest {
         var retained=recorder.snapshot(-1);
         if(retained.events().size()!=1024||retained.lostEvents()!=100_000-1024)throw new AssertionError("Incorrect ring coverage");
         long next=retained.nextOrdinal();
+        var skipping=recorder.monitor();var independent=recorder.monitor();
+        recorder.add(300_000,1,RtxptDiagnostics.Stage.RESOURCES,1,1,1,false);
+        skipping.skipToLatest();
+        recorder.add(300_001,1,RtxptDiagnostics.Stage.RESOURCES,1,1,1,false);
+        var kept=skipping.poll();
+        if(kept.events().size()!=1||kept.events().getFirst().sequence()!=300_001||kept.lostEvents()!=0
+                ||independent.poll().events().size()!=2)throw new AssertionError("Skipping changed the wrong reader or coverage");
+        next=kept.nextOrdinal();
         recorder.level(RtxptDiagnostics.Level.OFF);
         if(recorder.clock()!=0)throw new AssertionError("OFF reads a clock");
         recorder.add(200_000,600_000,RtxptDiagnostics.Stage.RESOURCES,1,0,0,false);

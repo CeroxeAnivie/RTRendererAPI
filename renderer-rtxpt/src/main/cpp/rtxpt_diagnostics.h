@@ -35,7 +35,14 @@ enum Stage : uint64_t { Frame=1, InstanceCache, SubInstances, Dispatch, Caller,
     CommandAcquire, CommandSubmit, CompletionPoll, ReclaimEnqueue, DriverRelease, IndexRebuild, TextureAllocate, TextureUpload,
     RuntimeInitialize, DeviceInitialize, SceneInitialize, LightingInitialize, PoolAcquire, TlasAllocate,
     HeapAllocate, ResourcePrebuild, AllocationInfo, PlacedBind, PoolEvict, StagingAcquire, StagingAllocate, StagingMap, StagingCopy, StagingBarrier, StagingRecord, SparseRegions, SceneGraphRefresh, SceneFullRefresh, SceneTopologyFallback, SceneMeshPreparation, SceneMaterialRows, SceneGeometryRows, SceneInstanceRows, SceneTableUpload, SparseQueryPreparation, SparseRegionInitialize, SparseHashErase, SparseHashRecover, SparseRegionPublish, SparseUpload,
-    DefaultBufferAllocate, DefaultBufferCommitted, DefaultBufferPostCreate, SceneCpuResize, SceneMaterialPrepare, SceneOmmDebugRefresh, DiagnosticMutexWait, DiagnosticMutexHold, TlasBuild, MeshBufferUpload, ImportDefinitions, ImportMeshObjects, ImportAttributes, ImportReceivers, ImportNormals, ImportOwnership, ImportSurfaces, ImportNodeRemovals, ImportTransforms, ImportFinalRemovals };
+    DefaultBufferAllocate, DefaultBufferCommitted, DefaultBufferPostCreate, SceneCpuResize, SceneMaterialPrepare, SceneOmmDebugRefresh, DiagnosticMutexWait, DiagnosticMutexHold, TlasBuild, MeshBufferUpload, ImportDefinitions, ImportMeshObjects, ImportAttributes, ImportReceivers, ImportNormals, ImportOwnership, ImportSurfaces, ImportNodeRemovals, ImportTransforms, ImportFinalRemovals,
+    LightingPrepare, LightingResourceUpdates, LightingReuseRecord, LightingFrameBindings, LightingMainRecord, LightingDirectionalFluxRecord,
+    LightingPenumbraRecord, LightingDielectricRecord, LightingRefinementRecord, LightingReconstructionRecord,
+    LightingFiniteFluxRecord, LightingEncodeRecord, LightingDirectionalBounds, LightingDirectionalProjection,
+    LightingDirectionalGrid, LightingDirectionalJobs, LightingDirectionalFrameSetup, LightingDirectionalResources,
+    LightingDirectionalBindings, LightingDirectionalGuideRecord, LightingDirectionalDepositRecord,
+    LightingDirectionalMergeRecord, LightingDirectionalResolveRecord, LightingDirectionalAddJobs,
+    FrameOwnerDispatch, FrameOwnerExecute };
 enum Flag : uint64_t { QueueWaitEnqueue=1, Failed=2, CacheHit=4, CacheMiss=8,
     Active=256, Truncated=512, Cancelled=1024, EnteredNativeFrame=2048, Aggregated=4096 };
 enum SubmissionKind : uint64_t { Initial=0, Update, Steady, Resized, Waited, KindCount };
@@ -238,6 +245,17 @@ inline void Context(uint64_t f,uint64_t r,uint64_t input=0,uint64_t output=0){
 inline void Record(Event event){
     if(!level.load(std::memory_order_acquire))return;
     DiagnosticLock lock(RecordEvent,0,true,event[4]);if(level.load(std::memory_order_relaxed))RecordLocked(event);
+}
+// A zero thread marks a cross-thread span; its CPU time is intentionally unavailable.
+inline void RecordInterval(Stage stage,uint64_t sequence,uint64_t sceneRevision,uint64_t begin,uint64_t end,
+        uint64_t thread,uint64_t threadCpuNanos,uint64_t subject=0){
+    if(end<begin||!level.load(std::memory_order_acquire))return;
+    const auto id=nextId.fetch_add(1,std::memory_order_relaxed)*ActiveCapacity;
+    Event event{};
+    event[0]=sequence;event[1]=sceneRevision;event[2]=event[12]=id;event[3]=thread;
+    event[4]=uint64_t(stage);event[5]=begin;event[6]=event[7]=end-begin;
+    event[16]=event[17]=threadCpuNanos;event[18]=subject;event[23]=level.load(std::memory_order_relaxed);
+    Record(event);
 }
 inline uint64_t MonitorToken(){return monitorGeneration.load(std::memory_order_acquire);}
 inline void SnapshotCopyYield(){

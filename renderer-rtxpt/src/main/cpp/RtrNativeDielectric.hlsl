@@ -6,16 +6,19 @@
 RWByteAddressBuffer u_OpticalProbe : register(u16);
 static bool rtrProbeSelected;
 static uint rtrProbeCount;
+static const uint RtrProbeLaneBytes=16u+32u*256u;
+static uint rtrProbeBase;
 static uint2 rtrTerminalProbePath;
 
 void RtrWriteProbe(uint kind,uint3 detail,float4 value){
     if(!rtrProbeSelected)return;
     // Reserve the final record for the signal even if the detailed path overflows.
-    if(rtrProbeCount==255u&&kind!=16u){u_OpticalProbe.Store(12,1);return;}
-    uint offset=16u+32u*rtrProbeCount++;
+    uint countOffset=rtrProbeBase+8u;
+    if(rtrProbeCount==255u&&kind!=16u){u_OpticalProbe.Store(countOffset+4u,1);return;}
+    uint offset=rtrProbeBase+16u+32u*rtrProbeCount++;
     u_OpticalProbe.Store4(offset,uint4(kind,detail));
     u_OpticalProbe.Store4(offset+16,asuint(value));
-    u_OpticalProbe.Store(8,rtrProbeCount);
+    u_OpticalProbe.Store(countOffset,rtrProbeCount);
 }
 #define RTR_PROBE(kind,detail,value) RtrWriteProbe(kind,detail,value)
 #define RTR_TERMINAL_PROBE(kind,detail,value) RtrWriteProbe(kind,uint3(rtrTerminalProbePath,detail),value)
@@ -170,7 +173,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
     ray.TMin=g.gi.z;ray.TMax=1e20;
     bool immersed=g.cameraMediumSlots.x!=0&&g.cameraMediumSlots.x!=0xffffffffu;
     RTR_PROBE(1,uint3(pixel,immersed),float4(ray.Origin,ray.TMin));
-    RTR_PROBE(2,uint3(g.grid.xy,0),float4(ray.Direction,0));
+    RTR_PROBE(2,uint3(extent,0),float4(ray.Direction,0));
     RtrDielectricStack stack=RtrDielectricEmptyStack();
     [branch]if(immersed){
         [loop]for(uint i=0;i<RTR_DIELECTRIC_CAPACITY;++i){
@@ -369,6 +372,8 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
     return resolved?float4(radiance,firstDistance):0;
 }
 
+float4 RtrTraceViewportPixel(uint2 pixel){return RtrTraceDielectric(pixel,g.opticalViewport.xy);}
+
 #if RTR_DIELECTRIC_PASS < 2
 [numthreads(8,8,1)]
 void main(uint2 pixel:SV_DispatchThreadID)
@@ -377,8 +382,25 @@ void main(uint2 pixel:SV_DispatchThreadID)
 #if RTR_DIELECTRIC_PROBE
     rtrProbeSelected=all(pixel==u_OpticalProbe.Load2(0));
     rtrProbeCount=0;
+    rtrProbeBase=0;
 #endif
     RtrWriteOpticalSignal(pixel,RtrTraceDielectric(pixel,g.grid.xy));
+#if RTR_DIELECTRIC_PROBE
+    if(rtrProbeSelected&&g.opticalViewport.z!=0){
+        uint bytes;
+        u_OpticalProbe.GetDimensions(bytes);
+        if(bytes>=2*RtrProbeLaneBytes){
+            rtrProbeBase=RtrProbeLaneBytes;
+            float2 uv=asfloat(u_OpticalProbe.Load2(rtrProbeBase));
+            rtrProbeCount=0;
+            uint2 viewportPixel=min(uint2(uv*g.opticalViewport.xy),g.opticalViewport.xy-1);
+            // Run the refinement ray even when this cell was not admitted. The
+            // probe never writes the atlas or changes the production job list.
+            float4 signal=RtrTraceViewportPixel(viewportPixel);
+            RTR_PROBE(16,uint3(viewportPixel,0),signal);
+        }
+    }
+#endif
 }
 #else
 RWTexture2D<float4> u_Refinement : register(u17);
@@ -453,7 +475,7 @@ void main(uint thread:SV_DispatchThreadID){
     uint2 pixel=RtrViewportCellBegin(cell)+uint2(sample%stride.x,sample/stride.x);
     if(any(pixel>=RtrViewportCellBegin(cell+1)))return;
     uint atlasIndex=RtrMetadataTexels()+thread;
-    u_Refinement[RtrAtlasPosition(atlasIndex)]=RtrTraceDielectric(pixel,g.opticalViewport.xy);
+    u_Refinement[RtrAtlasPosition(atlasIndex)]=RtrTraceViewportPixel(pixel);
 }
 #endif
 #endif

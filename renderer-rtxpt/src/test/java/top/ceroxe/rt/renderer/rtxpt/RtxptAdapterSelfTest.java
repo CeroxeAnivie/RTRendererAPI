@@ -22,6 +22,7 @@ public final class RtxptAdapterSelfTest {
         .environment(EnvironmentState.builder().skyRadiance(.4f,.6f,.9f).ambientIntensity(1).sunDirection(0,-1,0).sunIntensity(4).build()).build();}
     public static void main(String[] args) {
         inputContractRejectsIgnoredControls();
+        affineWirePreservesMatrixBits();
         nativeLightingRoles();
         nativeLightingPlanAndFog();
         nativeLightingPackedLight();
@@ -39,6 +40,23 @@ public final class RtxptAdapterSelfTest {
         require(source.instances.get(1L)!=moved.instances.get(1L),"Retained snapshots remain independent");
         require(RtxptOptions.resolve(RendererFeatureProfile.disabled()).reconstruction()==RtxptAccess.Reconstruction.NONE,"Disabled reconstruction stays disabled");
         System.out.println("RTXPT_ADAPTER_CPU PASS geometry=true retainedIdentity=true inputRejection=true lighting=true noNativeLoading=true");
+    }
+    private static void affineWirePreservesMatrixBits() {
+        float[] expected={2,1,-0.0f,9,0,3,-2,-8,0,0,4,7};
+        var transform=new AffineTransform(2,1,-0.0f,9,0,3,-2,-8,0,0,4,7);
+        require(transform.equals(new AffineTransform(expected))&&transform.hashCode()==Arrays.hashCode(expected),
+                "Scalar and array matrices preserve equality and hash");
+        var destination=new float[14];transform.copyTo(destination,1);
+        require(Arrays.equals(expected,Arrays.copyOfRange(destination,1,13)),"Matrix copy preserves row-major order");
+        var size=new RtxptMemoryResources.Writer(null);size.affine(transform);
+        var packet=ByteBuffer.allocate(Math.toIntExact(size.offset)).order(ByteOrder.LITTLE_ENDIAN);
+        var writer=new RtxptMemoryResources.Writer(packet);writer.affine(transform);
+        require(writer.offset==size.offset&&packet.position()==size.offset,"Matrix wire size matches reservation");
+        packet.flip();
+        require(packet.getInt()==expected.length,"Matrix wire keeps the channel length prefix");
+        for(float element:expected){
+            require(packet.getInt()==Float.floatToRawIntBits(element),"Matrix wire preserves every element's bits");
+        }
     }
     private static void geometryWireAndBuilderOwnership(MeshAsset original) {
         float[] authored=new float[original.vertexCount()*3];Arrays.fill(authored,1);
@@ -82,23 +100,20 @@ public final class RtxptAdapterSelfTest {
     private static void nativeLightingPackedLight() {
         var scene=new RtxptScene();scene.retain(scene(1));var mesh=scene.meshes.get(1L);
         int packed=120|(60<<16);
-        var value=RtxptLightingRoles.defaults(1,packed,.4f,mesh,false);
-        require(value.localScale()==0&&value.skyScale()==0&&value.localBias()==.5f&&value.skyBias()==.25f,
-            "Absent mesh lightmap coordinates use both packed-light halves divided by 240");
-        var row=new float[8];RtxptLightingRoles.pack(row,0,value,2,true);
+        var row=new float[24];RtxptLightingRoles.packDefaults(row,0,packed,.4f,mesh,false,2,true);
         require(row[0]==18&&row[1]==.4f&&row[4]==0&&row[5]==0&&row[6]==.5f&&row[7]==.25f,
             "Packed-light fallback preserves ray roles and visibility");
         var vertex=mesh.toBuilder().lightmapCoordinates(new float[mesh.vertexCount()*2]).build();
         for(var authored:new MeshAsset[]{mesh,vertex}) {
-            var result=RtxptLightingRoles.defaults(1,packed,1,authored,true);
-            require(result.localScale()==1&&result.skyScale()==1&&result.localBias()==0&&result.skyBias()==0,
+            RtxptLightingRoles.packDefaults(row,0,packed,1,authored,true,2,true);
+            require(row[4]==1&&row[5]==1&&row[6]==0&&row[7]==0,
                 "Explicit baseline publication overrides packed-light fallback");
         }
-        var result=RtxptLightingRoles.defaults(1,packed,1,vertex,false);
-        require(result.localScale()==1&&result.skyScale()==1&&result.localBias()==0&&result.skyBias()==0,
+        RtxptLightingRoles.packDefaults(row,0,packed,1,vertex,false,2,true);
+        require(row[4]==1&&row[5]==1&&row[6]==0&&row[7]==0,
             "Authored mesh coordinates take precedence even when zero");
-        var full=RtxptLightingRoles.defaults(1,SceneInstance.FULL_BRIGHT_PACKED_LIGHT,1,mesh,false);
-        require(full.localBias()==1&&full.skyBias()==1,"Full-bright default does not turn into darkness");
+        RtxptLightingRoles.packDefaults(row,0,SceneInstance.FULL_BRIGHT_PACKED_LIGHT,1,mesh,false,2,true);
+        require(row[6]==1&&row[7]==1,"Full-bright default does not turn into darkness");
         var a=PrimitiveInstance.builder(1).packedLight(packed).build();
         require(!RtxptLightingRoles.same(a,a.toBuilder().packedLight(0).build()),"Light-only primitive edits publish attributes");
         require(!RtxptLightingRoles.same(a,PrimitiveInstance.builder(2).packedLight(packed).build()),"Mesh changes re-evaluate baseline precedence");
@@ -152,12 +167,17 @@ public final class RtxptAdapterSelfTest {
         var frame=frame(0).toBuilder().primitiveBatch(FramePrimitiveBatch.of(List.of(primitive))).build();
         var items=source.items(frame);
         require(items==source.items(frame),"Unchanged frame primitives retain their converted input snapshot");
+        var inactive=primitive.toBuilder().visibilityMask(0).castsShadow(false).build();
+        var inactiveFrame=frame.toBuilder().primitiveBatch(FramePrimitiveBatch.of(List.of(inactive))).build();
+        require(RtxptScene.sameStructure(items,source.items(inactiveFrame)),"Mask toggles preserve frame primitive topology");
+        require(!RtxptLightingRoles.same(primitive,inactive)&&RtxptLightingRoles.restrict(23,0,false)==0,
+            "Inactive slots publish an explicit zero traversal role");
         require(RtxptLightingRoles.restrict(23,2,true)==18,"Shadow-only primitives never become primary receivers");
         require(RtxptLightingRoles.restrict(23,1,true)==17,"Receiver-only role excludes shadow and bounce");
         require(RtxptLightingRoles.restrict(23,3,true)==19,"Combined receiver/shadow retains both roles");
         require(RtxptLightingRoles.restrict(23,255,false)==21,"No-shadow excludes only shadow participation");
         require(RtxptLightingRoles.restrict(0,3,true)==0,"Explicit dormant roles remain dormant");
-        var row=new float[8];var value=new NativeLightingPublication.Instance(1,23,.4f,.3f,1,1,0,0);
+        var row=new float[24];var value=new NativeLightingPublication.Instance(1,23,.4f,.3f,1,1,0,0);
         RtxptLightingRoles.pack(row,0,value,2,true);
         require(row[0]==18&&row[1]==.4f&&row[2]==.3f,"Ray mask restriction preserves visibility and fog");
         rejected(()->source.items(frame.toBuilder().primitiveBatch(FramePrimitiveBatch.of(List.of(primitive.toBuilder().visibilityMask(8).build()))).build()),"Unsupported finite-signal masks fail explicitly");

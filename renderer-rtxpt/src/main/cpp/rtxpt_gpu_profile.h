@@ -1,9 +1,10 @@
-// Optional timing of existing adapter command-list scopes, through NVRHI only.
-// A duration is elapsed GPU seconds from NVRHI, never an absolute timestamp.
+// Existing scope durations use NVRHI. The optional ready sidecar records a
+// native D3D12 producer-list marker and separately calibrated clock pairs.
 #pragma once
 #include <nvrhi/nvrhi.h>
 #include "rtxpt_async_output.h"
 #include "rtxpt_diagnostics.h"
+#include "rtxpt_ready_timing.h"
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -41,9 +42,11 @@ struct State {
     uint32_t namesUsed=0,next=0;
     uint64_t session=0,nextSerial=1,lastExportDropped=0,lastExportIncomplete=0;
     bool prepared=false;
+    bool readyPrepared=false;
     std::atomic<bool> enabled{false};
     Counters counters;
     std::unique_ptr<RtrAsyncOutput> output;
+    std::unique_ptr<RtrReadyTiming::Recorder> ready;
     std::mutex mutex;
 };
 // Lifecycle belongs to the renderer owner; Shutdown follows command-recording
@@ -139,6 +142,38 @@ inline void Configure(nvrhi::IDevice* device,unsigned level,bool allowed){
         }
     }
     s.counters.enabled=enabled;s.enabled.store(enabled,std::memory_order_relaxed);
+    if(enabled&&level==2&&s.output&&!s.readyPrepared){
+        s.readyPrepared=true;
+        // Same opt-in, stride, warmup and asynchronous exporter as GPU stages;
+        // leave its duration-only CSV schema unchanged.
+        const char* path=std::getenv("RTR_RTXPT_GPU_PROFILE");
+        if(path&&*path){
+            try{s.ready=std::make_unique<RtrReadyTiming::Recorder>(device,s.session,(std::string(path)+".ready.csv").c_str());}
+            catch(...){s.output->Write("# ready_setup=failed; shared_fence_signal_is_unaffected\n");}
+        }
+    }
+}
+inline RtrReadyTiming::Token RecordReady(nvrhi::IDevice* device,nvrhi::ICommandList* list,
+        RtrReadyTiming::Identity identity,ID3D12Fence* fence){
+    if(!state||state->device!=device||!state->enabled.load(std::memory_order_relaxed)
+        ||RtrDiagnostics::level.load(std::memory_order_relaxed)!=2)return {};
+    std::lock_guard lock(state->mutex);auto& s=*state;
+    if(!s.ready||s.counters.frames<s.counters.warmup||(s.counters.frames-s.counters.warmup)%s.counters.stride)return {};
+    return s.ready->Record(list,identity,fence);
+}
+inline HRESULT SignalReady(RtrReadyTiming::Token token,ID3D12CommandQueue* queue,ID3D12Fence* fence,uint64_t value){
+    if(token.slot>=RtrReadyTiming::Capacity)return queue->Signal(fence,value);
+    bool timed=false;
+    // Diagnostic failure must never skip the real Signal: a reserved consumer
+    // may already have enqueued its GPU wait for this value.
+    try{
+        if(state&&state->ready){std::lock_guard lock(state->mutex);timed=state->ready->BeforeSignal(token,queue,fence,value);}
+    }catch(...){}
+    const auto before=timed?RtrDiagnostics::Now():0;
+    const HRESULT hr=queue->Signal(fence,value);
+    const auto after=timed?RtrDiagnostics::Now():0;
+    if(timed)try{std::lock_guard lock(state->mutex);state->ready->AfterSignal(token,before,after,hr);}catch(...){}
+    return hr;
 }
 inline Token Begin(nvrhi::ICommandList* list,const char* name,int parent,uint64_t resource=0,uint64_t generation=0,uint64_t reason=0){
     if(!state||!list||!state->enabled.load(std::memory_order_relaxed)||RtrDiagnostics::level.load(std::memory_order_relaxed)==0)return {};
@@ -190,6 +225,7 @@ inline void FrameBoundary(){
         if(!event.ended){event.incompleteReported=true;++s.counters.incomplete;++s.counters.unclosed;}
     }
     Collect(s);
+    if(s.ready)s.ready->Collect();
     if(previousPending||Pending(s)||s.lastExportDropped!=s.counters.dropped||s.lastExportIncomplete!=s.counters.incomplete){
         WriteStatus(s,"frame_boundary");s.lastExportDropped=s.counters.dropped;s.lastExportIncomplete=s.counters.incomplete;
     }
@@ -218,6 +254,7 @@ inline void Shutdown(){
             WriteRecord(s,event,"shutdown_pending");
         }
         WriteStatus(s,"shutdown");
+        if(s.ready)s.ready->Shutdown();
     }
     // RtrAsyncOutput drains its bounded CPU queue only at cold shutdown. NVRHI
     // owns the GPU lifetime of timer references retained by submitted lists.

@@ -25,6 +25,7 @@ struct RtrOpticalTriangleEmitter {
 ConstantBuffer<RtrDirectionalFluxParameters> f : register(b1);
 bool RtrMaterialIndependentDiffuse(){return (f.finite.w&1u)!=0;}
 RWTexture2DArray<uint> u_Flux : register(u16);
+RWTexture2DArray<uint> u_FluxGuide : register(u18);
 RWTexture2DArray<uint> u_ExactFlux : register(u17);
 StructuredBuffer<RtrOpticalTriangleEmitter> t_TriangleEmitters : register(t16);
 
@@ -62,8 +63,8 @@ float RtrFluxWorldPixelArea(float2 pixel,float2 pixelSpan,float3 relativePositio
 
 // Three RGB flux slices followed by the receiver-plane guide. The guide is
 // built once per bin instead of tracing a visibility ray per splat tap.
-static const uint RtrFluxGuideArea=3, RtrFluxGuidePlane=4, RtrFluxGuideNormal=5, RtrFluxGuideInstance=8;
-static const uint RtrFluxExactPresent=9;
+static const uint RtrFluxGuideArea=0, RtrFluxGuidePlane=1, RtrFluxGuideNormal=2, RtrFluxGuideInstance=5;
+static const uint RtrFluxExactPresent=3;
 
 uint2 RtrFluxExactBin(uint2 pixel)
 {
@@ -114,26 +115,25 @@ void RtrPrepareFluxReceiver(uint2 bin)
         const float area=RtrFluxWorldPixelArea(float2(local)*pixelSpan,pixelSpan,relativePosition,normal);
         if(area>0&&isfinite(area)){
             inverseArea=rcp(area);
-            u_Flux[uint3(bin,RtrFluxGuidePlane)]=asuint(dot(normal,relativePosition));
-            u_Flux[uint3(bin,RtrFluxGuideInstance)]=hit.instance;
+            u_FluxGuide[uint3(bin,RtrFluxGuidePlane)]=asuint(dot(normal,relativePosition));
+            u_FluxGuide[uint3(bin,RtrFluxGuideInstance)]=hit.instance;
             [unroll]for(uint i=0;i<3;++i)
-                u_Flux[uint3(bin,RtrFluxGuideNormal+i)]=asuint(normal[i]);
+                u_FluxGuide[uint3(bin,RtrFluxGuideNormal+i)]=asuint(normal[i]);
         }
     }
-    u_Flux[uint3(bin,RtrFluxGuideArea)]=asuint(inverseArea);
-    if(all(bin<f.grid.xy))u_Flux[uint3(bin,RtrFluxExactPresent)]=0;
+    u_FluxGuide[uint3(bin,RtrFluxGuideArea)]=asuint(inverseArea);
 }
 
 float RtrMatchFluxGuide(uint2 bin,uint instance,float3 relativePosition,float3 normal,float tolerance)
 {
-    float inverseArea=asfloat(u_Flux[uint3(bin,RtrFluxGuideArea)]);
+    float inverseArea=asfloat(u_FluxGuide[uint3(bin,RtrFluxGuideArea)]);
     if(!(inverseArea>0&&isfinite(inverseArea)))return 0;
     const bool directional=f.finite.x==0;
-    const bool sameInstance=!directional&&instance==u_Flux[uint3(bin,RtrFluxGuideInstance)];
+    const bool sameInstance=!directional&&instance==u_FluxGuide[uint3(bin,RtrFluxGuideInstance)];
     float3 binNormal;
     [unroll]for(uint i=0;i<3;++i)
-        binNormal[i]=asfloat(u_Flux[uint3(bin,RtrFluxGuideNormal+i)]);
-    const float plane=asfloat(u_Flux[uint3(bin,RtrFluxGuidePlane)]);
+        binNormal[i]=asfloat(u_FluxGuide[uint3(bin,RtrFluxGuideNormal+i)]);
+    const float plane=asfloat(u_FluxGuide[uint3(bin,RtrFluxGuidePlane)]);
     return RtrFluxMatchesReceiver(directional,sameInstance,dot(normal,binNormal),
         dot(binNormal,relativePosition)-plane,tolerance)?inverseArea:0;
 }
@@ -363,16 +363,16 @@ float3 RtrReconstructFlux(RtrFluxBilinearTaps taps,uint instance,float3 relative
 void RtrMergeDirectionalLevels(uint2 bin)
 {
     if(any(bin>=f.grid.xy))return;
-    const float inverseArea=asfloat(u_Flux[uint3(bin,RtrFluxGuideArea)]);
+    const float inverseArea=asfloat(u_FluxGuide[uint3(bin,RtrFluxGuideArea)]);
     float3 flux=0;
     if(inverseArea>0){
-        const uint instance=u_Flux[uint3(bin,RtrFluxGuideInstance)];
+        const uint instance=u_FluxGuide[uint3(bin,RtrFluxGuideInstance)];
         float3 normal;
         [unroll]for(uint i=0;i<3;++i)
-            normal[i]=asfloat(u_Flux[uint3(bin,RtrFluxGuideNormal+i)]);
+            normal[i]=asfloat(u_FluxGuide[uint3(bin,RtrFluxGuideNormal+i)]);
         const float2 uv=(float2(bin)+.5f)/float2(f.grid.xy);
         const float3 camera=RtrFluxCameraRay(uv*float2(g.grid.xy));
-        const float plane=asfloat(u_Flux[uint3(bin,RtrFluxGuidePlane)]);
+        const float plane=asfloat(u_FluxGuide[uint3(bin,RtrFluxGuidePlane)]);
         const float3 position=camera*(plane/dot(normal,camera));
         const float tolerance=RtrFluxPlaneTolerance(position);
         flux=float3(RtrOpticalFluxLoad(u_Flux,bin))*(f.inverseScale.xyz*inverseArea);

@@ -3,8 +3,6 @@ package top.ceroxe.rt.renderer.api;
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.util.Arrays;
-import java.util.HashMap;
-import java.util.Map;
 
 /** Closed oriented half-edge pairing and connected vertex stars, without per-link object graphs. */
 final class MeshTopology {
@@ -20,9 +18,8 @@ final class MeshTopology {
         }
         double scale = Math.max((double) maxX-minX, Math.max((double) maxY-minY, (double) maxZ-minZ));
         if (!(scale > 0) || !Double.isFinite(scale)) return false;
-        Map<Position, Integer> welded = new HashMap<>();
-        int[] vertexIds = new int[points.limit()/3];
-        Arrays.fill(vertexIds, -1);
+        var welded = new VertexWeld(points, indices.limit());
+        int[] vertexIds = welded.ids;
         // A corner's two neighbours in its vertex link are supplied by its paired incident edges.
         // Edge closure gives degree two; joining these corners proves that each star is one cycle.
         int[] parents = new int[indices.limit()];
@@ -31,9 +28,7 @@ final class MeshTopology {
         double volume = 0;
         for (int corner = 0; corner < indices.limit(); corner += 3) {
             int a = indices.get(corner), b = indices.get(corner+1), c = indices.get(corner+2);
-            int va = vertexId(points, a, vertexIds, welded);
-            int vb = vertexId(points, b, vertexIds, welded);
-            int vc = vertexId(points, c, vertexIds, welded);
+            int va = welded.id(a), vb = welded.id(b), vc = welded.id(c);
             if (va==vb || vb==vc || vc==va) return false;
             if (!edges.add(va, vb, corner, indices, vertexIds, parents)
                     || !edges.add(vb, vc, corner+1, indices, vertexIds, parents)
@@ -48,7 +43,7 @@ final class MeshTopology {
             volume+=ax*(by*cz-bz*cy)+ay*(bz*cx-bx*cz)+az*(bx*cy-by*cx);
         }
         if (!edges.closed()) return false;
-        int[] stars = new int[welded.size()];
+        int[] stars = new int[welded.size];
         Arrays.fill(stars, -1);
         for (int corner = 0; corner < indices.limit(); corner++) {
             int vertex = vertexIds[indices.get(corner)], root = root(parents, corner);
@@ -58,17 +53,70 @@ final class MeshTopology {
         return Math.abs(volume)>scale*scale*scale*1e-12;
     }
 
-    private static int vertexId(FloatBuffer points, int vertex, int[] ids, Map<Position, Integer> welded) {
-        if (ids[vertex]>=0) return ids[vertex];
-        int offset=vertex*3;
-        Position key=new Position(bits(points.get(offset)), bits(points.get(offset+1)), bits(points.get(offset+2)));
-        Integer id=welded.get(key);
-        if (id==null) { id=welded.size(); welded.put(key,id); }
-        return ids[vertex]=id;
-    }
-
     private static int bits(float value) { return Float.floatToIntBits(value==0 ? 0 : value); }
-    private record Position(int x, int y, int z) {}
+
+    private static final class VertexWeld {
+        private final FloatBuffer points;
+        private final int[] ids;
+        // A slot stores the index of the first vertex at that position, plus one.
+        // The input stays immutable, so the hash table need not copy any coordinates.
+        private int[] representatives;
+        private int size;
+
+        VertexWeld(FloatBuffer points, int corners) {
+            this.points = points;
+            ids = new int[points.limit() / 3];
+            Arrays.fill(ids, -1);
+            int expected = Math.min(256, Math.min(ids.length, corners));
+            int capacity = 16;
+            while (capacity * 2 / 3 < expected) capacity <<= 1;
+            representatives = new int[capacity];
+        }
+
+        int id(int vertex) {
+            if (ids[vertex] >= 0) return ids[vertex];
+            int offset = vertex * 3;
+            int x = bits(points.get(offset)), y = bits(points.get(offset + 1)), z = bits(points.get(offset + 2));
+            int slot = find(x, y, z);
+            int existing = representatives[slot];
+            if (existing != 0) return ids[vertex] = ids[existing - 1];
+            if (size >= representatives.length * 2L / 3) {
+                grow();
+                slot = find(x, y, z);
+            }
+            representatives[slot] = vertex + 1;
+            return ids[vertex] = size++;
+        }
+
+        private int find(int x, int y, int z) {
+            int mixed = (x * 0x9e3779b1) ^ Integer.rotateLeft(y * 0x85ebca77, 11)
+                    ^ Integer.rotateLeft(z * 0xc2b2ae3d, 22);
+            // Float coordinates on a grid have many zero low bits.
+            mixed = (mixed ^ (mixed >>> 16)) * 0x7feb352d;
+            mixed = (mixed ^ (mixed >>> 15)) * 0x846ca68b;
+            int mask = representatives.length - 1;
+            int slot = (mixed ^ (mixed >>> 16)) & mask;
+            while (representatives[slot] != 0) {
+                int offset = (representatives[slot] - 1) * 3;
+                if (bits(points.get(offset)) == x && bits(points.get(offset + 1)) == y
+                        && bits(points.get(offset + 2)) == z) break;
+                slot = (slot + 1) & mask;
+            }
+            return slot;
+        }
+
+        private void grow() {
+            if (representatives.length == (1 << 30)) throw new OutOfMemoryError("closed topology vertex index is too large");
+            int[] previous = representatives;
+            representatives = new int[previous.length * 2];
+            for (int vertex : previous) {
+                if (vertex == 0) continue;
+                int offset = (vertex - 1) * 3;
+                int slot = find(bits(points.get(offset)), bits(points.get(offset + 1)), bits(points.get(offset + 2)));
+                representatives[slot] = vertex;
+            }
+        }
+    }
 
     private static int next(int corner) { return corner%3==2 ? corner-2 : corner+1; }
     private static int root(int[] parents, int corner) {

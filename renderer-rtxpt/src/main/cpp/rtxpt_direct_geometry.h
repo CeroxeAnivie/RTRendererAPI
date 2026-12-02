@@ -1,11 +1,13 @@
 #pragma once
 
+#include "rtxpt_geometry_ranges.h"
+#include "rtxpt_geometry_overflow_heap.h"
+
 namespace rtr::upstream {
 // Transaction inputs are packed straight into their final native layout.
 // Mutable direct buffers preserve each mesh's ranges across compatible edits.
 // All writes execute after prior readers on the same graphics queue; the host
-// disallows reuse after a complete-renderer asynchronous prefix. No cache scan,
-// speculative reuse, queue polling, temporary scene, or intermediate channels.
+// seals partially occupied pages after a complete-renderer asynchronous prefix.
 class DirectGeometry final {
     using Mesh=donut::engine::MeshInfo;
     using Buffers=donut::engine::BufferGroup;
@@ -16,41 +18,51 @@ class DirectGeometry final {
     struct Page {
         nvrhi::BufferHandle buffer;
         std::shared_ptr<donut::engine::DescriptorHandle> descriptor;
-        uint64_t used=0;
+        std::shared_ptr<GeometryRanges> ranges;
+        uint64_t writeEpoch=0;
     };
-    Page m_vertexPage,m_indexPage;
-    // Mixed-size batches often leave useful space in a page. Append only past
-    // its high-water mark: live meshes and GPU readers keep their exact ranges.
-    std::array<std::array<Page,8>,2> m_openTails;
-    static uint64_t Remaining(const Page& p){return p.buffer?p.buffer->getDesc().byteSize-p.used:0;}
-    static void KeepTail(std::array<Page,8>& tails,Page page){
-        const auto free=Remaining(page);
-        if(free<256)return;
-        auto least=tails.begin();
-        for(auto it=tails.begin();it!=tails.end();++it){
-            if(!it->buffer){*it=std::move(page);return;}
-            if(Remaining(*it)<Remaining(*least))least=it;
-        }
-        if(free>Remaining(*least))*least=std::move(page);
-    }
     struct Pages {
         std::vector<Page> slots;
-        size_t next=0;
+        size_t current=0;
     };
-    std::array<Pages,4> m_pages;
-    // Keep overflow in the same fence-aware pool instead of repeatedly creating
-    // disposable buffers during sustained streaming. Bound extra retained storage
-    // to 96 MiB of vertices and 24 MiB of indices per managed scene.
-    std::array<Pages,2> m_overflow;
-    static constexpr size_t OverflowCapacity=24;
+    std::array<Pages,2> m_pages;
+    GeometryOverflowHeap m_overflow;
+    // Keep the previous prewarm and overflow byte budgets. Larger pages reduce
+    // both committed resource calls and per-page descriptors for the same bytes.
+    static constexpr std::array<size_t,2> PrewarmPages{64,68};
+    static constexpr size_t OverflowPages=24;
+    uint64_t m_writeEpoch=1;
     bool m_pagesPrepared=false;
-    struct Slice {nvrhi::BufferHandle buffer;std::shared_ptr<donut::engine::DescriptorHandle> descriptor;uint64_t offset;};
-    static constexpr uint64_t PageBytes(bool indices){return indices?256*1024:1024*1024;}
-    static Page CreatePage(nvrhi::IDevice* device,
-        const std::shared_ptr<donut::engine::DescriptorTableManager>& descriptors,uint64_t bytes,bool indices,bool prepare){
+    struct Lease {
+        std::shared_ptr<GeometryRanges> ranges;
+        GeometryRanges::Range range;
+
+        Lease()=default;
+        Lease(std::shared_ptr<GeometryRanges> owner,GeometryRanges::Range allocation)
+            :ranges(std::move(owner)),range(allocation){}
+        Lease(Lease&&)=default;
+        Lease& operator=(Lease&&)=delete;
+        ~Lease(){if(ranges)ranges->Release(range);}
+    };
+    // The host retains retired BufferGroups across both GPU queues. The range
+    // is returned only when the last owner of that published group releases it.
+    struct BatchBuffers final : Buffers {
+        Lease vertexLease,indexLease;
+        BatchBuffers(Lease vertex,Lease index)
+            :vertexLease(std::move(vertex)),indexLease(std::move(index)){}
+    };
+    struct Slice {
+        nvrhi::BufferHandle buffer;
+        std::shared_ptr<donut::engine::DescriptorHandle> descriptor;
+        uint64_t offset;
+        Lease lease;
+    };
+    static constexpr uint32_t PageBytes(bool indices){return indices?1024*1024:4*1024*1024;}
+    Page CreatePage(nvrhi::IDevice* device,
+        const std::shared_ptr<donut::engine::DescriptorTableManager>& descriptors,uint64_t bytes,bool indices,bool prepare,bool pooled){
         Page next;
         nvrhi::BufferDesc desc;
-        desc.byteSize=nvrhi::align<uint64_t>(std::max(bytes,PageBytes(indices)),256);
+        desc.byteSize=nvrhi::align<uint64_t>(bytes,256);
         desc.debugName=indices?"API direct index page":"API direct vertex page";
         desc.isVertexBuffer=!indices;desc.isIndexBuffer=indices;
         desc.format=indices?nvrhi::Format::R32_UINT:nvrhi::Format::UNKNOWN;
@@ -58,60 +70,64 @@ class DirectGeometry final {
         desc.initialState=nvrhi::ResourceStates::ShaderResource|nvrhi::ResourceStates::AccelStructBuildInput;
         desc.keepInitialState=true;
         {RtrDiagnostics::Scope allocation(prepare?RtrDiagnostics::ResourcePrebuild:RtrDiagnostics::BufferAllocate,
-                1,0,1,0,0,0,0,desc.byteSize);
-            next.buffer=device->createBuffer(desc);}
+                1,0,1,0,RtrDiagnostics::Identity(desc.debugName),0,0,desc.byteSize);
+            if(!pooled)next.buffer=m_overflow.Place(device,desc);
+            if(!next.buffer){
+                RtrDiagnostics::Scope committed(RtrDiagnostics::DefaultBufferCommitted,1,0,2,0,
+                    RtrDiagnostics::Identity(desc.debugName),0,RtrDiagnostics::Topology,desc.byteSize);
+                next.buffer=device->createBuffer(desc);
+            }}
         if(next.buffer&&descriptors){RtrDiagnostics::Scope allocation(RtrDiagnostics::DescriptorAllocate,1);
             next.descriptor=std::make_shared<donut::engine::DescriptorHandle>(descriptors->CreateDescriptorHandle(
                 nvrhi::BindingSetItem::RawBuffer_SRV(0,next.buffer)));}
+        if(next.buffer&&pooled)next.ranges=std::make_shared<GeometryRanges>(PageBytes(indices));
         return next;
     }
-    static Page Take(Pages& pages){
-        for(size_t probe=0;probe<pages.slots.size();++probe){
-            const size_t i=(pages.next+probe)%pages.slots.size();
-            const auto& slot=pages.slots[i];
-            // Retirement keeps the BufferGroup (and its descriptor) alive
-            // across both queues. Native command lists also hold buffer refs.
-            const bool descriptorFree=!slot.descriptor||slot.descriptor.use_count()==1;
-            if(descriptorFree&&slot.buffer->GetRefCount()==(slot.descriptor?2ul:1ul)){
-                pages.next=(i+1)%pages.slots.size();return slot;
-            }
+    std::optional<Slice> TryReserve(Page& page,uint32_t bytes){
+        // Across an unordered boundary, a live reader can transition the whole
+        // resource. A page may rejoin the current epoch once all prior owners
+        // and native command lists have let go of it.
+        if(page.writeEpoch!=m_writeEpoch){
+            const bool descriptorFree=!page.descriptor||page.descriptor.use_count()==1;
+            if(!descriptorFree||page.buffer->GetRefCount()!=(page.descriptor?2ul:1ul))return {};
         }
-        return {};
+        auto range=page.ranges->Acquire(bytes);
+        if(!range)return {};
+        page.writeEpoch=m_writeEpoch;
+        return Slice{page.buffer,page.descriptor,range->ByteOffset(),Lease(page.ranges,*range)};
     }
     Slice Reserve(nvrhi::IDevice* device,
         const std::shared_ptr<donut::engine::DescriptorTableManager>& descriptors,uint64_t bytes,bool indices){
-        auto& page=indices?m_indexPage:m_vertexPage;
-        const uint64_t stride=nvrhi::align<uint64_t>(bytes,16);
-        if(!page.buffer||stride>page.buffer->getDesc().byteSize-page.used){
-            const auto minimum=PageBytes(indices);
-            const size_t type=indices?1:0;
-            Page next;
-            auto& tails=m_openTails[type];
-            auto best=tails.end();
-            for(auto it=tails.begin();it!=tails.end();++it){
-                const auto free=Remaining(*it);
-                if(it->buffer&&free>=stride&&(best==tails.end()||free<Remaining(*best)))best=it;
+        if(bytes<=PageBytes(indices)){
+            auto& pages=m_pages[indices];
+            const auto size=pages.slots.size();
+            {
+                RtrDiagnostics::Scope acquire(RtrDiagnostics::PoolAcquire,1,0,2,0,0,0,0,bytes);
+                for(size_t probe=0;probe<size;++probe){
+                    const size_t i=(pages.current+probe)%size;
+                    if(auto slice=TryReserve(pages.slots[i],uint32_t(bytes))){
+                        pages.current=i;
+                        acquire.event[11]|=RtrDiagnostics::CacheHit;
+                        return std::move(*slice);
+                    }
+                }
+                acquire.event[11]|=RtrDiagnostics::CacheMiss;
             }
-            if(best!=tails.end())next=std::exchange(*best,Page{});
-            // Oversize one-off pages must not pin arbitrarily large buffers here.
-            if(page.buffer&&page.buffer->getDesc().byteSize<=4*minimum)KeepTail(tails,std::move(page));
-            if(!next.buffer&&stride<=minimum)next=Take(m_pages[type]);
-            if(!next.buffer&&stride<=4*minimum){
-                next=Take(m_pages[type+2]);
-                if(!next.buffer)next=Take(m_overflow[type]);
+            if(size<PrewarmPages[indices]+OverflowPages){
+                auto page=CreatePage(device,descriptors,PageBytes(indices),indices,false,true);
+                if(page.buffer){
+                    auto range=page.ranges->Acquire(uint32_t(bytes));
+                    page.writeEpoch=m_writeEpoch;
+                    Slice slice{page.buffer,page.descriptor,range->ByteOffset(),Lease(page.ranges,*range)};
+                    pages.slots.push_back(std::move(page));
+                    pages.current=size;
+                    return slice;
+                }
             }
-            {RtrDiagnostics::Scope acquire(RtrDiagnostics::PoolAcquire,1,0,2,0,0,0,0,stride);
-                acquire.event[11]|=next.buffer?RtrDiagnostics::CacheHit:RtrDiagnostics::CacheMiss;}
-            auto& overflow=m_overflow[type].slots;
-            if(!next.buffer&&stride<=4*minimum&&overflow.size()<OverflowCapacity){
-                next=CreatePage(device,descriptors,4*minimum,indices,false);
-                if(next.buffer)overflow.push_back(next);
-            }
-            if(!next.buffer)next=CreatePage(device,descriptors,stride,indices,false);
-            if(!next.buffer)throw std::runtime_error("Direct geometry page allocation failed");
-            page=std::move(next);
         }
-        Slice slice{page.buffer,page.descriptor,page.used};page.used+=stride;return slice;
+        auto page=CreatePage(device,descriptors,bytes,indices,false,false);
+        if(!page.buffer)throw std::runtime_error("Direct geometry page allocation failed");
+        return {std::move(page.buffer),std::move(page.descriptor),0,{}};
     }
     static bool Same(const AuthoredMeshInputs::FloatView& a,const AuthoredMeshInputs::FloatView& b){
         return a.size()==b.size()&&(a.empty()||std::memcmp(a.data(),b.data(),a.size()*sizeof(float))==0);
@@ -135,16 +151,26 @@ class DirectGeometry final {
     static size_t Stride(Attribute attribute){
         switch(attribute){case Attribute::Position:return 12;case Attribute::TexCoord1:return 8;default:return 4;}
     }
+    static const void* NativeChannel(const AuthoredMeshInputs& input,Attribute attribute){
+        if(input.flatExpanded)return nullptr;
+        switch(attribute){
+        case Attribute::Position:return input.positions.data();
+        case Attribute::TexCoord1:return input.uv.data();
+        case Attribute::Normal:return input.packedNormals.data;
+        default:return nullptr;
+        }
+    }
     static void Pack(uint8_t* target,const AuthoredMeshInputs& input,Attribute attribute){
         const size_t vertices=input.OutputVertices();
+        if(const auto* source=NativeChannel(input,attribute)){
+            std::memcpy(target,source,vertices*Stride(attribute));return;
+        }
         if(attribute==Attribute::Position){
-            if(!input.flatExpanded)std::memcpy(target,input.positions.data(),vertices*12);
-            else for(size_t v=0;v<vertices;++v)std::memcpy(target+v*12,input.positions.data()+size_t(input.SourceVertex(v))*12,12);
+            for(size_t v=0;v<vertices;++v)std::memcpy(target+v*12,input.positions.data()+size_t(input.SourceVertex(v))*12,12);
             return;
         }
         if(attribute==Attribute::TexCoord1){
-            if(!input.flatExpanded)std::memcpy(target,input.uv.data(),vertices*8);
-            else for(size_t v=0;v<vertices;++v)std::memcpy(target+v*8,input.uv.data()+size_t(input.SourceVertex(v))*8,8);
+            for(size_t v=0;v<vertices;++v)std::memcpy(target+v*8,input.uv.data()+size_t(input.SourceVertex(v))*8,8);
             return;
         }
         for(size_t v=0;v<vertices;++v){
@@ -169,15 +195,19 @@ class DirectGeometry final {
             if(!(mesh.directDirtyChannels&(1u<<channel)))continue;
             const auto& range=mesh.buffers->getVertexBufferRange(channels[channel]);if(!range.byteSize)continue;
             const auto stride=Stride(channels[channel]),size=size_t(mesh.totalVertices)*stride;
-            m_vertices.resize(size);Pack(m_vertices.data(),input,channels[channel]);
-            commands->writeBuffer(mesh.buffers->vertexBuffer,m_vertices.data(),size,range.byteOffset+size_t(mesh.vertexOffset)*stride);
+            const void* source=NativeChannel(input,channels[channel]);
+            if(!source){m_vertices.resize(size);Pack(m_vertices.data(),input,channels[channel]);source=m_vertices.data();}
+            commands->writeBuffer(mesh.buffers->vertexBuffer,source,size,range.byteOffset+size_t(mesh.vertexOffset)*stride);
             bytes+=size;vertexWritten=true;
         }
         bool indexWritten=(mesh.directDirtyChannels&16)!=0;
         if(indexWritten){
-            m_indices.resize(input.indexCount);PackIndices(m_indices.data(),input);
-            commands->writeBuffer(mesh.buffers->indexBuffer,m_indices.data(),m_indices.size()*4,size_t(mesh.indexOffset)*4);
-            bytes+=m_indices.size()*4;
+            const void* source;
+            if(!input.flatExpanded&&input.indices.size()==1)source=input.indices.front().data;
+            else{m_indices.resize(input.indexCount);PackIndices(m_indices.data(),input);source=m_indices.data();}
+            const size_t size=size_t(input.indexCount)*4;
+            commands->writeBuffer(mesh.buffers->indexBuffer,source,size,size_t(mesh.indexOffset)*4);
+            bytes+=size;
         }
         const auto objects=uint64_t(vertexWritten)+uint64_t(indexWritten);
         if(objects){upload.event[8]=objects;upload.event[21]=bytes;
@@ -191,13 +221,22 @@ class DirectGeometry final {
         const std::shared_ptr<donut::engine::DescriptorTableManager>& descriptors,
         const std::vector<std::shared_ptr<Mesh>>& batch,uint32_t layout,size_t vertices,size_t indices,
         RtrDiagnostics::Scope& total){
-        auto shared=batch.front()->buffers;
+        Buffers layoutRanges;
         uint64_t vertexBytes=0;
-        const auto append=[&](Attribute attribute,size_t stride){auto& range=shared->getVertexBufferRange(attribute);
+        const auto append=[&](Attribute attribute,size_t stride){auto& range=layoutRanges.getVertexBufferRange(attribute);
             range.byteOffset=vertexBytes;range.byteSize=nvrhi::align<uint64_t>(vertices*stride,16);vertexBytes+=range.byteSize;};
         append(Attribute::Position,12);append(Attribute::Normal,4);
         if(layout&2)append(Attribute::Tangent,4);if(layout&4)append(Attribute::TexCoord1,8);
-        m_vertices.assign(size_t(vertexBytes),0);m_indices.resize(indices);
+        auto vertex=Reserve(device,descriptors,vertexBytes,false),index=Reserve(device,descriptors,indices*4,true);
+        auto shared=std::make_shared<BatchBuffers>(std::move(vertex.lease),std::move(index.lease));
+        shared->vertexBufferRanges=layoutRanges.vertexBufferRanges;
+        m_vertices.resize(size_t(vertexBytes));m_indices.resize(indices);
+        // All payload bytes below are overwritten. Only the inter-channel alignment is padding.
+        for(auto attribute:{Attribute::Position,Attribute::Normal,Attribute::Tangent,Attribute::TexCoord1}){
+            const auto& range=shared->getVertexBufferRange(attribute);if(!range.byteSize)continue;
+            const size_t used=vertices*Stride(attribute);
+            std::memset(m_vertices.data()+range.byteOffset+used,0,range.byteSize-used);
+        }
         size_t vertexOffset=0,indexOffset=0;
         for(const auto& base:batch){auto& mesh=static_cast<AuthoredMeshInfo&>(*base);const auto& input=*mesh.pendingInputs;
             for(auto attribute:{Attribute::Position,Attribute::Normal,Attribute::Tangent,Attribute::TexCoord1}){
@@ -208,7 +247,6 @@ class DirectGeometry final {
             mesh.vertexOffset=uint32_t(vertexOffset);mesh.indexOffset=uint32_t(indexOffset);
             mesh.buffers=shared;vertexOffset+=mesh.totalVertices;indexOffset+=mesh.totalIndices;
         }
-        const auto vertex=Reserve(device,descriptors,vertexBytes,false),index=Reserve(device,descriptors,indices*4,true);
         shared->vertexBuffer=vertex.buffer;shared->indexBuffer=index.buffer;
         shared->vertexBufferDescriptor=vertex.descriptor;shared->indexBufferDescriptor=index.descriptor;
         for(auto attribute:{Attribute::Position,Attribute::Normal,Attribute::Tangent,Attribute::TexCoord1}){
@@ -222,19 +260,20 @@ class DirectGeometry final {
         if(m_written.insert(shared->vertexBuffer.Get()).second)++total.event[8];
         if(m_written.insert(shared->indexBuffer.Get()).second)++total.event[8];
         for(const auto& base:batch){auto& mesh=static_cast<AuthoredMeshInfo&>(*base);
-            mesh.directAttributeSizes=mesh.pendingInputs->AttributeSizes();mesh.pendingInputs.reset();
+            mesh.directVertexCapacity=mesh.totalVertices;mesh.directIndexCapacity=mesh.totalIndices;
+            mesh.directLayout=mesh.pendingInputs->Layout();mesh.pendingInputs.reset();
             mesh.mutableDirectStorage=true;mesh.directDirtyChannels=0;}
     }
 public:
     void PreparePages(nvrhi::IDevice* device,const std::shared_ptr<donut::engine::DescriptorTableManager>& descriptors){
         if(m_pagesPrepared)return;
         m_pagesPrepared=true;
-        constexpr std::array<size_t,4> capacity{224,224,8,12};
+        m_overflow.Prepare(device);
         for(size_t type=0;type<m_pages.size();++type){
-            auto& slots=m_pages[type].slots;slots.reserve(capacity[type]);
-            const bool indices=(type&1)!=0;
-            for(size_t i=0;i<capacity[type];++i){
-                auto page=CreatePage(device,descriptors,PageBytes(indices)*(type>=2?4:1),indices,true);
+            auto& slots=m_pages[type].slots;slots.reserve(PrewarmPages[type]+OverflowPages);
+            const bool indices=type==1;
+            while(slots.size()<PrewarmPages[type]){
+                auto page=CreatePage(device,descriptors,PageBytes(indices),indices,true,true);
                 if(!page.buffer)break;
                 slots.push_back(std::move(page));
             }
@@ -242,9 +281,8 @@ public:
     }
     void SetOrderedWrites(bool ordered){
         // Separate queues transition whole resources, even for disjoint ranges.
-        // After an asynchronous reader, append only to fresh resources; older
-        // BufferGroups and native submissions continue owning their old pages.
-        if(!ordered){m_vertexPage={};m_indexPage={};m_openTails={};}
+        // Seal previously writable pages while their asynchronous readers live.
+        if(!ordered)++m_writeEpoch;
     }
     static uint32_t ChangedChannels(const AuthoredMeshInputs& before,const AuthoredMeshInputs& after){
         // The output expansion map changes every packed channel even when its

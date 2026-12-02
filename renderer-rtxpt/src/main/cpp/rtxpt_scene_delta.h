@@ -13,22 +13,15 @@ struct RtrSceneRowChanges {
     // Pose/current mesh inputs for direct TLAS translation, separate from
     // owner/index changes consumed by receiver metadata.
     std::vector<std::shared_ptr<donut::engine::MeshInstance>> tlasInstances;
+    // Physical inputs to the world-space medium bounds, by leaf identity:
+    // new/rebound leaf, current pose, or in-place edits to local bounds.
+    // A dense slot or BLAS address change alone leaves these inputs intact.
+    std::vector<std::shared_ptr<donut::engine::MeshInstance>> boundsInstances;
     uint64_t revision=0;
     bool snapshot=false,prepared=false;
-    void Clear(){meshes.clear();instances.clear();tlasInstances.clear();snapshot=false;prepared=false;}
-};
-
-// API-owned owner-thread journal. The unmodified upstream graph owns indices;
-// explicit retire callbacks remove old identities before collecting new slots.
-struct RtrSceneDelta {
-    // Collection visits each original graph instance exactly once. A reusable
-    // linear journal needs neither identity hashing nor one heap node per row.
-    struct InstanceChange {
-        std::shared_ptr<donut::engine::MeshInstance> instance;
-        // unordered_map node references survive rehash. Collection and upload
-        // run on one owner thread without intervening identity retirement.
-        uint32_t* previousSlot=nullptr;
-    };
-    std::vector<InstanceChange> instances;
-    void Clear(){instances.clear();}
+    // Reallocating native tables republishes all poses and acceleration inputs,
+    // while the independent receiver buffers retain their previous rows.
+    bool spatialSnapshot=false;
+    bool RequiresSpatialSnapshot()const{return snapshot||spatialSnapshot;}
+    void Clear(){meshes.clear();instances.clear();tlasInstances.clear();boundsInstances.clear();snapshot=false;prepared=false;spatialSnapshot=false;}
 };
