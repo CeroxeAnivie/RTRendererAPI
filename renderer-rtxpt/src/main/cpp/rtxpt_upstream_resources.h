@@ -281,6 +281,7 @@ public:
     void SetFrameWorkers(donut::engine::ThreadPool* workers){m_frameWorkers=workers;}
     void PrepareDirectGeometryPages(){m_directGeometry.PreparePages(m_Device,m_DescriptorTable);}
     void SetDirectGeometry(bool enabled,bool inPlace){
+        if(m_directGeometryEnabled&&!enabled)if(auto* registry=dynamic_cast<AuthoredSceneGraph*>(GetSceneGraph().get()))registry->InvalidateUnitRows();
         m_directGeometryEnabled=enabled;m_directInPlace=inPlace;m_directGeometry.SetOrderedWrites(enabled&&inPlace);
     }
     bool CanUpdateDirectGeometry(const donut::engine::MeshInfo& resident,const donut::engine::MeshInfo& incoming)const{
@@ -312,7 +313,21 @@ public:
         const bool rootTransformPending=root&&(root->GetDirtyFlags()&donut::engine::SceneGraphNode::DirtyFlags::LocalTransform)!=0;
         if(structurePending && m_directGeometryEnabled && m_tableJournalReady && GetSceneGraph()->GetSkinnedMeshInstances().empty())
             RestorePublishedInstanceSlots(*GetSceneGraph());
-        {RtrDiagnostics::Scope graphScope(RtrDiagnostics::SceneGraphRefresh,m_dirtyInstanceInputs.size(),GetSceneGraph()->GetMeshInstances().size());RefreshSceneGraph(frameIndex);}
+        auto* registry=dynamic_cast<AuthoredSceneGraph*>(GetSceneGraph().get());
+        bool unitRefresh=false;
+        {RtrDiagnostics::Scope graphScope(RtrDiagnostics::SceneGraphRefresh,m_dirtyInstanceInputs.size(),GetSceneGraph()->GetMeshInstances().size());
+            if(structurePending&&registry&&m_directGeometryEnabled&&m_tableJournalReady&&FitsNativeTables()){
+                const bool transformsPending=registry->HasPendingTransformChanges();
+                m_unplacedGeometryBlocks.clear();
+                unitRefresh=registry->RefreshUnitRows(frameIndex,[&](const auto& entry,size_t index){
+                    if(index<m_geometryJournal.size()&&SameOwner(m_geometryJournal[index].owner,entry.mesh->geometries.front()))return;
+                    m_unplacedGeometryBlocks.push_back(&entry.mesh);
+                    registry->VisitMeshInstances(entry.mesh.get(),[&](const auto& instance){m_dirtyInstanceInputs.push_back(instance);});
+                });
+                if(unitRefresh){m_SceneStructureChanged=true;m_SceneTransformsChanged=transformsPending;graphScope.event[11]|=RtrDiagnostics::CacheHit;}
+            }
+            if(!unitRefresh)RefreshSceneGraph(frameIndex);
+        }
         // A light-only initial graph has no native table rows. Donut does not
         // allocate zero-sized tables, so its full structure upload would pass
         // null buffers to writeBuffer. Publish the empty journals directly;
@@ -345,7 +360,7 @@ public:
         m_geometryUploadRuns.Clear();
         uint64_t written=0,examined=0;
         {RtrDiagnostics::Scope rows(RtrDiagnostics::SceneGeometryRows);
-            if(structurePending&&m_directGeometryEnabled)RestorePublishedGeometryBlocks();
+            if(structurePending&&m_directGeometryEnabled&&!unitRefresh)RestorePublishedGeometryBlocks();
             m_geometryJournal.resize(GetSceneGraph()->GetGeometryCount());
             const auto reconcile=[&](const auto& mesh){
                 mesh->buffers->instanceBuffer=m_InstanceBuffer;
@@ -369,7 +384,9 @@ public:
             rows.event[8]=written;rows.event[9]=examined;rows.event[11]|=RtrDiagnostics::CacheHit;
         }
         WriteChangedGeometryRows(commands,written);
-        RefreshInstanceRows(commands,true,structurePending||rootTransformPending,rootTransformPending);CompleteRowPublication();
+        RefreshInstanceRows(commands,true,structurePending||rootTransformPending,rootTransformPending);
+        if(structurePending&&!unitRefresh&&m_directGeometryEnabled&&registry)registry->AdoptPublishedUnitRows();
+        CompleteRowPublication();
         m_preparedFrameIndex=frameIndex;m_preparedFrameValid=finalFramePreparation;
     }
     bool RefreshPreparedTransforms(nvrhi::ICommandList* commands,uint32_t frameIndex){
@@ -612,7 +629,11 @@ private:
             }
             if(NeedsPoseConvergence(row))m_convergingInstances.push_back(instance);
         }
-        m_tableJournalReady=true;m_materialRowsPending=false;CompleteRowPublication();
+        m_tableJournalReady=true;m_materialRowsPending=false;
+        if(auto* registry=dynamic_cast<AuthoredSceneGraph*>(GetSceneGraph().get())){
+            if(m_directGeometryEnabled)registry->AdoptPublishedUnitRows();else registry->InvalidateUnitRows();
+        }
+        CompleteRowPublication();
     }
     bool RefreshMaterialRows(nvrhi::ICommandList* commands,bool registryChanged=false){
         uint64_t written=0;

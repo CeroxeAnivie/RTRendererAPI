@@ -6,10 +6,10 @@ rtr_apply_authorized_offline_preferences_patch()
 include("${CMAKE_CURRENT_LIST_DIR}/../../../../tools/RtxptPipelineCachePatch.cmake")
 rtr_apply_authorized_pipeline_cache_patch("${CMAKE_CURRENT_LIST_DIR}")
 find_package(JNI REQUIRED COMPONENTS JVM)
-add_library(rtrenderer_rtxpt SHARED "${CMAKE_CURRENT_LIST_DIR}/rtxpt_upstream_jni.cpp")
+add_library(rtrenderer_rtxpt SHARED "${CMAKE_CURRENT_LIST_DIR}/rtxpt_upstream_jni.cpp" "${CMAKE_CURRENT_LIST_DIR}/rtxpt_dense_graph_refresh.cpp")
 target_link_libraries(rtrenderer_rtxpt PRIVATE RtxptCore d3d12 dxgi)
 if(MSVC)
-    target_compile_options(rtrenderer_rtxpt PRIVATE /bigobj)
+    target_compile_options(rtrenderer_rtxpt PRIVATE /bigobj /utf-8)
     # Donut explicitly loads the signed SL DLL only when its session needs it.
     # Standard delay imports keep unused independent-lighting sessions offline.
     target_link_options(rtrenderer_rtxpt PRIVATE "/DELAYLOAD:sl.interposer.dll" "/PDBALTPATH:rtrenderer_rtxpt.pdb")
@@ -43,6 +43,7 @@ set_target_properties(rtr_resource_protocol_selftest PROPERTIES
 
 set(rtr_cpu_test_dir "${CMAKE_CURRENT_LIST_DIR}/../../test/cpp")
 add_executable(RtrAuthoredNodeGroupsSelfTest EXCLUDE_FROM_ALL
+    "${CMAKE_CURRENT_LIST_DIR}/rtxpt_dense_graph_refresh.cpp"
     "${rtr_cpu_test_dir}/RtrAuthoredNodeGroupsSelfTest.cpp")
 target_compile_features(RtrAuthoredNodeGroupsSelfTest PRIVATE cxx_std_20)
 target_link_libraries(RtrAuthoredNodeGroupsSelfTest PRIVATE donut_engine)
