@@ -134,6 +134,16 @@ public final class RtxptAdapterSelfTest {
             "Encoding changes preserve reconstruction metadata contract");
         var fog=DistanceFogState.builder().opacity(.75f).sphericalRange(5,10).cylindricalRange(8,20).build();
         var frame=frame(0).toBuilder().fog(fog).build();
+        var exterior=fog.toBuilder().exteriorMedium(.2f,.1f,.3f,.5f).build();
+        require(exterior.equals(exterior.toBuilder().build())&&!exterior.equals(fog),"Exterior state survives copying");
+        rejected(()->fog.toBuilder().exteriorMedium(-1,0,0,0).build(),"Negative exterior extinction");
+        rejected(()->fog.toBuilder().exteriorMedium(1,Float.NaN,0,0).build(),"Nonfinite exterior source");
+        var optical=new NativeLightingPlan(16,12,java.util.Set.of(NativeLightingPlan.Signal.DIELECTRIC_RADIANCE),0,6,0,NativeLightingStyle.defaults(),original.sun(),null);
+        var exteriorFrame=frame.toBuilder().fog(exterior).build();
+        var opticalWords=RtxptNativeLightingParameters.pack(optical,exteriorFrame);
+        require(opticalWords.length==103&&opticalWords[98]==0&&opticalWords[99]==.1f&&opticalWords[100]==.3f
+            &&opticalWords[101]==.5f&&opticalWords[102]==.2f,"Exterior medium reaches the dielectric shader ABI");
+        require(RtxptNativeLightingParameters.pack(original,exteriorFrame).length==98,"Non-optical pass omits exterior parameters");
         rejected(()->RtxptInputContract.validateFrame(frame),"Beauty cannot silently accept frame-local signal fog");
         RtxptInputContract.validateFrame(frame,true);
         var words=RtxptNativeLightingParameters.pack(coverage,frame);

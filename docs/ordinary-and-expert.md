@@ -17,4 +17,14 @@
 
 曝光使用 `RtxptAccess.exposureState()` 和 `setExposureOffset()`；呈现状态使用 `presentationState()`。FG 请求、激活与最终呈现帧数分别解释。
 
+## 设置何时生效
+
+| 生效范围 | 设置与入口 |
+| --- | --- |
+| 同一会话 | `SceneTransaction` 更新材质、纹理、实例和光源。`RenderFrameRequest` 更新相机、环境、距离雾及瞬态几何。RTXPT 可通过 `RtxptAccess.setExposureOffset()` 调整曝光补偿。 |
+| 同一有限光照会话 | `NativeLightingControl.nativeLightingPlan()` 替换输出信号、网格尺寸、采样、光照风格和方向光。新计划随之后的提交生效。GI 重建通过 `lightingReconstruction()` 和 `lightingReconstructionScale()` 调整，DLSS RR 需要材质已应用的漫射输出。`SparseLightingControl.apply()` 在场景事务中增删局部光源。 |
+| 新建渲染会话 | 通过 `RendererConfig` 选择完整路径追踪的采样、反弹次数、降噪、帧重建、帧生成、低延迟、光线重排、缓存和资产预算。切换 provider、原生或解析 beauty 路线也需要新会话。调用方可在同一 JVM 退役旧会话后创建新会话。 |
+
+使用共享输出时，先完成 GPU 消费并归还对应租约，再关闭旧会话。更换已经载入的本机库需要重启 JVM。
+
 8.0.0 不提供旧 Vulkan 组合器、自动场景路由、私有 shader ABI 或内部资源池探针。详见[Java 指南](Java.md)与[兼容性](COMPATIBILITY.md)。

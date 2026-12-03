@@ -40,6 +40,7 @@ public final class RtxptDielectricTransportNativeSelfTest {
                         Files.createDirectories(Path.of(args[1]).toAbsolutePath()));
                 case "bridge-immersed" -> verifyImmersedBridge(Files.createDirectories(Path.of(args[1]).toAbsolutePath()));
                 case "bridge-environment" -> verifyEnvironmentBridge(Files.createDirectories(Path.of(args[1]).toAbsolutePath()));
+                case "bridge-exterior" -> verifyExteriorMedium(Files.createDirectories(Path.of(args[1]).toAbsolutePath()));
                 default -> throw new IllegalArgumentException("Unknown dielectric test mode: " + args[0]);
             }
             return;
@@ -437,6 +438,43 @@ public final class RtxptDielectricTransportNativeSelfTest {
         return exitPower * eta * eta;
     }
 
+    private static void verifyExteriorMedium(Path output) throws Exception {
+        var signal = NativeLightingPlan.Signal.DIELECTRIC_RADIANCE;
+        var plan = new NativeLightingPlan(SIZE, SIZE, Set.of(signal), 0, 32, 0, NativeLightingStyle.defaults());
+        var fog = DistanceFogState.builder().exteriorMedium(.2f, .1f, .3f, 1.5f).build();
+        try (var renderer = (RtxptRenderer) RtxptRenderers.openNativeLighting(plan)) {
+            var control = renderer.extension(NativeLightingControl.class).orElseThrow();
+            for (int test = 0; test < 3; test++) {
+                boolean inside = test != 0;
+                boolean insideReceiver = test == 2;
+                int revision = test + 1, sequence = revision * 2;
+                var fixture = new BridgeFixture(renderer, control, output, bridgeCamera(inside ? .5f : 4f, false));
+                // Index matching isolates the analytic air term from Fresnel and eta factors.
+                var scene = background(revision, false, insideReceiver ? .25f : -4f)
+                        .upsert(slab(SLAB, 1, 1, 1, Rgb.ZERO, 2)).build();
+                require(renderer.apply(scene).acceptedSceneRevision() == revision, "Exterior scene revision");
+                var roles = BridgeFixture.targetRoles(false);
+                roles.add(BridgeFixture.volumeRole(SLAB, BridgeFixture.BOUNDARY_ROLE));
+                control.publishLightingAttributes(new NativeLightingPublication(revision, roles, List.of(), null, null));
+                var media = inside ? List.of(SLAB) : List.<Long>of();
+                fixture.submit(sequence, revision, media, EnvironmentState.neutral());
+                fixture.checkLease(sequence, Set.of(signal));
+                if (!inside) near("clear control", center(fixture.read("exterior-clear", BRIDGE_RADIANCE))[0], EMITTER_RADIANCE, .002);
+                fixture.submit(sequence + 1, revision, media, EnvironmentState.neutral(), fog);
+                fixture.checkLease(sequence + 1, Set.of(signal));
+                String name = insideReceiver ? "immersed-floor" : inside ? "immersed-to-land" : "land-through-slab";
+                double[] rgb = center(fixture.read(name, BRIDGE_RADIANCE));
+                fixture.expectDistance(name, insideReceiver ? -.25 : inside ? .5 : 3);
+                double t = Math.exp(-fog.exteriorExtinction() * (inside ? 4 : 7));
+                double[] source = {fog.exteriorRed(), fog.exteriorGreen(), fog.exteriorBlue()};
+                for (int c = 0; c < 3; c++) near(name + " RGB " + c, rgb[c],
+                        insideReceiver ? 1 : t * EMITTER_RADIANCE + (1-t) * source[c], .002);
+                System.out.println(name + " GPU RGB " + Arrays.toString(rgb));
+            }
+        }
+        System.out.println("DIELECTRIC_EXTERIOR_NATIVE PASS cases=3");
+    }
+
     private static final class BridgeFixture {
         private static final int BOUNDARY_ROLE = NativeLightingPublication.Instance.DIELECTRIC_BOUNDARY;
         private final RtxptRenderer renderer;
@@ -510,8 +548,12 @@ public final class RtxptDielectricTransportNativeSelfTest {
         }
 
         void submit(long sequence, long revision, List<Long> cameraMedia, EnvironmentState environment) {
+            submit(sequence, revision, cameraMedia, environment, DistanceFogState.disabled());
+        }
+
+        void submit(long sequence, long revision, List<Long> cameraMedia, EnvironmentState environment, DistanceFogState fog) {
             var request = RenderFrameRequest.builder(sequence, SIZE, SIZE, camera)
-                    .environment(environment).minimumSceneRevision(revision);
+                    .environment(environment).fog(fog).minimumSceneRevision(revision);
             if (cameraMedia != null) request.cameraMediumInstanceIds(cameraMedia);
             renderer.submit(request.build());
             renderer.extension(RtxptAccess.class).orElseThrow().awaitIdle();

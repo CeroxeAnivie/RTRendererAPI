@@ -9,7 +9,6 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.LinkedHashMap;
 import java.util.HexFormat;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.zip.ZipFile;
@@ -21,10 +20,6 @@ final class RtxptRuntimeBundle {
     private static final Set<Path> VERIFIED_CACHES = new java.util.HashSet<>();
     private RtxptRuntimeBundle() { }
 
-    static boolean packaged() {
-        return RtxptRuntimeBundle.class.getResource(ROOT + "rtxpt-runtime.sha256") != null;
-    }
-
     static Path cacheRoot(Path requested) {
         if (requested != null) return requested.toAbsolutePath().normalize();
         var local = System.getenv("LOCALAPPDATA");
@@ -34,13 +29,10 @@ final class RtxptRuntimeBundle {
     }
 
     static synchronized Path extract(Path cacheRoot) {
-        if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("windows")
-                || !java.util.Set.of("amd64", "x86_64").contains(System.getProperty("os.arch", "").toLowerCase(Locale.ROOT)))
-            throw new IllegalStateException("The packaged RTXPT backend requires Windows x86-64");
         try {
             String digest;
             try (var input = RtxptRuntimeBundle.class.getResourceAsStream(ROOT + "rtxpt-runtime.sha256")) {
-                if (input == null) throw new IOException("RTXPT native runtime is not packaged in this JAR");
+                if (input == null) throw new IOException("No packaged RTXPT runtime; set top.ceroxe.rt.rtxpt.runtime to the prepared bin directory when running from source");
                 digest = new String(input.readAllBytes(), US_ASCII).strip();
             }
             if (!digest.matches("[0-9a-f]{64}")) throw new IOException("Invalid RTXPT archive digest");

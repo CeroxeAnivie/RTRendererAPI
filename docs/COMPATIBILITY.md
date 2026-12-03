@@ -6,6 +6,8 @@
 
 - 依赖 `renderer-rtxpt`，由它带入同版本 `renderer-api`。
 - 8.0.0 是破坏性升级；不要混用 7.x provider、原生 DLL、私有 shader ABI 或源码 overlay。
+- 8.0.0 的 Java provider 与原生桥接需成套更新。当前桥接使用内部 JNI ABI 11，不加载旧 DLL。
+- `top.ceroxe.rt.rtxpt.bridge` 已移除。验证本地构建时，通过 `top.ceroxe.rt.rtxpt.runtime` 指定完整运行时目录。
 - 旧 `renderer-core`、`renderer-nvidia`、Vulkan 后端、双后端路由和组合器不属于 8.0.0 运行图。
 - 按[运行时契约](runtime-distribution.md)从专用 JVM 宿主启动。显式选择的运行时不完整时启动失败，不回退到旧开发目录。
 
@@ -18,6 +20,10 @@
 质量参数以 `PathTracingQualityOptions` 当前公开字段为准。旧 exactOpticalInterfaces、SCENE_ANALYTIC、pointLimit、directionalStrata 和自定义 SHaRC 容量/训练参数不再提供；原生 SHaRC 启停保留。
 
 NativeLighting、Sparse 和共享同步作为外部桥接能力提供，不等同于 RTXPT 原生光照算法。共享输出须核对 sequence、scene revision、attribute generation、clock、格式与尺寸，并按 GPU completion 归还租约。
+
+有限光照的 DLSS Ray Reconstruction 通过 `NativeLightingControl.lightingReconstruction(DLSS_RR)` 显式选择；先用 `openNativeLighting(...)` 建立会话，再在首帧前设置。不再提供 `openReconstructedNativeLighting(...)` 快捷入口。
+
+`SparseLightSource` 的自定义构造统一使用完整参数。点光源仍可通过 `SparseLightSource.point(...)` 创建。迁移省略可见性半径的旧调用时，传 `-1` 沿用发光体自身尺寸。省略可见性、衰减和层的旧调用分别补 `NEAREST_POINT`、`INVERSE_SQUARE_FINITE` 和 `STATIC`。
 
 网格定义与实例成员资格分别管理。移除最后一个实例不会删除仍声明的网格；再次使用相同定义可复用已导入输入。调用方应在资源真正淘汰时发送 `removeMesh`，或通过场景 reset 释放定义。原生层保留全部活跃语义变体，每个已声明网格最多额外保留一个休眠变体；休眠实例不进入追踪图。休眠期间的几何修改在再次激活时上传并构建，不能继续使用旧几何。此生命周期不等同于显存预算或 FPS 保证。
 

@@ -3,12 +3,14 @@ package top.ceroxe.rt.renderer.api;
 import java.util.Objects;
 
 /**
- * Immutable frame-local two-distance linear fog.
+ * Frame-local distance fade and optional homogeneous medium outside authored volumes.
+ * The distance fade controls lighting response. The exterior medium transports radiance
+ * along finite dielectric ray segments. The environment map supplies the observed sky.
  */
 public final class DistanceFogState {
     private static final DistanceFogState DISABLED = new DistanceFogState(
             0.0F, 0.0F, 0.0F, 0.0F,
-            0.0F, 1.0F, 0.0F, 1.0F
+            0.0F, 1.0F, 0.0F, 1.0F, 0, 0, 0, 0
     );
 
     private final float red;
@@ -19,6 +21,7 @@ public final class DistanceFogState {
     private final float sphericalEnd;
     private final float cylindricalStart;
     private final float cylindricalEnd;
+    private final float exteriorExtinction, exteriorRed, exteriorGreen, exteriorBlue;
 
     private DistanceFogState(
             float red,
@@ -28,7 +31,7 @@ public final class DistanceFogState {
             float sphericalStart,
             float sphericalEnd,
             float cylindricalStart,
-            float cylindricalEnd
+            float cylindricalEnd, float exteriorExtinction, float exteriorRed, float exteriorGreen, float exteriorBlue
     ) {
         requireUnit(red, "red");
         requireUnit(green, "green");
@@ -46,7 +49,24 @@ public final class DistanceFogState {
         this.sphericalEnd = sphericalEnd;
         this.cylindricalStart = cylindricalStart;
         this.cylindricalEnd = cylindricalEnd;
+        requireNonnegative(exteriorExtinction, "exteriorExtinction");
+        requireNonnegative(exteriorRed, "exteriorRed");
+        requireNonnegative(exteriorGreen, "exteriorGreen");
+        requireNonnegative(exteriorBlue, "exteriorBlue");
+        this.exteriorExtinction = exteriorExtinction;
+        this.exteriorRed = exteriorRed;
+        this.exteriorGreen = exteriorGreen;
+        this.exteriorBlue = exteriorBlue;
     }
+
+    /** @return exterior extinction per world unit, zero disables transport */
+    public float exteriorExtinction() { return exteriorExtinction; }
+    /** @return red component of the linear exterior source color */
+    public float exteriorRed() { return exteriorRed; }
+    /** @return green component of the linear exterior source color */
+    public float exteriorGreen() { return exteriorGreen; }
+    /** @return blue component of the linear exterior source color */
+    public float exteriorBlue() { return exteriorBlue; }
 
     /**
      * Returns the shared canonical state that contributes no fog.
@@ -76,6 +96,10 @@ public final class DistanceFogState {
         if (!Float.isFinite(value)) {
             throw new IllegalArgumentException(name + " must be finite");
         }
+    }
+
+    private static void requireNonnegative(float value, String name) {
+        if (!Float.isFinite(value) || value < 0) throw new IllegalArgumentException(name + " must be finite and nonnegative");
     }
 
     /**
@@ -170,14 +194,19 @@ public final class DistanceFogState {
                 && Float.compare(sphericalStart, fog.sphericalStart) == 0
                 && Float.compare(sphericalEnd, fog.sphericalEnd) == 0
                 && Float.compare(cylindricalStart, fog.cylindricalStart) == 0
-                && Float.compare(cylindricalEnd, fog.cylindricalEnd) == 0;
+                && Float.compare(cylindricalEnd, fog.cylindricalEnd) == 0
+                && Float.compare(exteriorExtinction, fog.exteriorExtinction) == 0
+                && Float.compare(exteriorRed, fog.exteriorRed) == 0
+                && Float.compare(exteriorGreen, fog.exteriorGreen) == 0
+                && Float.compare(exteriorBlue, fog.exteriorBlue) == 0;
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(
                 red, green, blue, opacity,
-                sphericalStart, sphericalEnd, cylindricalStart, cylindricalEnd
+                sphericalStart, sphericalEnd, cylindricalStart, cylindricalEnd,
+                exteriorExtinction, exteriorRed, exteriorGreen, exteriorBlue
         );
     }
 
@@ -192,6 +221,8 @@ public final class DistanceFogState {
                 + ", sphericalEnd=" + sphericalEnd
                 + ", cylindricalStart=" + cylindricalStart
                 + ", cylindricalEnd=" + cylindricalEnd
+                + ", exteriorExtinction=" + exteriorExtinction
+                + ", exteriorRGB=(" + exteriorRed + ", " + exteriorGreen + ", " + exteriorBlue + ")"
                 + ']';
     }
 
@@ -207,6 +238,7 @@ public final class DistanceFogState {
         private float sphericalEnd = 1.0F;
         private float cylindricalStart;
         private float cylindricalEnd = 1.0F;
+        private float exteriorExtinction, exteriorRed, exteriorGreen, exteriorBlue;
 
         private Builder() {
         }
@@ -220,6 +252,27 @@ public final class DistanceFogState {
             sphericalEnd = source.sphericalEnd;
             cylindricalStart = source.cylindricalStart;
             cylindricalEnd = source.cylindricalEnd;
+            exteriorExtinction = source.exteriorExtinction;
+            exteriorRed = source.exteriorRed;
+            exteriorGreen = source.exteriorGreen;
+            exteriorBlue = source.exteriorBlue;
+        }
+
+        /**
+         * Integrates T = exp(-extinction * distance) on finite segments outside all authored
+         * media. Source color contributes (1-T) to linear radiance. Sky input is pre-integrated.
+         * @param extinctionPerWorldUnit finite nonnegative coefficient, zero disables the medium
+         * @param red finite nonnegative linear red source radiance
+         * @param green finite nonnegative linear green source radiance
+         * @param blue finite nonnegative linear blue source radiance
+         * @return this builder
+         */
+        public Builder exteriorMedium(float extinctionPerWorldUnit, float red, float green, float blue) {
+            exteriorExtinction = extinctionPerWorldUnit;
+            exteriorRed = red;
+            exteriorGreen = green;
+            exteriorBlue = blue;
+            return this;
         }
 
         /**
@@ -283,7 +336,8 @@ public final class DistanceFogState {
         public DistanceFogState build() {
             return new DistanceFogState(
                     red, green, blue, opacity,
-                    sphericalStart, sphericalEnd, cylindricalStart, cylindricalEnd
+                    sphericalStart, sphericalEnd, cylindricalStart, cylindricalEnd,
+                    exteriorExtinction, exteriorRed, exteriorGreen, exteriorBlue
             );
         }
     }

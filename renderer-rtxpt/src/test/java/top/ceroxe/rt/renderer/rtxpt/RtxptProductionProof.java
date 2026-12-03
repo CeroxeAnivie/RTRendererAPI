@@ -33,7 +33,7 @@ public final class RtxptProductionProof {
         if(args.length==3&&(args[2].equals("materials")||args[2].equals("materials-direct")||args[2].equals("materials-shadow"))){materialFixes(runtime,output,!args[2].equals("materials"),args[2].equals("materials-shadow"));return;}
         if(args.length==3&&args[2].equals("regression")){regression(runtime,output);return;}
         System.out.println("Production proof: creating original managed scene");
-        long handle=RtxptNative.create(runtime.toString(),"",(controls||hud)?1600:beauty?256:64,(controls||hud)?1000:beauty?144:64,true,
+        long handle=RtxptNative.createSession(runtime.toString(),null,null,(controls||hud)?1600:beauty?256:64,(controls||hud)?1000:beauty?144:64,true,true,
                 (beauty||controls||hud)?new String[]{"--nonInteractive=true","--stopAnimations=true","--overrideToRealtimeMode=true","--realtimeAA=0",
                         "--standaloneDenoiser=0","--useReSTIRDI=0","--useReSTIRGI=0",
                         "--overrideRadianceCacheMode=0","--overrideSubSamplingMode=0",
@@ -107,7 +107,7 @@ public final class RtxptProductionProof {
                 "--overrideAutoexposureOff=true","--overrideExposureOffset=0"};
         float[] emission={.0003f,.1234567f,3.14159f};
         if(!directOnly){
-        long beauty=RtxptNative.create(runtime.toString(),"",256,144,true,options);
+        long beauty=RtxptNative.createSession(runtime.toString(),null,null,256,144,true,true,options);
         try {
             RtxptNative.resourcesMemory(beauty,1,materialFixture(0,1,emission));
             RtxptNative.camera(beauty,"0,0,0,0,0,-1,0,1,0",(float)Math.toRadians(60));
@@ -123,13 +123,13 @@ public final class RtxptProductionProof {
             }
         } finally {RtxptNative.close(beauty);}
         }
-        long direct=RtxptNative.create(runtime.toString(),"",64,64,true,options);
+        long direct=RtxptNative.createSession(runtime.toString(),null,null,64,64,true,true,options);
         try {
             float[] parameters=parameters(64,64);parameters[44]=(float)Math.sqrt(.5);parameters[46]=(float)Math.sqrt(.5);parameters[70]=1;
             RtxptNative.nativeLighting(direct,parameters);
             if(!shadowOnly){
             RtxptNative.resourcesMemory(direct,1,materialFixture(1,.49999f,new float[3]));
-            RtxptNative.nativeLightingAttributes(direct,1,new String[]{INSTANCE},new float[]{23,1,0,0,0,0,0,1},null,null);
+            publishAttributes(direct,1,0,0,1);
             render(direct,1,64,64,1);
             Path below=output.resolve("masked-receiver-below.pfm");RtxptNative.nativeLightingCapture(direct,below.toString(),2);
             checkCenterSignal(below,64,64,2,0,0);
@@ -138,7 +138,7 @@ public final class RtxptProductionProof {
             checkCenterSignal(above,64,64,2,1,1e-5);
             }
             RtxptNative.resourcesMemory(direct,3,materialFixture(2,.49999f,new float[3]));
-            RtxptNative.nativeLightingAttributes(direct,3,new String[]{INSTANCE},new float[]{23,1,0,0,0,0,0,1},null,null);
+            publishAttributes(direct,3,0,0,1);
             render(direct,3,64,64,1);
             Path clear=output.resolve("masked-shadow-below.pfm");RtxptNative.nativeLightingCapture(direct,clear.toString(),0);
             checkCenterSignal(clear,64,64,0,1,.002);
@@ -204,7 +204,7 @@ public final class RtxptProductionProof {
                 "--realtimeAA=0","--standaloneDenoiser=0","--useReSTIRDI=0","--useReSTIRGI=0",
                 "--overrideRadianceCacheMode=0","--overrideSubSamplingMode=0",
                 "--overrideAutoexposureOff=true","--overrideExposureOffset=0"};
-        long motion=RtxptNative.create(runtime.toString(),"",256,144,true,options);
+        long motion=RtxptNative.createSession(runtime.toString(),null,null,256,144,true,true,options);
         try {
             proofScene(motion,new float[]{.1f,.2f,.3f,1});
             for(int i=0;i<4;i++)beautyFrame(motion,1);checkTransform(motion,0,0);
@@ -217,7 +217,7 @@ public final class RtxptProductionProof {
         } finally {RtxptNative.close(motion);}
         options=Arrays.copyOf(options,options.length+1);options[3]="--realtimeAA=2";
         options[options.length-1]="--overrideDLSSMode=3";
-        long sr=RtxptNative.create(runtime.toString(),"",1600,1000,true,options);
+        long sr=RtxptNative.createSession(runtime.toString(),null,null,1600,1000,true,true,options);
         try {
             proofScene(sr,new float[]{1,0,0,2});
             for(int i=0;i<4;i++)beautyFrame(sr,1);
@@ -425,10 +425,20 @@ public final class RtxptProductionProof {
         System.out.println("Beauty capture: channel range="+min+".."+max+", transform changed pixels="+changed+"/36864");
     }
     static void attributes(long handle,long generation){
-        RtxptNative.nativeLightingAttributes(handle,generation,new String[]{INSTANCE},
-                new float[]{23,1,0,0,1,1,0,0},null,null);
+        publishAttributes(handle,generation,1,1,0);
         RtxptNative.nativeLightingAttributeBatch(handle,generation,new String[]{MESH+":0"},
                 new float[][]{{.1f,.2f,.1f,.2f,.1f,.2f}},new int[][]{{-1,-1,-1}});
+    }
+
+    private static void publishAttributes(long handle,long generation,float localScale,float skyScale,float skyBias){
+        var row = new float[RtxptLightingAttributeRows.STRIDE];
+        row[0]=23;
+        row[1]=1;
+        row[4]=localScale;
+        row[5]=skyScale;
+        row[7]=skyBias;
+        row[20]=1;
+        RtxptNative.nativeLightingAttributeRows(handle,generation,new String[]{INSTANCE},row,1,null,null);
     }
     static void render(long handle,long revision,int width,int height,int format){
         if(!RtxptNative.nativeLightingCanPublish(handle))throw new AssertionError("No publish capacity");

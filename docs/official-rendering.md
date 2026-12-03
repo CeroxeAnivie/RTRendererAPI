@@ -80,7 +80,9 @@ IntroSample 是教学入口，官方明确不以性能与最终画质为目标�
 
 使用 `lease.frame().diffuseOutput()` 判断当前帧。`MATERIAL_INDEPENDENT` 帧的 RGB 是单位反照率下的透射漫反射辐亮度，包含漫反射权重、可见性和雾衰减。宿主按原编码解码，按接收面重建至目标分辨率，再乘最终像素的线性漫反射反照率并加到场景颜色。Alpha 仍是接收面不透明度。方向光逐接收面求解不改变行进方向的透射束，弯折光路和局部发光三角形继续使用有限采样的光通量沉积。
 
-独立 `DIELECTRIC_RADIANCE` 信号追踪相机侧的闭合介质。宿主知道相机所在介质时，调用 `RenderFrameRequest.Builder.cameraMediumInstanceIds(...)`，传入包含相机的常驻场景实例 ID，并将 `minimumSceneRevision` 设为用于判断包含关系的确切场景版本。空列表表示相机确定在外部；不设置表示未提供。信号的 alpha 为正时，`RGB` 是界面后的线性辐亮度，alpha 是首界面距离；alpha 为负时，`RGB` 是到不透明命中的线性透射率，宿主只应在其深度匹配 `-alpha` 时乘到已有颜色。两种距离均沿归一化的相机射线，以世界单位计；alpha 为零表示没有有效结果。
+独立 `DIELECTRIC_RADIANCE` 信号追踪相机侧的闭合介质。宿主知道相机所在介质时，调用 `RenderFrameRequest.Builder.cameraMediumInstanceIds(...)`，传入包含相机的常驻场景实例 ID，并将 `minimumSceneRevision` 设为用于判断包含关系的确切场景版本。空列表表示相机确定在外部；不设置表示未提供。信号的 alpha 为正时，`RGB` 是相机收到的线性辐亮度，alpha 是首界面距离；alpha 为负时，`RGB` 是到不透明命中的线性透射率，宿主只应在其深度匹配 `-alpha` 时乘到已有颜色。两种距离均沿归一化的相机射线，以世界单位计；alpha 为零表示没有有效结果。
+
+宿主可以用 `DistanceFogState.builder().exteriorMedium(extinction, r, g, b).build()` 为闭合体之外的空间指定均匀介质，将结果传给 `RenderFrameRequest.Builder.fog(...)`。消光系数以世界单位的倒数计，三个颜色分量是线性 HDR 源辐亮度。每段有限的外部光程 `d` 保留 `exp(-extinction*d)` 的入射辐亮度，其余份额由源色填充。正 alpha 的 RGB 已包含从相机到首界面以及反射、折射后各段的贡献。环境贴图应提供含大气效果的天空。系数默认是零。普通光栅表面的空气雾由宿主按同一参数合成。
 
 排查移动时的介质闪烁，在启动渲染进程前设置 `RTR_DIELECTRIC_PROBE_MOTION=x,y,z,firstSequence,count`。坐标使用光追场景的世界坐标，允许负数和小数；`count` 为 1–64。从首个 `sequence >= firstSequence` 且启用介质信号的帧开始，每个渲染器采集接下来的 `count` 个不同帧序号。每帧用该帧相机、抖动和介质纹理尺寸重投影世界点，再追踪覆盖它的 texel 中心射线。
 

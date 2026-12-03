@@ -45,6 +45,7 @@ public final class RtxptRuntimeBundleSelfTest {
             digestMismatch(root.resolve("digest"));
             zipBoundaries(root.resolve("zip-boundaries"));
             flatRejected(root.resolve("flat"));
+            missingPackageRequiresAnExplicitRuntime(root.resolve("unbundled"));
             explicitOverride(root.resolve("override"));
             invalidCacheRebuilt(root.resolve("rebuild"));
             System.out.println("RTXPT_RUNTIME_BUNDLE_SELFTEST PASS CPU_EXTRACTION_ONLY mockNativeFiles=true nativeLoaded=false");
@@ -61,7 +62,6 @@ public final class RtxptRuntimeBundleSelfTest {
         var fixture = fixture(root, runtimeEntries(), null);
         System.setProperty(CACHE, fixture.cache().toString());
         try (var loader = fixture.open()) {
-            require((Boolean) call(loader, "RtxptRuntimeBundle", "packaged"), "Controlled resource package was not detected");
             Path bin = bin(loader);
             require(bin.isAbsolute() && bin.getFileName().toString().equals("bin"), "Public path must return the absolute bin directory");
             require(bin.startsWith(fixture.cache()), "Extraction escaped the configured cache");
@@ -208,6 +208,16 @@ public final class RtxptRuntimeBundleSelfTest {
             } finally { System.clearProperty(OVERRIDE); }
         }
         passed("old-flat-archive-and-explicit-directory-rejected");
+    }
+
+    private static void missingPackageRequiresAnExplicitRuntime(Path root) throws Exception {
+        Path classes = Files.createDirectories(root.resolve("classes"));
+        copyActualClass(classes, RtxptRuntimeBundle.class);
+        copyActualClass(classes, RtxptRuntime.class);
+        try (var loader = new URLClassLoader(new URL[]{classes.toUri().toURL()}, null)) {
+            rejected(loader, "set top.ceroxe.rt.rtxpt.runtime");
+        }
+        passed("missing-package-requires-explicit-runtime");
     }
 
     private static void explicitOverride(Path root) throws Exception {

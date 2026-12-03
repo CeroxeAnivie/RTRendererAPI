@@ -25,16 +25,8 @@ public final class RtxptRenderers {
     public static StartupProgress startupProgress() {
         if (!RtxptNative.loaded()) return new StartupProgress("waiting", "", 0, 0, 0, "not-started", 0);
         String[] values = RtxptNative.startupProgress();
-        if (values == null || values.length < 6) {
-            return new StartupProgress("unknown", "", 0, 0, 0, "unknown", 0);
-        }
-        return new StartupProgress(values[0], values[1], parse(values[2]), parse(values[3]),
-                parse(values[4]), values[5], values.length >= 7 ? parse(values[6]) : 0);
-    }
-
-    private static long parse(String value) {
-        try { return Long.parseLong(value); }
-        catch (NumberFormatException ignored) { return 0; }
+        return new StartupProgress(values[0], values[1], Long.parseLong(values[2]), Long.parseLong(values[3]),
+                Long.parseLong(values[4]), values[5], Long.parseLong(values[6]));
     }
     /**
      * Opens the configured beauty pipeline with its native window hidden; rendering and presentation continue.
@@ -102,10 +94,7 @@ public final class RtxptRenderers {
      * @return renderer configured with the supplied plan
      */
     public static Renderer openNativeLighting(RendererConfig config,NativeLightingPlan plan){
-        Objects.requireNonNull(config);Objects.requireNonNull(plan);
-        var renderer=new RtxptRenderer(config,true);
-        try{renderer.nativeLightingPlan(plan);return renderer;}
-        catch(RuntimeException|Error failure){try{renderer.close();}catch(RuntimeException|Error cleanup){failure.addSuppressed(cleanup);}throw failure;}
+        return openLightingSession(config, plan, null);
     }
     /**
      * Opens a native lighting renderer with a hidden presentation window and
@@ -118,16 +107,31 @@ public final class RtxptRenderers {
      * @see RtxptRuntime#binDirectory(Path)
      */
     public static Renderer openNativeLighting(RendererConfig config,NativeLightingPlan plan,Path runtimeCacheRoot){
-        Objects.requireNonNull(config);Objects.requireNonNull(plan);Objects.requireNonNull(runtimeCacheRoot);
-        var renderer=new RtxptRenderer(config,true,false,runtimeCacheRoot);
-        try{renderer.nativeLightingPlan(plan);return renderer;}
-        catch(RuntimeException|Error failure){try{renderer.close();}catch(RuntimeException|Error cleanup){failure.addSuppressed(cleanup);}throw failure;}
+        return openLightingSession(config, plan, Objects.requireNonNull(runtimeCacheRoot));
+    }
+
+    private static Renderer openLightingSession(RendererConfig config, NativeLightingPlan plan, Path runtimeCacheRoot) {
+        Objects.requireNonNull(config);
+        Objects.requireNonNull(plan);
+        var renderer = new RtxptRenderer(config, true, false, runtimeCacheRoot);
+        try {
+            renderer.nativeLightingPlan(plan);
+            return renderer;
+        } catch (RuntimeException | Error failure) {
+            try {
+                renderer.close();
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
     }
     /**
      * Prepares the production direct CHANNEL_MAX variants for a native lighting session.
      * Call on the renderer owner thread after its first native lighting frame to warm both
      * single-group CHANNEL_MAX direct variants. Larger groups are prepared on demand.
      * This can block for pipeline creation and does not submit a frame.
+     * @param renderer the native-lighting renderer to warm
      */
     public static void prewarmDirectChannelMaximum(Renderer renderer) {
         if (!(renderer instanceof RtxptRenderer rtxpt))
@@ -135,16 +139,6 @@ public final class RtxptRenderers {
         rtxpt.prewarmDirectChannelMaximum();
     }
 
-    /**
-     * Opens native lighting with DLSS Ray Reconstruction enabled.
-     * @param plan initial native lighting plan
-     * @return renderer configured for reconstructed native lighting
-     */
-    public static Renderer openReconstructedNativeLighting(NativeLightingPlan plan){
-        var renderer=(RtxptRenderer)openNativeLighting(plan);
-        try{renderer.lightingReconstruction(NativeLightingReconstruction.DLSS_RR);return renderer;}
-        catch(RuntimeException|Error failure){renderer.close();throw failure;}
-    }
     /**
      * Creates the default native-lighting configuration without beauty
      * reconstruction, radiance cache, resampling, bloom, or CPU readback.

@@ -35,6 +35,9 @@ struct RtrNativeConstants
     float4 wetFilmResponse; // roughness transition start/end, wet-film reflection scale
     uint4 cameraMediumSlots; // 0 = unspecified; UINT_MAX = no volume; otherwise instance index + 1
     uint4 opticalViewport; // exact viewport width/height, allocated refinement jobs, reserved
+#ifdef RTR_NATIVE_EXTERIOR_MEDIUM
+    float4 exteriorMedium; // Only the optical pass consumes the optional constant-buffer tail.
+#endif
 };
 ConstantBuffer<RtrNativeConstants> g : register(b0);
 RaytracingAccelerationStructure t_Scene : register(t0);

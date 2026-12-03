@@ -1,31 +1,27 @@
 package top.ceroxe.rt.renderer.rtxpt;
 
 import java.nio.ByteBuffer;
-import java.nio.file.Files;
 import java.nio.file.Path;
 
 /** Runtime loading and the external adapter JNI boundary. */
 final class RtxptNative {
-    static Path runtime(){return RtxptRuntime.binDirectory();}
-    static Path bridge(){return Path.of(System.getProperty("top.ceroxe.rt.rtxpt.bridge",runtime().resolve("rtrenderer_rtxpt.dll").toString())).toAbsolutePath().normalize();}
+    private static final int BRIDGE_ABI_VERSION = 11;
     private static boolean loaded;
     static synchronized boolean loaded(){return loaded;}
     static synchronized void load(){ load(RtxptRuntime.binDirectory()); }
     static synchronized void load(Path runtimeBin){
         if(loaded)return;
-        var root=runtimeBin.toAbsolutePath().normalize();var dll=Path.of(System.getProperty("top.ceroxe.rt.rtxpt.bridge",root.resolve("rtrenderer_rtxpt.dll").toString())).toAbsolutePath().normalize();
-        if(!Files.isRegularFile(dll))throw new IllegalStateException("Build the external bridge with tools/Build-RtxptBridge.ps1");
-        for(String dependency:new String[]{"NRD.dll","omm-lib.dll"})System.load(root.resolve(dependency).toString());
+        var dll=runtimeBin.resolve("rtrenderer_rtxpt.dll");
+        for(String dependency:new String[]{"NRD.dll","omm-lib.dll"})System.load(runtimeBin.resolve(dependency).toString());
         System.load(dll.toString());
-        try{if(bridgeAbiVersion()!=10)throw new IllegalStateException("External RTXPT bridge ABI mismatch: "+dll);}
-        catch(UnsatisfiedLinkError legacy){throw new IllegalStateException("The DLL is not the external RTXPT 8 bridge: "+dll,legacy);}
+        try{if(bridgeAbiVersion()!=BRIDGE_ABI_VERSION)throw new IllegalStateException("External RTXPT bridge ABI mismatch: "+dll);}
+        catch(UnsatisfiedLinkError missing){throw new IllegalStateException("Missing RTXPT bridge ABI version entry: "+dll,missing);}
         loaded=true;
     }
     private static native int bridgeAbiVersion();
     static native String[] startupProgress();
     /** Test-only: fresh process, before creating any renderer; observes the public upstream progress API. */
     static native long[] progressWindowProof();
-    static native long create(String runtime,String scene,int width,int height,boolean externalPresentation,String[] options);
     static native long createSession(String runtime,String cacheRoot,String scene,int width,int height,boolean externalPresentation,boolean requiresStreamline,String[] options);
     static native void officialMode(long handle);
     static native long[] executionState(long handle);
@@ -64,13 +60,7 @@ final class RtxptNative {
     static native void nativeLightingReconstruction(long handle,boolean enabled,boolean reset);
     static native void nativeLightingReconstructionScale(long handle,int divisor);
     static native long[] nativeLightingReconstructionState(long handle);
-    static void nativeLightingAttributes(long handle,long generation,String[] instances,float[] attributes,float[] lookup,byte[] application){
-        int count=instances.length;
-        int stride=attributes.length==(long)count*8?8:attributes.length==(long)count*20?20:24;
-        if(attributes.length!=(long)count*stride)throw new IllegalArgumentException("Invalid instance attribute publication");
-        nativeLightingAttributeRows(handle,generation,instances,attributes,count,stride,lookup,application);
-    }
-    static native void nativeLightingAttributeRows(long handle,long generation,String[] instances,float[] attributes,int count,int stride,
+    static native void nativeLightingAttributeRows(long handle,long generation,String[] instances,float[] attributes,int count,
             float[] lookup,byte[] application);
     static native void nativeLightingApplicationPatch(long handle,long generation,int offset,byte[] data);
     static native void nativeLightingClearAttributes(long handle);

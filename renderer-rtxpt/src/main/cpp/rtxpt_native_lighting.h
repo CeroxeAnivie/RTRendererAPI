@@ -31,13 +31,13 @@ public:
     static constexpr uint32_t RefinementMask=DielectricMask<<1;
     static constexpr uint32_t DielectricUav=15,DielectricSkySrv=15,DielectricSkyFlag=1u<<7;
     static constexpr uint32_t RefinementUav=17,CoarseDielectricSrv=17,RefinementJobsUav=18,RefinementJobsSrv=16,RefinementDispatchUav=19;
-    struct alignas(16) Constants {std::array<float,96> words{};std::array<uint32_t,4> cameraSlots{},opticalViewport{};};
+    struct alignas(16) Constants {std::array<float,96> words{};std::array<uint32_t,4> cameraSlots{},opticalViewport{};std::array<float,4> exteriorMedium{};};
     std::optional<std::vector<std::string>> cameraVolumes;
     struct InstanceAttributes {float4 rolesVisibility={23,1,0,0};float4 baseline={1,1,0,0};std::array<float4,3> explicitPrevious{};float4 surfaceVisibility={1,0,0,0};};
     struct GeometryAttributes {uint32_t offset=0,triangles=0;std::array<uint32_t,4> texturePolicies{};float maskedOpacity=1.f;uint32_t surfaceSelector=0;};
     using VertexAttributes=rtr::upstream::ReceiverVertex;
     static_assert(sizeof(VertexAttributes)==16);
-    static_assert(sizeof(Constants)==416&&sizeof(InstanceAttributes)==96&&sizeof(GeometryAttributes)==32);
+    static_assert(sizeof(Constants)==432&&sizeof(InstanceAttributes)==96&&sizeof(GeometryAttributes)==32);
     std::function<std::array<uint32_t,4>(const std::string&)> texturePolicies;
     std::function<rtr::upstream::MeshSurfaceSlots(const std::string&)> surfaceSlots;
     std::function<void(std::vector<rtr::upstream::SurfaceMaterialRow>&,std::vector<uint32_t>&)> surfaceUpdates;
@@ -546,12 +546,12 @@ public:
         }
     }
     void Configure(const std::vector<float>& parameters){
-        if(parameters.size()!=98&&parameters.size()!=99)throw std::invalid_argument("Invalid native-lighting parameter count");
+        if(parameters.size()!=98&&parameters.size()!=99&&parameters.size()!=103)throw std::invalid_argument("Invalid native-lighting parameter count");
         for(auto v:parameters)if(!std::isfinite(v))throw std::invalid_argument("Non-finite native-lighting parameter");
         auto integer=[&](size_t i,uint32_t minimum,uint32_t maximum){float value=parameters[i];
             if(value<float(minimum)||value>float(maximum)||float(uint32_t(value))!=value)throw std::invalid_argument("Invalid native-lighting integer parameter");return uint32_t(value);};
         uint32_t w=integer(40,1,16384),h=integer(41,1,16384),outputs=integer(42,1,RefinementMask|DielectricMask|LegacySignalMask),samples=integer(43,0,8);
-        const bool separateAlbedo=parameters.size()==99&&integer(98,0,1)!=0;
+        const bool separateAlbedo=parameters.size()>=99&&integer(98,0,1)!=0;
         if(separateAlbedo&&(!(outputs&2)||samples!=0))
             throw std::invalid_argument("Material-independent diffuse output requires INDIRECT_DIFFUSE and zero GI samples");
         if((outputs&RefinementMask)&&!(outputs&DielectricMask))throw std::invalid_argument("Dielectric refinement requires its coarse plane");
@@ -566,6 +566,10 @@ public:
         if(parameters[47]<0||parameters[47]>1||parameters[55]<0||parameters[55]>1)
             throw std::invalid_argument("Style directional weights must be in [0,1]");
         Constants prepared;std::copy_n(parameters.begin(),prepared.words.size(),prepared.words.begin());
+        if(parameters.size()==103){
+            std::copy_n(parameters.begin()+99,4,prepared.exteriorMedium.begin());
+            for(auto value:prepared.exteriorMedium)if(value<0)throw std::invalid_argument("Exterior medium parameters must be nonnegative");
+        }
         if(outputs&RefinementMask){
             const uint32_t vw=integer(96,0,16384),vh=integer(97,0,16384);
             if(vw>=w&&vh>=h&&vw<=4*w&&vh<=4*h&&(vw>w||vh>h)){
@@ -1445,6 +1449,7 @@ public:
             &&std::memcmp(constants.words.data()+80,retainedConstants.words.data()+80,16*sizeof(float))==0
             &&constants.cameraSlots==retainedConstants.cameraSlots
             &&constants.opticalViewport==retainedConstants.opticalViewport
+            &&constants.exteriorMedium==retainedConstants.exteriorMedium
             &&(words[75]&~16u)==(reinterpret_cast<const uint32_t*>(retainedConstants.words.data())[75]&~16u);
         if(reuse){
             RtrGpuProfile::End(command,uploadScope);

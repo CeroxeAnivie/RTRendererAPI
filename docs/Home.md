@@ -16,4 +16,4 @@
 | 独立 shader 与 SDK 扩展 | [扩展边界](rtxpt-release-sdk.md) |
 | 示例启动和场景操作 | [原生场景示例](../examples/native-scenes/README.md) |
 
-贡献者可阅读[贡献指南](../CONTRIBUTING.md)、[源码构建工具](../tools/README.md)和[文件命名规则](file-naming.md)。
+贡献者可阅读[贡献指南](../CONTRIBUTING.md)和[源码构建工具](../tools/README.md)。

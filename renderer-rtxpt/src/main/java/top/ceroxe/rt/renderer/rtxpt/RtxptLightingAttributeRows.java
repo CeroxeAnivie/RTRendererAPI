@@ -7,7 +7,7 @@ import top.ceroxe.rt.renderer.api.PrimitiveInstance;
 
 /** Owner-thread scratch. JNI copies the occupied prefix before this storage is reused. */
 final class RtxptLightingAttributeRows {
-    private static final int STRIDE=24;
+    static final int STRIDE=24;
     private static final int MAX_RETAINED_ROWS=4096;
     private String[] retainedNames=new String[0],names=retainedNames;
     private float[] retainedValues=new float[0],values=retainedValues;
@@ -37,7 +37,7 @@ final class RtxptLightingAttributeRows {
     }
 
     void publish(long handle,long generation,float[] lookup,byte[] application){
-        RtxptNative.nativeLightingAttributeRows(handle,generation,names,values,size,STRIDE,lookup,application);
+        RtxptNative.nativeLightingAttributeRows(handle,generation,names,values,size,lookup,application);
     }
 
     void clear(){

@@ -14,7 +14,7 @@ public final class RtxptSparseRegionScatterNativeSelfTest {
         Files.createDirectories(out);
         Path runtime = Path.of(System.getProperty("top.ceroxe.rt.rtxpt.runtime"));
         RtxptNative.load(runtime);
-        long handle = RtxptNative.create(runtime.toString(), "", SIZE, SIZE, true,
+        long handle = RtxptNative.createSession(runtime.toString(), null, null, SIZE, SIZE, true, true,
                 new String[]{"--nonInteractive=true", "--stopAnimations=true"});
         try (var csv = Files.newBufferedWriter(out.resolve("frames.csv"))) {
             RtxptNative.diagnosticLevel(handle, 2);
