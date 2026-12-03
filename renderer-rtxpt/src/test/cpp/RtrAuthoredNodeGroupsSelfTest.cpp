@@ -2,7 +2,9 @@
 #include "../../main/cpp/rtxpt_registered_scene_graph.h"
 
 #include <donut/engine/SceneTypes.h>
+#include <chrono>
 #include <iostream>
+#include <string_view>
 #include <vector>
 
 using namespace donut::engine;
@@ -40,7 +42,80 @@ static void CheckPose(const NodePtr& node,double current,double previous) {
     Require(node->GetPrevLocalToWorldTransform().m_translation.x == previous,"Incorrect previous pose");
 }
 
-int main() try {
+static void CheckIncrementalTopology(){
+    constexpr size_t count=4096;
+    auto graph=std::make_shared<Graph>();
+    auto root=std::make_shared<SceneGraphNode>();graph->SetRootNode(root);
+    auto material=std::make_shared<Material>();
+    auto makeMesh=[&](size_t width){
+        auto mesh=std::make_shared<MeshInfo>();mesh->objectSpaceBounds=dm::box3(dm::float3(0.f),dm::float3(1.f));
+        while(width--){auto g=std::make_shared<MeshGeometry>();g->material=material;mesh->geometries.push_back(g);}
+        return mesh;
+    };
+    auto attach=[&](const auto& mesh){return graph->AttachLeafNode(root,std::make_shared<MeshInstance>(mesh));};
+    std::vector<NodePtr> nodes;for(size_t i=0;i<count;++i)nodes.push_back(attach(makeMesh(1)));
+    graph->Refresh(1);graph->AdoptPublishedUnitRows();graph->AcknowledgeInstanceRows();
+    auto victim=graph->DenseMeshes()[count/2].mesh,displaced=graph->DenseMeshes().back().mesh;
+    auto shared=attach(displaced);auto fresh=makeMesh(1);
+    for(const auto& node:nodes)if(std::static_pointer_cast<MeshInstance>(node->GetLeaf())->GetMesh()==victim){graph->Detach(node);break;}
+    auto added=attach(fresh);added->SetTranslation(dm::double3(11.,0.,0.));
+    size_t touched=0;
+    auto checkChanged=[&](const auto& entry,size_t slot){
+        Require(entry.mesh==fresh||entry.mesh==displaced,"Untouched geometry was renumbered");
+        Require(entry.mesh->geometries.front()->globalGeometryIndex==int(slot),"Wrong geometry row");++touched;
+    };
+    Require(graph->RefreshUnitRows(2,checkChanged)&&touched==2,"Single edit did not limit geometry work to two rows");
+    CheckRows(*graph,count+1);Require(graph->GetGeometryInstancesCount()==count+1,"Stale instance total");
+    CheckPose(added,11.,0.);Require(root->GetGlobalBoundingBox().m_maxs.x==12.f,"Incorrect sparse bounds");
+    const auto content=root->GetSubgraphContentFlags();
+    Require(content!=SceneContentFlags::None,"Missing root content union");
+    for(size_t i=0;i<graph->DenseMeshes().size();++i){const auto& mesh=graph->DenseMeshes()[i].mesh;
+        Require(mesh->globalMeshIndex==int(i)&&mesh->geometries.front()->globalGeometryIndex==int(i),"Dense mesh slot collision");}
+    graph->AcknowledgeInstanceRows();
+    graph->Detach(shared);touched=0;
+    Require(graph->RefreshUnitRows(3,checkChanged)&&!touched,"Shared instance removal changed geometry slots");
+    CheckRows(*graph,count);CheckPose(added,11.,11.);graph->AcknowledgeInstanceRows();
+    // Upstream owns mixed-width block layout and instance prefixes; switch
+    // back to incremental numbering only after the next full publication.
+    auto mixed=attach(makeMesh(3));Require(!graph->RefreshUnitRows(4,checkChanged),"Mixed-width scene used unit slots");
+    graph->Refresh(4);Require(graph->GetGeometryInstancesCount()==count+3,"Wrong mixed-width prefix total");
+    graph->AdoptPublishedUnitRows();graph->AcknowledgeInstanceRows();graph->Detach(mixed);
+    Require(!graph->RefreshUnitRows(5,checkChanged),"Stale unit baseline reused");
+    graph->Refresh(5);graph->AdoptPublishedUnitRows();graph->AcknowledgeInstanceRows();
+    for(const auto& node:nodes)if(node->GetParent())graph->Detach(node);
+    graph->Detach(added);
+    Require(graph->RefreshUnitRows(6,checkChanged),"Empty publication fell off the incremental path");
+    Require(graph->GetGeometryInstancesCount()==0&&root->GetSubgraphContentFlags()==SceneContentFlags::None
+        &&root->GetGlobalBoundingBox().isempty(),"Removed geometry survived in bounds, content or numbering");
+    std::cout<<"DENSE_GRAPH_PASS baseline="<<count<<" changedMeshRows=2 sharedRemoval=0 mixedWidthFallback=1 empty=1\n";
+}
+
+static void MeasureStreamingRemoval(){
+    constexpr size_t residents=9216,batch=64,rounds=128;
+    auto graph=std::make_shared<Graph>();
+    graph->SetRootNode(std::make_shared<SceneGraphNode>());
+    AuthoredNodeGroups groups;
+    auto mesh=std::make_shared<MeshInfo>();mesh->geometries.push_back(std::make_shared<MeshGeometry>());
+    mesh->geometries.front()->material=std::make_shared<Material>();
+    std::vector<NodePtr> parents(residents),nodes(residents);
+    auto add=[&](size_t i){parents[i]=groups.Acquire(*graph);nodes[i]=graph->AttachLeafNode(parents[i],std::make_shared<MeshInstance>(mesh));};
+    for(size_t i=0;i<residents;++i)add(i);
+    std::vector<double> elapsed;
+    for(size_t round=0;round<rounds;++round){
+        const auto start=std::chrono::steady_clock::now();
+        for(size_t i=0;i<batch;++i){const auto slot=(round*batch+i)%residents;graph->Detach(nodes[slot]);groups.Release(*graph,parents[slot]);}
+        elapsed.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
+        for(size_t i=0;i<batch;++i)add((round*batch+i)%residents);
+    }
+    graph->Refresh(1);CheckRows(*graph,residents);
+    Require(graph->GetMeshes().size()==1&&graph->GetGeometryCount()==1&&graph->GetMaterials().size()==1,"Shared resources lost after stream");
+    std::sort(elapsed.begin(),elapsed.end());
+    std::cout<<"STREAM_REMOVE residents="<<residents<<" batch="<<batch<<" rounds="<<rounds<<" p50_ms="<<elapsed[rounds/2]<<" p95_ms="<<elapsed[rounds*95/100]<<'\n';
+}
+
+int main(int argc,char** argv) try {
+    if(argc==2&&std::string_view(argv[1])=="--measure-removal"){MeasureStreamingRemoval();return 0;}
+    CheckIncrementalTopology();
     constexpr size_t count = 4096;
     auto flat = std::make_shared<Graph>();
     auto layered = std::make_shared<Graph>();

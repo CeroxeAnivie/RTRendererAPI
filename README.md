@@ -115,6 +115,8 @@ docs/                            接入指南、API 参考和升级说明
 
 两个模块均写入 Maven Local 的 `top.ceroxe.rt` 组，版本为 `8.0.0`。此命令不会发布到 Central。
 
+要分发已经验收过的原生运行库，在上面的命令后加 `"-PpreparedRtxptRuntime=D:/release/runtime"`。目录须同时包含 `bin` 和 `Assets`，包括预编译 shader。打包直接读取这份运行库，沿用相同的文件筛选、完整性检查和 SHA-256 清单。
+
 ---
 
 ## 📚 文档

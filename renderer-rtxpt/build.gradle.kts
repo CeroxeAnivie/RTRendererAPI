@@ -178,23 +178,28 @@ val prepareCoreRuntimeLayout = tasks.register("prepareCoreRuntimeLayout") {
         coreRuntimeLayout.get().dir("Assets/EnvironmentMaps").asFile.mkdirs()
     }
 }
+// Package the same complete runtime that was validated on the release host.
+val preparedRuntime = providers.gradleProperty("preparedRtxptRuntime").map { rootProject.file(it) }
+val packageSource = preparedRuntime.orElse(runtimeRoot.map { it.asFile })
 val runtimeArchive = tasks.register<Zip>("packageRtxptRuntime") {
     group = "build"
     // GPU binaries and textures are already encoded. Avoid serial deflation
     // of the complete runtime on every bridge release; contents stay identical.
     entryCompression = org.gradle.api.tasks.bundling.ZipEntryCompression.STORED
-    dependsOn(buildPrecompiledRuntime, prepareCoreRuntimeLayout)
+    dependsOn(prepareCoreRuntimeLayout)
+    if (!preparedRuntime.isPresent) dependsOn(buildPrecompiledRuntime)
     archiveFileName.set("rtxpt-runtime.zip")
     destinationDirectory.set(layout.buildDirectory.dir("native-package"))
-    from(runtimeRoot) {
+    from(packageSource) {
         (coreRuntimeFiles + coreRuntimeAssets).forEach { include(it) }
         exclude("**/*.pdb", "**/*.signature", "bin/Rtxpt.exe", "bin/IntroSample.exe", "bin/ShaderDynamic/Bin/**")
     }
     from(coreRuntimeLayout) { includeEmptyDirs = true }
     doFirst {
-        val bin = runtimeRoot.get().dir("bin").asFile
+        val root = packageSource.get()
+        val bin = root.resolve("bin")
         (coreRuntimeFiles + coreRuntimeAssets).filterNot { it.contains('*') }.forEach {
-            check(runtimeRoot.get().file(it).asFile.isFile) { "Missing core runtime input: $it" }
+            check(root.resolve(it).isFile) { "Missing core runtime input: $it" }
         }
         listOf("rtrenderer_rtxpt.dll", "rtrenderer_jvm_host.exe", "NRD.dll", "omm-lib.dll", "sl.interposer.dll", "D3D12/D3D12Core.dll", "ShaderDynamic/Tools/d3d12/x64/dxc.exe", "ShaderDynamic/Source/Rtxpt/PathTracer/PathTracer.hlsli").forEach {
             check(bin.resolve(it).isFile) { "Missing upstream runtime input: $it" }
@@ -210,7 +215,7 @@ val runtimeArchive = tasks.register<Zip>("packageRtxptRuntime") {
                 }
             }
         }
-        check(runtimeRoot.get().dir("Assets").asFile.isDirectory)
+        check(root.resolve("Assets").isDirectory)
     }
     doLast {
         ZipFile(archiveFile.get().asFile).use { zip ->
