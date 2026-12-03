@@ -157,7 +157,7 @@ public final class RtxptEnvironmentMapNativeSelfTest {
     private static void proceduralSky(Path output) throws Exception {
         Files.createDirectories(output);
         final int extent = 1024;
-        Path assets = RtxptNative.runtime().resolve("../Assets/StandaloneTextures").normalize();
+        Path assets = RtxptRuntime.binDirectory().resolve("../Assets/StandaloneTextures").normalize();
         for (String name : new String[]{"RGBANoiseMedium.png", "q2rtx_env/clouds.dds", "q2rtx_env/inscatter_earth.dds",
                 "q2rtx_env/irradiance_earth.dds", "q2rtx_env/transmittance_earth.dds"})
             if (!Files.isRegularFile(assets.resolve(name))) throw new AssertionError("Missing procedural sky resource: " + name);

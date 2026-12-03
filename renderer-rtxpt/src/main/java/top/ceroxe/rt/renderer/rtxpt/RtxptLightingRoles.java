@@ -4,15 +4,19 @@ import top.ceroxe.rt.renderer.api.*;
 
 /** Native finite-signal ray roles, independent of the host's instance identity. */
 final class RtxptLightingRoles {
-    static final int LEGACY_TRAVERSAL=7;
-    static final int TRAVERSAL=LEGACY_TRAVERSAL|NativeLightingPublication.Instance.DIELECTRIC_BOUNDARY;
-    private static final int DEFAULT_ROLES=23;
+    private static final int RECEIVER = 1;
+    private static final int SHADOW = 2;
+    private static final int BOUNCE = 4;
+    private static final int DOUBLE_SIDED_SHADOW = 16;
+    private static final int SURFACE_TRAVERSAL = RECEIVER | SHADOW | BOUNCE;
+    static final int TRAVERSAL = SURFACE_TRAVERSAL | NativeLightingPublication.Instance.DIELECTRIC_BOUNDARY;
+    private static final int DEFAULT_ROLES = SURFACE_TRAVERSAL | DOUBLE_SIDED_SHADOW;
     private RtxptLightingRoles() { }
     static int restrict(int requested,int mask,boolean castsShadow) {
         if(mask!=255&&(mask&~TRAVERSAL)!=0)throw new IllegalArgumentException("Unsupported native lighting ray mask");
         if(mask==0)return 0;
         int allowed=mask==255?TRAVERSAL:mask;
-        if(!castsShadow)allowed&=~2;
+        if(!castsShadow)allowed&=~SHADOW;
         return requested&(allowed|~TRAVERSAL);
     }
     static boolean same(PrimitiveInstance a,PrimitiveInstance b) {

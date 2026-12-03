@@ -24,9 +24,11 @@ public final class PublishedApiRuntimeSelfTest {
             try(var input=zip.getInputStream(archive)) { byte[] buffer=new byte[65536];int n;while((n=input.read(buffer))>=0)hash.update(buffer,0,n); }
             if(!HexFormat.of().formatHex(hash.digest()).equals(expected))throw new AssertionError("Embedded runtime digest mismatch");
         }
-        if(!Files.isRegularFile(RtxptRuntime.jvmHostExecutable()))throw new AssertionError("Missing extracted host");
+        var host=RtxptRuntime.jvmHostExecutable();
+        if(!Files.isRegularFile(host))throw new AssertionError("Missing extracted host");
         if(RenderFrameRequest.builder(1,64,64,CameraState.lookAt(0,0,3,0,0,0).build()).build().width()!=64)
             throw new AssertionError("Published frame contract failed");
+        Files.writeString(Path.of(args[0]), host.getParent().toString());
         System.out.println("PUBLISHED_RUNTIME PASS provider=RTXPT hashVerified=true extractedHost=true noGpu=true");
     }
 }

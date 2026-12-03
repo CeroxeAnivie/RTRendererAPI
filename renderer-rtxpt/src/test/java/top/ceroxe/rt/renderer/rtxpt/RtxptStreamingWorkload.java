@@ -309,7 +309,8 @@ public final class RtxptStreamingWorkload {
             var source=new SparseLightSource(index+1L,SparseLightSource.Shape.BOX,sourceX,2.5,z,
                     FINITE_HALF_EXTENT,FINITE_HALF_EXTENT,FINITE_HALF_EXTENT,0,-1,0,.7f,.5f,.3f,
                     FINITE_LEVEL/15,FINITE_LEVEL,1,1,-1,SparseLightSource.Composition.VISIBLE_GROUP_CHANNEL_MAX,0,true,
-                    dynamic?SparseLightSource.Layer.DYNAMIC:SparseLightSource.Layer.STATIC,SparseLightSource.Attenuation.MANHATTAN_LINEAR);
+                    dynamic?SparseLightSource.Layer.DYNAMIC:SparseLightSource.Layer.STATIC,
+                    SparseLightSource.Attenuation.MANHATTAN_LINEAR,SparseLightSource.Visibility.NEAREST_POINT,-1);
             return dynamic?source.withVisibility(SparseLightSource.Visibility.CENTER_SPHERE_SUPPORT_V1,FINITE_DYNAMIC_VISIBILITY_RADIUS)
                     :source.withVisibility(SparseLightSource.Visibility.CENTER_BOX_SUPPORT_V1);
         }

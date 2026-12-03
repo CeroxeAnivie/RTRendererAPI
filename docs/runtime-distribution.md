@@ -4,7 +4,7 @@
 
 ## 两模块运行图
 
-消费者依赖 renderer-rtxpt，它以 compile 依赖带入同版本 renderer-api。renderer-api 不反向依赖具体 provider。旧 renderer-core、renderer-nvidia、hex-ball 演示及本项目自己的 Vulkan 渲染路线不再构建或打包。
+应用依赖 `renderer-rtxpt`，它会带入同版本 `renderer-api`。只使用公开类型和接口的库可以单独依赖 `renderer-api`，由最终运行的应用选择并提供后端。
 
 目标坐标：
 
@@ -45,7 +45,7 @@ bin 中的原版依赖及资源与 Assets 同源；自有 bridge、宿主和 Ada
 
 预编译覆盖以运行时随附清单为准。未收录的配置明确失败，不降低画质或回退运行时编译；扩充组合须在构建期更新清单并重新分发。
 
-JAR 中的 runtime ZIP 与 SHA-256 位于 META-INF/native/windows-x86_64。RtxptRuntime.binDirectory() 校验并返回 bin，RtxptRuntime.jvmHostExecutable() 返回宿主 EXE；两者不创建设备。打包提取保留摘要校验、进程间锁、安全路径检查和原子 staging；热缓存只复用完整内容。显式 top.ceroxe.rt.rtxpt.runtime 指向 bin，不完整就失败，不回退到旧 build/rtxpt-sdk。
+JAR 中的 runtime ZIP 与 SHA-256 位于 `META-INF/native/windows-x86_64`。`RtxptRuntime.binDirectory()` 校验并返回 `bin`，`RtxptRuntime.jvmHostExecutable()` 返回宿主 EXE；两者不创建设备。提取过程校验摘要，在进程间加锁，并在完整校验后替换缓存。直接运行源码编译得到的类时，用 `-Dtop.ceroxe.rt.rtxpt.runtime=<运行时 bin 的绝对路径>` 显式指定运行时；未指定且没有打包运行时，或指定目录不完整，都会报错。
 
 D3D12 compute PSO 缓存在 runtime cache root 下独立写入 `D3D12PipelineCache/pipeline-library.bin`。默认使用 `%LOCALAPPDATA%/RTRendererAPI/RTXPT`（没有 `LOCALAPPDATA` 时使用 JVM 临时目录）；`top.ceroxe.rt.rtxpt.cache` 可替换默认路径的父目录，显式传入 cache root 则直接使用该目录。即使开发者显式指定 runtime bin，PSO 缓存也不写到 bin 或 runtime 版本目录。每个 cache root 只保留一个不超过 64 MiB 的 GPU pipeline library；文件带格式、GPU 身份和 SHA-256 校验，D3D12 驱动还会验证兼容性。缓存损坏、不兼容或不可写时，本次渲染仍可创建 PSO，只会失去相应的启动加速。首次冷启动仍需驱动生成 PSO；缓存建立后的同机启动才可复用。
 

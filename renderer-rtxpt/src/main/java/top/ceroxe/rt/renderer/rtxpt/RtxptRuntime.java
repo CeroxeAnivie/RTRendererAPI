@@ -1,7 +1,10 @@
 package top.ceroxe.rt.renderer.rtxpt;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Locale;
+import java.util.Set;
 
 /** Paths needed to launch a consumer beside the unmodified upstream runtime. */
 public final class RtxptRuntime {
@@ -26,16 +29,18 @@ public final class RtxptRuntime {
      * @return absolute runtime bin directory, with official Assets beside it
      */
     public static Path binDirectory(Path cacheRoot) {
+        if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")
+                || !Set.of("amd64", "x86_64").contains(System.getProperty("os.arch", "").toLowerCase(Locale.ROOT))) {
+            throw new IllegalStateException("RTXPT requires Windows x86-64");
+        }
         String override = System.getProperty("top.ceroxe.rt.rtxpt.runtime");
-        Path bin = override != null ? Path.of(override) : RtxptRuntimeBundle.packaged()
-            ? RtxptRuntimeBundle.extract(cacheRoot)
-            : Path.of("build/upstream-rtxpt/runtime/rtxpt_v.1.9.0_binaries/bin");
-        bin = bin.toAbsolutePath().normalize();
+        if (override == null) return RtxptRuntimeBundle.extract(cacheRoot);
+        Path bin = Path.of(override).toAbsolutePath().normalize();
         try {
             RtxptRuntimeBundle.verifyBin(bin);
-            if (!java.nio.file.Files.isDirectory(bin.resolve("../Assets").normalize()))
+            if (!Files.isDirectory(bin.resolve("../Assets").normalize()))
                 throw new IOException("Missing official RTXPT Assets beside runtime bin");
-            if (!java.nio.file.Files.isDirectory(bin.resolve("../Assets/EnvironmentMaps").normalize()))
+            if (!Files.isDirectory(bin.resolve("../Assets/EnvironmentMaps").normalize()))
                 throw new IOException("Missing RTXPT EnvironmentMaps directory (it may be empty)");
         } catch (IOException failure) {
             throw new IllegalStateException("RTXPT runtime is incomplete: " + bin, failure);

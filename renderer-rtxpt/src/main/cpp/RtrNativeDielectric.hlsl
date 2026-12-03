@@ -1,4 +1,5 @@
 #define RTR_NATIVE_LIGHTING_LIBRARY
+#define RTR_NATIVE_EXTERIOR_MEDIUM
 #define RTR_WORK_STATISTICS 0
 
 #if RTR_DIELECTRIC_PASS == 1
@@ -142,9 +143,16 @@ float3 RtrOpticalTerminal(RayDesc ray,RtrOpticalHit hit,uint path,uint depth)
     return lighting+emission;
 }
 
-float3 RtrOpticalAttenuate(RtrDielectricMedium medium,float distance,uint path,uint depth,float3 power)
+float3 RtrOpticalAttenuate(RtrDielectricMedium medium,bool exterior,float distance,float eta,uint path,uint depth,
+                           float3 power,inout float3 radiance)
 {
-    float3 transmittance=RtrDielectricBeerLambert(medium,distance);
+    float3 transmittance;
+    if(exterior){
+        float t=exp(-g.exteriorMedium.w*distance);
+        // Scatter before attenuating this lobe. The same radiance measure is used by its terminal.
+        radiance+=power*(eta*eta)*(1-t)*g.exteriorMedium.rgb;
+        transmittance=t.xxx;
+    }else transmittance=RtrDielectricBeerLambert(medium,distance);
     RTR_PROBE(24,uint3(path,depth,0),float4(transmittance,distance));
     power*=transmittance;
     RTR_PROBE(25,uint3(path,depth,0),float4(power,medium.ior));
@@ -259,7 +267,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
                 }
             }
             if(!boundary){
-                power=RtrOpticalAttenuate(incident,hit.distance,path,depth,power);
+                power=RtrOpticalAttenuate(incident,stack.count==0,hit.distance,eta,path,depth,power,radiance);
                 if(firstDistance==0){
                     return float4(power,-(straightDistance+hit.distance));
                 }
@@ -279,8 +287,9 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
                 }
                 incident=RtrDielectricActiveMedium(stack);
                 cameraIor=incident.ior;
+                eta=1;
             }
-            power=RtrOpticalAttenuate(incident,hit.distance,path,depth,power);
+            power=RtrOpticalAttenuate(incident,stack.count==0,hit.distance,eta,path,depth,power,radiance);
             if(RtrUnpairedContinuation(hit.surface,event)){
                 RTR_PROBE(33,uint3(path,depth,hit.entering),float4(ray.Origin+ray.Direction*hit.distance,hit.distance));
                 if(firstDistance==0)return float4(power,-(straightDistance+hit.distance));
@@ -305,7 +314,8 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
             if(firstDistance==0){
                 straightDistance+=hit.distance;
                 // An identical medium across a section seam doesn't create a visible interface.
-                if(incident.ior==transmitted.ior&&all(incident.absorption==transmitted.absorption)){
+                bool exteriorChanged=g.exteriorMedium.w>0 && ((stack.count==0)!=(crossed.count==0));
+                if(!exteriorChanged&&incident.ior==transmitted.ior&&all(incident.absorption==transmitted.absorption)){
                     stack=crossed;
                     hasHit=RtrFindOpticalHit(ray,RtrReceiverRole|RtrMediumRole,hit,previousBoundary);
                     continue;

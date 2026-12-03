@@ -56,35 +56,6 @@ public record SparseLightSource(long id,Shape shape,double x,double y,double z,
         double bound=(double)range+Math.max(halfX,Math.max(halfY,halfZ));
         if(bound>Float.MAX_VALUE/4)throw new IllegalArgumentException("Source support bounds overflow");
     }
-    /** Compatibility constructor: visibility support uses the emitting extent. */
-    public SparseLightSource(long id,Shape shape,double x,double y,double z,
-            float halfX,float halfY,float halfZ,float directionX,float directionY,float directionZ,
-            float red,float green,float blue,float intensity,float range,float falloffExponent,
-            float innerConeCosine,float outerConeCosine,Composition composition,int group,boolean castsShadow,Layer layer,Attenuation attenuation,Visibility visibility) {
-        this(id,shape,x,y,z,halfX,halfY,halfZ,directionX,directionY,directionZ,red,green,blue,intensity,range,
-            falloffExponent,innerConeCosine,outerConeCosine,composition,group,castsShadow,layer,attenuation,visibility,-1);
-    }
-    public SparseLightSource(long id,Shape shape,double x,double y,double z,
-            float halfX,float halfY,float halfZ,float directionX,float directionY,float directionZ,
-            float red,float green,float blue,float intensity,float range,float falloffExponent,
-            float innerConeCosine,float outerConeCosine,Composition composition,int group,boolean castsShadow,Layer layer,Attenuation attenuation) {
-        this(id,shape,x,y,z,halfX,halfY,halfZ,directionX,directionY,directionZ,red,green,blue,intensity,range,
-            falloffExponent,innerConeCosine,outerConeCosine,composition,group,castsShadow,layer,attenuation,Visibility.NEAREST_POINT);
-    }
-    public SparseLightSource(long id,Shape shape,double x,double y,double z,
-            float halfX,float halfY,float halfZ,float directionX,float directionY,float directionZ,
-            float red,float green,float blue,float intensity,float range,float falloffExponent,
-            float innerConeCosine,float outerConeCosine,Composition composition,int group,boolean castsShadow,Layer layer) {
-        this(id,shape,x,y,z,halfX,halfY,halfZ,directionX,directionY,directionZ,red,green,blue,intensity,range,
-            falloffExponent,innerConeCosine,outerConeCosine,composition,group,castsShadow,layer,Attenuation.INVERSE_SQUARE_FINITE);
-    }
-    public SparseLightSource(long id,Shape shape,double x,double y,double z,
-            float halfX,float halfY,float halfZ,float directionX,float directionY,float directionZ,
-            float red,float green,float blue,float intensity,float range,float falloffExponent,
-            float innerConeCosine,float outerConeCosine,Composition composition,int group,boolean castsShadow) {
-        this(id,shape,x,y,z,halfX,halfY,halfZ,directionX,directionY,directionZ,red,green,blue,intensity,range,
-            falloffExponent,innerConeCosine,outerConeCosine,composition,group,castsShadow,Layer.STATIC);
-    }
     public SparseLightSource withLayer(Layer value) {
         return new SparseLightSource(id,shape,x,y,z,halfX,halfY,halfZ,directionX,directionY,directionZ,red,green,blue,
             intensity,range,falloffExponent,innerConeCosine,outerConeCosine,composition,group,castsShadow,value,attenuation,visibility,visibilityRadius);
@@ -108,6 +79,8 @@ public record SparseLightSource(long id,Shape shape,double x,double y,double z,
             intensity,range,falloffExponent,innerConeCosine,outerConeCosine,composition,group,castsShadow,layer,attenuation,value,radius);
     }
     public static SparseLightSource point(long id,double x,double y,double z,float red,float green,float blue,float intensity,float range) {
-        return new SparseLightSource(id,Shape.POINT,x,y,z,0,0,0,0,-1,0,red,green,blue,intensity,range,2,1,-1,Composition.PHYSICAL_SUM,0,true);
+        return new SparseLightSource(id, Shape.POINT, x, y, z, 0, 0, 0, 0, -1, 0, red, green, blue,
+                intensity, range, 2, 1, -1, Composition.PHYSICAL_SUM, 0, true, Layer.STATIC,
+                Attenuation.INVERSE_SQUARE_FINITE, Visibility.NEAREST_POINT, -1);
     }
 }

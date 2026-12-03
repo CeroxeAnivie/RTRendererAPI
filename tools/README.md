@@ -26,9 +26,9 @@
 | [Check-FileNaming.ps1](Check-FileNaming.ps1) | 检查项目路径命名 |
 | [Compare-HdrSignals.py](Compare-HdrSignals.py) | 比较 HDR PFM 信号与数值误差 |
 
-当前平台完整回归入口为 `./gradlew.bat fullRegression --no-parallel --max-workers=1 --dependency-verification=strict --no-daemon --console=plain`。原生检查需要匹配的 SDK、运行时和 NVIDIA GPU；重构建与图形验证串行执行。
+`check` 运行 CPU 契约检查，不启动图形会话。原生检查需要匹配的 SDK、运行时和 NVIDIA GPU；按[原生回归工作流](../.github/workflows/native-rtx.yml)准备运行时，再按涉及的功能串行运行对应检查。
 
-`Test-*` 提供专项检查；`Analyze-*`、`Collect-*`、`Compare-*` 和 `Verify-*` 处理相应 schema 的测量或制品证据。使用前核对脚本要求的版本、类路径和输入，旧 schema 工具不能自动用于新诊断格式。需要历史证据的工具应由调用者准备本地输入；这些数据不随源码仓库分发。
+`Test-*` 提供网格输入租约、场景表上传、宿主光照数据和流式场景的专项检查。使用 `Compare-HdrSignals.py` 比较 HDR 数值输出。
 
 ## 构建内存
 

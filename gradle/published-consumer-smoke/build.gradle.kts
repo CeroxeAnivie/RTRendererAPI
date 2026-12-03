@@ -15,6 +15,16 @@ val verifyPublishedApiRuntime = tasks.register<JavaExec>("verifyPublishedApiRunt
     classpath=sourceSets.main.get().runtimeClasspath
     mainClass.set("consumer.PublishedApiRuntimeSelfTest")
     jvmArgs("-Xmx512m","-Dfile.encoding=UTF-8")
+    args(layout.buildDirectory.file("published-runtime-bin.txt").get().asFile.absolutePath)
     providers.gradleProperty("runtimeCache").orNull?.let { systemProperty("top.ceroxe.rt.rtxpt.cache",it) }
 }
 tasks.named("check") { dependsOn(verifyPublishedApiRuntime) }
+
+tasks.register("preparePublishedRendererSmoke") {
+    group = "verification"
+    dependsOn(verifyPublishedApiRuntime)
+    doLast {
+        layout.buildDirectory.file("published-runtime-classpath.txt").get().asFile.writeText(
+            sourceSets.main.get().runtimeClasspath.asPath, Charsets.UTF_8)
+    }
+}

@@ -4,7 +4,14 @@
 
 ## 场景与操作
 
-准备好 :renderer-rtxpt:rtxptReleaseValidationClasspath 后，使用 tools/Invoke-NativeSceneDemo.ps1 -Scene balls 启动一场；用户关闭后才另行 -Scene mixed。脚本默认显示普通窗口，保留所有演示默认值，不自动串场；后台验证显式加 -Hidden。显式增加 `-Transport official` 可运行严格官方候选；默认 `scene` 保持已验收的弹球解析路径和介质原生路径。官方候选未通过画质及性能验收前，不替换弹球默认值。加 -CheckPaths 只核对可启动输入，不创建进程或窗口。
+按[源码工具说明](../../tools/README.md)准备 Windows 工具链，再从仓库根目录执行：
+
+```powershell
+.\gradlew.bat :renderer-rtxpt:buildPrecompiledRuntime :renderer-rtxpt:rtxptReleaseValidationClasspath --no-daemon --no-parallel --max-workers=1
+.\tools\Invoke-NativeSceneDemo.ps1 -Scene mixed -Transport official
+```
+
+窗口会显示混合光学场景，按 Esc 退出。用 `-Scene balls` 可改看弹球；省略 `-Transport official` 时，弹球走解析路径，混合光学场景走原生路径。每次命令只启动一个场景。`-Hidden` 隐藏窗口，`-CheckPaths` 只检查启动文件和类路径。
 
 - 第一轮使用 --scene balls。窗口按 1／2／3 切换玻璃、不透明、金属球，运动状态保留；控制台可输入材质名或 quit。
 - 用户关闭第一轮窗口、确认进程退出后，再由启动方单独启动 --scene mixed。程序不会自动启动第二个场景或进程。

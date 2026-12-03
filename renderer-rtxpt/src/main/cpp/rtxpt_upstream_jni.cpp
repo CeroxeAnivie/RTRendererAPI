@@ -188,7 +188,7 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptUpstreamProof_runNative(
 
 extern "C" JNIEXPORT jint JNICALL
 Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_bridgeAbiVersion(JNIEnv*, jclass) {
-    return 10;
+    return 11;
 }
 
 extern "C" JNIEXPORT jobjectArray JNICALL
@@ -302,13 +302,6 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_createSession(JNIEnv* env, jclass,
         renderers.emplace(handle, std::move(renderer));
         return handle;
     } catch (const std::exception& error) { Throw(env, error); return 0; }
-}
-
-extern "C" JNIEXPORT jlong JNICALL
-Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_create(JNIEnv* env, jclass type, jstring runtime,
-    jstring scene, jint width, jint height, jboolean externalPresentation, jobjectArray options) {
-    return Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_createSession(env,type,runtime,nullptr,scene,width,height,
-        externalPresentation,JNI_TRUE,options);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -558,9 +551,11 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeOpticalTriangleEmitters(JNIE
 
 extern "C" JNIEXPORT void JNICALL
 Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingAttributeRows(JNIEnv* env, jclass, jlong handle, jlong generation,
-    jobjectArray names, jfloatArray attributes, jint count, jint stride, jfloatArray lookup, jbyteArray application) {
+    jobjectArray names, jfloatArray attributes, jint count, jfloatArray lookup, jbyteArray application) {
+    using InstanceAttributes = RtrNativeLightingPass::InstanceAttributes;
+    constexpr jint stride = sizeof(InstanceAttributes) / sizeof(float);
     try {
-        if (generation<0 || !names || !attributes || count<0 || (stride!=8 && stride!=20 && stride!=24)
+        if (generation<0 || !names || !attributes || count<0
                 || count>env->GetArrayLength(names) || count>env->GetArrayLength(attributes)/stride)
             throw std::invalid_argument("Invalid instance attribute publication");
         auto keys = Strings(env, names, count);
@@ -569,7 +564,7 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingAttributeRows(JNIEnv
         if (lookup && table.size()!=512 && table.size()!=1280) throw std::invalid_argument("Invalid host response lookup size");
         for (auto value : table) if (value<0 || value>1) throw std::invalid_argument("Host response outside [0,1]");
         auto bytes = application ? Bytes(env, application) : std::vector<uint8_t>();
-        Get(handle)->session->Enqueue([keys=std::move(keys), values=std::move(values), table=std::move(table), bytes=std::move(bytes), generation,stride=size_t(stride),
+        Get(handle)->session->Enqueue([keys=std::move(keys), values=std::move(values), table=std::move(table), bytes=std::move(bytes), generation,
                 hasLookup=lookup!=nullptr, hasApplication=application!=nullptr](auto& app) {
             auto& renderer=app.Renderer(); auto& pass=renderer.lighting;
             if (uint64_t(generation)<pass.publication) throw std::invalid_argument("Stale attribute publication");
@@ -580,15 +575,15 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingAttributeRows(JNIEnv
                 constexpr uint32_t knownRoles=RtrNativeLightingPass::AllTraversalRoles|8u|16u;
                 if(!std::isfinite(words[0]) || words[0]<0 || words[0]>knownRoles || words[0]!=float(uint32_t(words[0])) || words[1]<0 || words[1]>1 || words[2]<0 || words[2]>1)
                     throw std::invalid_argument("Invalid role or visibility attribute");
-                if(words[3]<0||words[3]>3||words[3]!=float(uint32_t(words[3]))||(stride==8&&(uint32_t(words[3])&2)!=0))
+                if(!std::isfinite(words[3])||words[3]<0||words[3]>3||words[3]!=float(uint32_t(words[3])))
                     throw std::invalid_argument("Invalid explicit previous-transform flags");
-                if(stride==24&&(!std::isfinite(words[20])||words[20]<0||words[20]>1))
+                if(!std::isfinite(words[20])||words[20]<0||words[20]>1)
                     throw std::invalid_argument("Invalid surface visibility attribute");
-                if(stride==24&&(!std::isfinite(words[21])||!std::isfinite(words[22])||std::abs(words[21])>128||std::abs(words[22])>128))
+                if(!std::isfinite(words[21])||!std::isfinite(words[22])||std::abs(words[21])>128||std::abs(words[22])>128)
                     throw std::invalid_argument("Invalid normal scroll velocity");
             }
             for(size_t i=0;i<keys.size();++i) {
-                RtrNativeLightingPass::InstanceAttributes value; std::memcpy(&value,values.data()+i*stride,stride*sizeof(float));
+                InstanceAttributes value; std::memcpy(&value,values.data()+i*stride,sizeof(value));
                 pass.PublishInstanceAttributes(keys[i],value);
             }
             if(hasLookup) { std::memcpy(pass.baselineLookup.data(),table.data(),table.size()*sizeof(float)); pass.lookupDirty=true; }

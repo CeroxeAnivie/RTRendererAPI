@@ -8,7 +8,13 @@ final class RtxptNativeLightingParameters {
         var sky=plan.skyOcclusion();
         boolean skyActive=sky!=null&&sky.strength()>0;
         boolean separateAlbedo=plan.diffuseOutput()==NativeLightingPlan.DiffuseOutput.MATERIAL_INDEPENDENT;
-        float[] values=new float[separateAlbedo?99:98];var camera=frame.camera();
+        var fog=frame.fog();
+        boolean exterior=fog.exteriorExtinction()>0 && plan.signals().contains(NativeLightingPlan.Signal.DIELECTRIC_RADIANCE);
+        float[] values=new float[exterior?103:separateAlbedo?99:98];var camera=frame.camera();
+        if(exterior){
+            values[99]=fog.exteriorRed();values[100]=fog.exteriorGreen();values[101]=fog.exteriorBlue();
+            values[102]=fog.exteriorExtinction();
+        }
         if(separateAlbedo)values[98]=1;
         if(camera.hasExactProjection()) {
             var exact=camera.exactProjection();
@@ -49,7 +55,7 @@ final class RtxptNativeLightingParameters {
         if(plan.moon()!=null){values[64]=plan.moon().red();values[65]=plan.moon().green();values[66]=plan.moon().blue();}
         values[68]=style.minimumGain();values[69]=style.maximumGain();values[70]=style.maximumGi();
         values[71]=(plan.opaqueFastPath()?0:1)|(plan.directAlphaMode()==NativeLightingPlan.DirectAlphaMode.RECONSTRUCTION_COVERAGE_V1?2:0);
-        var fog=frame.fog();values[80]=fog.sphericalStart();values[81]=fog.sphericalEnd();
+        values[80]=fog.sphericalStart();values[81]=fog.sphericalEnd();
         values[82]=fog.cylindricalStart();values[83]=fog.cylindricalEnd();values[84]=fog.opacity();
         values[85]=plan.signals().contains(NativeLightingPlan.Signal.SUN_SHADOW_PENUMBRA)?(float)Math.tan(plan.sunAngularRadius()):0;
         if(plan.surfaceWetness()>0&&plan.signals().contains(NativeLightingPlan.Signal.DIRECTIONAL_SPECULAR)){
