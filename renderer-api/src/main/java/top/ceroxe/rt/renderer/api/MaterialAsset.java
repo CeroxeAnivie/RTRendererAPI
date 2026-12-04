@@ -14,6 +14,7 @@ public final class MaterialAsset {
     private final long emissiveTextureId;
     private final Rgb emissiveRadiance;
     private final float alphaCutoff;
+    private final AlphaTestSource alphaTestSource;
     private final float roughness;
     private final float metallic;
     private final float transmission;
@@ -28,7 +29,7 @@ public final class MaterialAsset {
     private MaterialAsset(
             long id, BlendMode blendMode, int baseColorRgba8,
             long baseColorTextureId, long normalTextureId, long metallicRoughnessTextureId,
-            long emissiveTextureId, Rgb emissiveRadiance, float alphaCutoff,
+            long emissiveTextureId, Rgb emissiveRadiance, float alphaCutoff, AlphaTestSource alphaTestSource,
             float roughness, float metallic, float transmission, float indexOfRefraction,
             boolean doubleSided, PathDecomposition pathDecomposition,
             MotionVectorBlocking motionVectorBlocking, boolean mediumContinuation
@@ -59,6 +60,7 @@ public final class MaterialAsset {
         this.emissiveTextureId = emissiveTextureId;
         this.emissiveRadiance = java.util.Objects.requireNonNull(emissiveRadiance, "emissiveRadiance");
         this.alphaCutoff = alphaCutoff;
+        this.alphaTestSource = java.util.Objects.requireNonNull(alphaTestSource, "alphaTestSource");
         this.roughness = roughness;
         this.metallic = metallic;
         this.transmission = transmission;
@@ -190,6 +192,11 @@ public final class MaterialAsset {
         return alphaCutoff;
     }
 
+    /** Selects which alpha the adapter tests before accepting a ray hit. */
+    public AlphaTestSource alphaTestSource() {
+        return alphaTestSource;
+    }
+
     /**
      * Returns the perceptual roughness.
      *
@@ -278,6 +285,7 @@ public final class MaterialAsset {
                 && emissiveTextureId == material.emissiveTextureId
                 && emissiveRadiance.equals(material.emissiveRadiance)
                 && Float.compare(alphaCutoff, material.alphaCutoff) == 0
+                && alphaTestSource == material.alphaTestSource
                 && Float.compare(roughness, material.roughness) == 0
                 && Float.compare(metallic, material.metallic) == 0
                 && Float.compare(transmission, material.transmission) == 0
@@ -295,7 +303,7 @@ public final class MaterialAsset {
                 id, blendMode, baseColorRgba8,
                 baseColorTextureId, normalTextureId, metallicRoughnessTextureId,
                 emissiveTextureId, emissiveRadiance,
-                alphaCutoff, roughness, metallic, transmission, indexOfRefraction,
+                alphaCutoff, alphaTestSource, roughness, metallic, transmission, indexOfRefraction,
                 doubleSided, pathDecomposition, motionVectorBlocking, mediumContinuation
         );
     }
@@ -311,7 +319,7 @@ public final class MaterialAsset {
                 + ", metallicRoughnessTextureId=" + metallicRoughnessTextureId
                 + ", emissiveTextureId=" + emissiveTextureId
                 + ", emissiveRadiance=" + emissiveRadiance
-                + ", alphaCutoff=" + alphaCutoff
+                + ", alphaCutoff=" + alphaCutoff + ", alphaTestSource=" + alphaTestSource
                 + ", roughness=" + roughness
                 + ", metallic=" + metallic
                 + ", transmission=" + transmission
@@ -339,6 +347,15 @@ public final class MaterialAsset {
          * Fractionally blended surface.
          */
         TRANSLUCENT
+    }
+
+    public enum AlphaTestSource {
+        /** Test combined alpha only on masked materials. */
+        BLEND_MODE,
+        /** Test combined texture, vertex and surface alpha, including on blended materials. */
+        FRAGMENT,
+        /** Test sampled color texture alpha before applying vertex and surface opacity. */
+        COLOR_TEXTURE
     }
 
     /** Path-space decomposition policy for specular delta paths. */
@@ -386,6 +403,7 @@ public final class MaterialAsset {
         private long emissiveTextureId = -1L;
         private Rgb emissiveRadiance = Rgb.ZERO;
         private float alphaCutoff = 0.5F;
+        private AlphaTestSource alphaTestSource = AlphaTestSource.BLEND_MODE;
         private float roughness = 1.0F;
         private float metallic;
         private float transmission;
@@ -411,6 +429,7 @@ public final class MaterialAsset {
             emissiveTextureId = source.emissiveTextureId;
             emissiveRadiance = source.emissiveRadiance;
             alphaCutoff = source.alphaCutoff;
+            alphaTestSource = source.alphaTestSource;
             roughness = source.roughness;
             metallic = source.metallic;
             transmission = source.transmission;
@@ -592,6 +611,12 @@ public final class MaterialAsset {
             return this;
         }
 
+        /** Selects an explicit alpha test for host-provided ray material coverage. */
+        public Builder alphaTestSource(AlphaTestSource alphaTestSource) {
+            this.alphaTestSource = java.util.Objects.requireNonNull(alphaTestSource, "alphaTestSource");
+            return this;
+        }
+
         /**
          * Selects perceptual roughness.
          *
@@ -704,7 +729,7 @@ public final class MaterialAsset {
                     id, effectiveBlendMode, baseColorRgba8,
                     baseColorTextureId, normalTextureId, metallicRoughnessTextureId,
                     emissiveTextureId, emissiveRadiance,
-                    alphaCutoff, roughness, metallic, transmission, indexOfRefraction,
+                    alphaCutoff, alphaTestSource, roughness, metallic, transmission, indexOfRefraction,
                     doubleSided, pathDecomposition, motionVectorBlocking, mediumContinuation
             );
         }

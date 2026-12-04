@@ -32,10 +32,11 @@ bool RtrOpticalAcceptTerminal(uint instance,uint geometry,uint primitive,float2 
     uint index=t_Instances[instance].firstGeometryIndex+geometry;
     GeometryData geom=t_Geometry[index];
     RtrGeometryAttributes mapping=t_GeometryBaselines[index];
-    MaterialConstants material=RtrMaterial(geom,primitive,mapping);
+    float ior;uint alphaTestSource;
+    MaterialConstants material=RtrMaterial(geom,primitive,mapping,ior,alphaTestSource);
     float3 transmission;bool opaque;
     if(!RtrAcceptCandidateSurface(attributes,primitive,barycentrics,RtrOpticalBlockerRole,
-        geom,mapping,material,1,0,0,transmission,opaque))return false;
+        geom,mapping,material,alphaTestSource,1,0,0,transmission,opaque))return false;
     // A transmissive shadow proxy can share the boundary of a closed volume.
     // It must not terminate the ray or apply that boundary's transmission twice.
     return opaque||!any(transmission>0);

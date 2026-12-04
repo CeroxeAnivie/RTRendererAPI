@@ -29,9 +29,10 @@ float NearestOpaqueBlocker(float3 position,float3 normal,float3 lightDirection)
         if((roles&2)==0||((roles&16)==0&&!query.CandidateTriangleFrontFace()))continue;
         uint index=t_Instances[instance].firstGeometryIndex+query.CandidateGeometryIndex();
         GeometryData geometry=t_Geometry[index];RtrGeometryAttributes mapping=t_GeometryBaselines[index];
-        MaterialConstants material=RtrMaterial(geometry,primitive,mapping);
+        float ior;uint alphaTestSource;
+        MaterialConstants material=RtrMaterial(geometry,primitive,mapping,ior,alphaTestSource);
         float3 transmission;bool opaque;
-        if(RtrAcceptCandidateSurface(data,primitive,query.CandidateTriangleBarycentrics(),2,geometry,mapping,material,1,0,0,transmission,opaque)&&opaque)
+        if(RtrAcceptCandidateSurface(data,primitive,query.CandidateTriangleBarycentrics(),2,geometry,mapping,material,alphaTestSource,1,0,0,transmission,opaque)&&opaque)
             query.CommitNonOpaqueTriangleHit();
     }
     return query.CommittedStatus()==COMMITTED_TRIANGLE_HIT?max(0,query.CommittedRayT()-g.gi.z):0;
