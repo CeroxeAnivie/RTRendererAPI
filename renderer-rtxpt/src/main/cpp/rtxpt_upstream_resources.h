@@ -55,6 +55,7 @@ struct SurfaceMaterialRow {
     float indexOfRefraction=0.f;
     std::array<float,3> extinction{};
     uint32_t mediumPriorityPlusOne=0;
+    uint32_t alphaTestSource=0;
 };
 // Immutable canonical channels survive until their final mesh generation.
 // They never retain unrelated transaction, texture, material or node bytes.
@@ -1078,7 +1079,11 @@ public:
             if(!name.empty()){
                 const auto& entry=m_materials.at(name);
                 scene.PackSurfaceMaterial(*entry.material,next.material);
+                // Donut sets a blended material's cutoff to zero for its beauty pass.
+                // The independent ray pass also accepts an explicit host discard threshold.
+                if(entry.alphaTestSource!=0)next.material.alphaCutoff=entry.material->alphaCutoff;
                 next.policies=TextureSamplingPolicies(name);next.maskedOpacity=entry.material->opacity;
+                next.alphaTestSource=entry.alphaTestSource;
                 const auto users=m_materialMeshes.find(name);
                 if(users!=m_materialMeshes.end()&&!users->second.empty())next.indexOfRefraction=entry.ior;
                 if(entry.boundary){
@@ -1834,6 +1839,7 @@ private:
         }
     };
     struct MaterialEntry {
+        uint32_t alphaTestSource=0;
         std::shared_ptr<Material> material;
         uint32_t surfaceSlot=~0u;
         std::array<int64_t, 4> textures{};
@@ -1964,7 +1970,7 @@ private:
     }
     static bool SameMaterial(const MaterialEntry& a,const MaterialEntry& b){
         const auto& x=*a.material;const auto& y=*b.material;
-        return a.textures==b.textures&&a.ior==b.ior&&a.psdExclude==b.psdExclude&&a.psdDominant==b.psdDominant
+        return a.textures==b.textures&&a.ior==b.ior&&a.alphaTestSource==b.alphaTestSource&&a.psdExclude==b.psdExclude&&a.psdDominant==b.psdDominant
             &&a.psdBlockMotionVectors==b.psdBlockMotionVectors&&a.boundary==b.boundary&&a.continuation==b.continuation&&a.priority==b.priority
             &&std::memcmp(&a.absorption,&b.absorption,sizeof(a.absorption))==0
             &&std::memcmp(&x.baseOrDiffuseColor,&y.baseOrDiffuseColor,sizeof(x.baseOrDiffuseColor))==0
@@ -2379,8 +2385,9 @@ private:
             material.opacity = float(rgba >> 24) / 255.f * reader.value<float>();
             material.roughness = reader.value<float>(); material.metalness = reader.value<float>();
             material.transmissionFactor = reader.value<float>(); material.alphaCutoff = reader.value<float>();
-            const auto blend = reader.value<uint32_t>(), doubleSided = reader.value<uint32_t>();
-            material.doubleSided = doubleSided != 0;
+            const auto blend = reader.value<uint32_t>(), coverage = reader.value<uint32_t>();
+            material.doubleSided = (coverage & 1u) != 0;
+            entry.alphaTestSource = coverage >> 1;
             // The private wire carries canonical linear radiance. Donut already
             // accepts float3 emission; do not quantize it back to a packed color.
             material.emissiveColor.x = reader.value<float>();
@@ -2399,7 +2406,7 @@ private:
             for (unsigned component=0;component<3;++component)
                 if (!std::isfinite(material.emissiveColor[component]) || material.emissiveColor[component]<0)
                     throw std::invalid_argument("Invalid linear emissive radiance");
-            if (blend > 2 || doubleSided > 1 || entry.ior < 1.f)
+            if (blend > 2 || entry.alphaTestSource > 2 || entry.ior < 1.f)
                 throw std::invalid_argument("Invalid material input");
             material.domain = donut::engine::MaterialDomain(blend + (material.transmissionFactor > 0 ? 3 : 0));
             for (auto& id : entry.textures) id = reader.value<int64_t>();

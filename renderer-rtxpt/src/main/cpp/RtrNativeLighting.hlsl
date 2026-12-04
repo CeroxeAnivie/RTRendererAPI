@@ -13,7 +13,7 @@ struct RtrNode {float4 lower,left,upper,right;};
 struct RtrInstance {float4 rolesVisibility;float4 baseline;row_major float3x4 explicitPrevious;float4 surfaceVisibility;};
 struct RtrVertexAttributes {float2 baseline;uint color;uint reserved;};
 struct RtrGeometryAttributes {uint offset,triangles,basePolicy,normalPolicy,ormPolicy,emissivePolicy;float maskedOpacity;uint surfaceSelector;};
-struct RtrSurfaceMaterial {MaterialConstants material;uint4 policies;float maskedOpacity,indexOfRefraction;float3 extinction;uint mediumPriorityPlusOne;};
+struct RtrSurfaceMaterial {MaterialConstants material;uint4 policies;float maskedOpacity,indexOfRefraction;float3 extinction;uint mediumPriorityPlusOne,alphaTestSource;};
 struct RtrAnalytic {float4 position,direction,color,cone;};
 struct RtrNativeConstants
 {
@@ -164,17 +164,22 @@ uint RtrSurfaceIndex(RtrGeometryAttributes attributes,uint primitive){
     if((selector&RtrMixedSurfaceBit)!=0)return t_SurfaceIndices[(selector&~RtrMixedSurfaceBit)+primitive];
     return selector;
 }
-MaterialConstants RtrMaterial(GeometryData geometry,uint primitive,inout RtrGeometryAttributes attributes,out float ior){
-    ior=1;
+MaterialConstants RtrMaterial(GeometryData geometry,uint primitive,inout RtrGeometryAttributes attributes,out float ior,out uint alphaTestSource){
+    ior=1;alphaTestSource=0;
     uint surface=primitive<attributes.triangles?RtrSurfaceIndex(attributes,primitive):0;
     if(surface!=0){
         RtrSurfaceMaterial row=t_SurfaceMaterials[surface-1];
         attributes.basePolicy=row.policies.x;attributes.normalPolicy=row.policies.y;
         attributes.ormPolicy=row.policies.z;attributes.emissivePolicy=row.policies.w;attributes.maskedOpacity=row.maskedOpacity;
         ior=row.indexOfRefraction;
+        alphaTestSource=row.alphaTestSource;
         return row.material;
     }
     return t_Materials[geometry.materialIndex];
+}
+MaterialConstants RtrMaterial(GeometryData geometry,uint primitive,inout RtrGeometryAttributes attributes,out float ior){
+    uint unusedAlphaTestSource;
+    return RtrMaterial(geometry,primitive,attributes,ior,unusedAlphaTestSource);
 }
 MaterialConstants RtrMaterial(GeometryData geometry,uint primitive,inout RtrGeometryAttributes attributes){
     float unusedIor;
@@ -308,14 +313,14 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
 // In particular, shadow rays must not fetch normals, tangent frames or baseline
 // lookups for every candidate they visit.
 bool RtrAcceptCandidateSurface(RtrInstance instance,uint primitive,float2 attributes,uint role,
-    GeometryData geom,RtrGeometryAttributes geometryAttributes,MaterialConstants mat,
+    GeometryData geom,RtrGeometryAttributes geometryAttributes,MaterialConstants mat,uint alphaTestSource,
     float ior,float3 direction,float3x4 objectToWorld,out float3 transmission,out bool opaque)
 {
     transmission=1;opaque=false;
     // Per-instance coverage classification is part of the same attribute commit.
     // Role-only opaque candidates need no material, UV or corner color reads.
     bool masked=mat.domain==MaterialDomain_AlphaTested||mat.domain==MaterialDomain_TransmissiveAlphaTested;
-    if((g.publication.w&4)!=0&&instance.rolesVisibility.w==0&&instance.surfaceVisibility.x==1&&mat.domain==MaterialDomain_Opaque&&mat.opacity==1)
+    if(alphaTestSource==0&&(g.publication.w&4)!=0&&instance.rolesVisibility.w==0&&instance.surfaceVisibility.x==1&&mat.domain==MaterialDomain_Opaque&&mat.opacity==1)
         {opaque=role==2;return true;}
     float4 base=float4(mat.baseOrDiffuseColor,(masked?geometryAttributes.maskedOpacity:mat.opacity)*instance.surfaceVisibility.x);
     float3 bary=float3(1-attributes.x-attributes.y,attributes);float2 uv=0;
@@ -323,6 +328,7 @@ bool RtrAcceptCandidateSurface(RtrInstance instance,uint primitive,float2 attrib
     bool hasTextures=(mat.flags&textureMask)!=0;
     bool angleDependent=role==2&&mat.domain>=MaterialDomain_Transmissive&&ior>1;
     uint3 tri=0;
+    float textureAlpha=1;
     if(hasTextures||angleDependent){
         ByteAddressBuffer indices=t_Buffers[NonUniformResourceIndex(geom.indexBufferIndex)];
         tri=indices.Load3(geom.indexOffset+primitive*12);
@@ -330,13 +336,19 @@ bool RtrAcceptCandidateSurface(RtrInstance instance,uint primitive,float2 attrib
     if(hasTextures){
         ByteAddressBuffer vertices=t_Buffers[NonUniformResourceIndex(geom.vertexBufferIndex)];
         uv=RtrUv(vertices,geom,tri.x)*bary.x+RtrUv(vertices,geom,tri.y)*bary.y+RtrUv(vertices,geom,tri.z)*bary.z;
-        if((mat.flags&MaterialFlags_UseBaseOrDiffuseTexture)!=0)base*=RtrSampleTexture(mat.baseOrDiffuseTextureIndex,uv,geometryAttributes.basePolicy);
+        if((mat.flags&MaterialFlags_UseBaseOrDiffuseTexture)!=0){
+            float4 sampleColor=RtrSampleTexture(mat.baseOrDiffuseTextureIndex,uv,geometryAttributes.basePolicy);
+            textureAlpha=sampleColor.a;
+            base*=sampleColor;
+        }
         if((mat.flags&MaterialFlags_UseOpacityTexture)!=0)base.a*=t_Textures[NonUniformResourceIndex(mat.opacityTextureIndex)].SampleLevel(s_Material,uv,0).r;
     }
     if(primitive<geometryAttributes.triangles){uint first=geometryAttributes.offset+primitive*3;
         base*=RtrVertexColor(t_Baselines[first].color)*bary.x+RtrVertexColor(t_Baselines[first+1].color)*bary.y+RtrVertexColor(t_Baselines[first+2].color)*bary.z;}
     float opacity=saturate(base.a);
-    if(mat.domain==MaterialDomain_AlphaTested||mat.domain==MaterialDomain_TransmissiveAlphaTested){if(opacity<mat.alphaCutoff)return false;}
+    if(masked||alphaTestSource!=0){
+        if((alphaTestSource==2?textureAlpha:opacity)<mat.alphaCutoff)return false;
+    }
     else if(opacity<=0)return false;
     if(role==2){
         if(mat.domain>=MaterialDomain_Transmissive){
@@ -365,9 +377,10 @@ bool RtrAcceptCandidate(uint instance,uint geometry,uint primitive,float2 attrib
     if((roles&role)==0||(role==1&&(roles&8)!=0&&!frontFace))return false;
     uint index=t_Instances[instance].firstGeometryIndex+geometry;
     GeometryData geom=t_Geometry[index];RtrGeometryAttributes mapping=t_GeometryBaselines[index];
-    MaterialConstants material=RtrMaterial(geom,primitive,mapping);
+    float ior;uint alphaTestSource;
+    MaterialConstants material=RtrMaterial(geom,primitive,mapping,ior,alphaTestSource);
     float3 transmission;bool opaque;
-    return RtrAcceptCandidateSurface(data,primitive,attributes,role,geom,mapping,material,1,0,0,transmission,opaque);
+    return RtrAcceptCandidateSurface(data,primitive,attributes,role,geom,mapping,material,alphaTestSource,1,0,0,transmission,opaque);
 }
 #include "RtrNativeCoverage.hlsli"
 bool RtrTrace(float3 origin,float3 direction,float distance,uint role,out RtrReceiver receiver)
@@ -396,12 +409,12 @@ float3 RtrShadowRaySample(RayDesc ray,float lightDistance,bool filtering,out uin
         if((roles&2)==0||((roles&16)==0&&!query.CandidateTriangleFrontFace()))continue;
         InstanceData instance=t_Instances[instanceIndex];uint index=instance.firstGeometryIndex+query.CandidateGeometryIndex();
         GeometryData geometry=t_Geometry[index];RtrGeometryAttributes mapping=t_GeometryBaselines[index];
-        float ior;
-        MaterialConstants material=RtrMaterial(geometry,primitive,mapping,ior);
+        float ior;uint alphaTestSource;
+        MaterialConstants material=RtrMaterial(geometry,primitive,mapping,ior,alphaTestSource);
         float2 bary=query.CandidateTriangleBarycentrics();
         // A visited surface has one resolved material for footprint sampling,
         // center opacity/transmission, and the moving coverage classification.
-        if(filtering){
+        if(filtering && alphaTestSource!=2){
             float coverage=RtrCandidateCoverage(ray,query.CandidateTriangleRayT(),lightDistance,
                 data,instance,geometry,mapping,material,primitive,bary);
             if(coverage>=0){
@@ -412,7 +425,7 @@ float3 RtrShadowRaySample(RayDesc ray,float lightDistance,bool filtering,out uin
             }
         }
         float3 transmission;bool opaque;
-        if(!RtrAcceptCandidateSurface(data,primitive,bary,2,geometry,mapping,material,ior,ray.Direction,instance.transform,transmission,opaque))continue;
+        if(!RtrAcceptCandidateSurface(data,primitive,bary,2,geometry,mapping,material,alphaTestSource,ior,ray.Direction,instance.transform,transmission,opaque))continue;
         if(rtrCoverageFiltering)rtrMovingCoverage|=data.rolesVisibility.w!=0
             ||material.domain==MaterialDomain_AlphaTested||material.domain==MaterialDomain_TransmissiveAlphaTested;
         if(opaque){visibility=0;query.Abort();}else visibility*=transmission;

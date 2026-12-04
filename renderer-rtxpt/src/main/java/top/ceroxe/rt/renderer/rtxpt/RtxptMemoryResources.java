@@ -254,7 +254,8 @@ final class RtxptMemoryResources {
             else if(patch==null)w.bytes(t.rgba8());
             else{w.l(t.parentGeneration());w.i(patch.mipLevel());w.i(patch.x());w.i(patch.y());w.i(patch.width());w.i(patch.height());w.i(patch.rowPitch());w.bytes(patch.rgba8());}}
         w.i(materials.size());for(var transfer:materials){var v=transfer.variant();var m=transfer.material();w.s(transfer.name());w.i(m.baseColorRgba8());
-            w.f(v.visibility());w.f(m.roughness());w.f(m.metallic());w.f(m.transmission());w.f(m.alphaCutoff());w.i(m.blendMode().ordinal());w.i(m.doubleSided()?1:0);
+            w.f(v.visibility());w.f(m.roughness());w.f(m.metallic());w.f(m.transmission());w.f(m.alphaCutoff());w.i(m.blendMode().ordinal());
+            w.i((m.alphaTestSource().ordinal()<<1)|(m.doubleSided()?1:0));
             var emission=m.emissiveRadiance();w.f(emission.red());w.f(emission.green());w.f(emission.blue());
             w.f(v.boundary()==null?m.indexOfRefraction():v.boundary().medium().indexOfRefraction());
             w.i(m.pathDecomposition()==MaterialAsset.PathDecomposition.EXCLUDED?1:0);
