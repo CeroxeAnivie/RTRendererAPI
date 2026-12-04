@@ -19,8 +19,8 @@ struct RtrSceneRowChanges {
     std::vector<std::shared_ptr<donut::engine::MeshInstance>> boundsInstances;
     uint64_t revision=0;
     bool snapshot=false,prepared=false;
-    // Reallocating native tables republishes all poses and acceleration inputs,
-    // while the independent receiver buffers retain their previous rows.
+    // Native table reallocation triggers a directional-bounds snapshot. It
+    // still records changed TLAS descriptors against the retained row journal.
     bool spatialSnapshot=false;
     bool RequiresSpatialSnapshot()const{return snapshot||spatialSnapshot;}
     void Clear(){meshes.clear();instances.clear();tlasInstances.clear();boundsInstances.clear();snapshot=false;prepared=false;spatialSnapshot=false;}

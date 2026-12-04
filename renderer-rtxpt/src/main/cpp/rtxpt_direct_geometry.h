@@ -190,7 +190,7 @@ class DirectGeometry final {
         for(const auto& part:input.indices){std::memcpy(target+offset,part.data,size_t(part.count)*4);offset+=part.count;}
     }
     void Update(nvrhi::ICommandList* commands,AuthoredMeshInfo& mesh,RtrDiagnostics::Scope& total){
-        const auto& input=*mesh.pendingInputs;
+        const auto owner=mesh.pendingInputs.Read();const auto& input=*owner;
         const std::array<Attribute,4> channels{Attribute::Position,Attribute::Normal,Attribute::Tangent,Attribute::TexCoord1};
         RtrDiagnostics::Scope upload(RtrDiagnostics::BufferUpload,0,0,1);
         uint64_t bytes=0;bool vertexWritten=false;
@@ -218,7 +218,7 @@ class DirectGeometry final {
             if(vertexWritten&&m_written.insert(mesh.buffers->vertexBuffer.Get()).second)++total.event[8];
             if(indexWritten&&m_written.insert(mesh.buffers->indexBuffer.Get()).second)++total.event[8];
             total.event[21]+=bytes;}
-        mesh.pendingInputs.reset();mesh.directDirtyChannels=0;
+        mesh.pendingInputs={};mesh.directDirtyChannels=0;
     }
     void Create(nvrhi::IDevice* device,nvrhi::ICommandList* commands,
         const std::shared_ptr<donut::engine::DescriptorTableManager>& descriptors,
@@ -256,7 +256,7 @@ class DirectGeometry final {
         auto* indexTarget=m_indices.data();
         RunCpuRanges(workers,batch.size(),size_t(bytes/PackingBytesPerLane),[&](size_t first,size_t end){
             for(size_t at=first;at<end;++at){
-                const auto& input=*PendingMeshInputs(*batch[at]);
+                const auto owner=PendingMeshInputs(*batch[at]).Read();const auto& input=*owner;
                 const auto [firstVertex,firstIndex]=offsets[at];
                 for(auto attribute:{Attribute::Position,Attribute::Normal,Attribute::Tangent,Attribute::TexCoord1}){
                     const auto& range=ranges.getVertexBufferRange(attribute);
@@ -283,7 +283,7 @@ class DirectGeometry final {
         if(m_written.insert(shared->indexBuffer.Get()).second)++total.event[8];
         for(const auto& base:batch){auto& mesh=static_cast<AuthoredMeshInfo&>(*base);
             mesh.directVertexCapacity=mesh.totalVertices;mesh.directIndexCapacity=mesh.totalIndices;
-            mesh.directLayout=mesh.pendingInputs->Layout();mesh.pendingInputs.reset();
+            mesh.directLayout=mesh.pendingInputs.Layout();mesh.pendingInputs={};
             mesh.mutableDirectStorage=true;mesh.directDirtyChannels=0;}
     }
 public:
@@ -328,14 +328,14 @@ public:
             if(!mesh.pendingInputs||!selected.insert(base.get()).second)continue;
             if(mesh.mutableDirectStorage){Update(commands,mesh,upload);continue;}
             if(mesh.buffers->vertexBuffer||mesh.buffers->indexBuffer)throw std::logic_error("New direct geometry already owns native storage");
-            layouts.at(mesh.pendingInputs->Layout()).push_back(base);
+            layouts.at(mesh.pendingInputs.Layout()).push_back(base);
         }
         std::vector<std::shared_ptr<Mesh>> batch;
         if(std::any_of(layouts.begin(),layouts.end(),[](const auto& meshes){return !meshes.empty();}))batch.reserve(BatchMeshLimit);
         for(uint32_t layout=0;layout<layouts.size();++layout){size_t vertices=0,indices=0,bytes=0;
             const auto flush=[&](){if(batch.empty())return;Create(device,commands,descriptors,batch,layout,vertices,indices,upload,workers);batch.clear();vertices=indices=bytes=0;};
             for(const auto& mesh:layouts[layout]){
-                const auto sizes=PendingMeshInputs(*mesh)->AttributeSizes();const size_t size=sizes[0]+sizes[1]+sizes[2]+sizes[3]+size_t(mesh->totalIndices)*4;
+                const size_t size=PendingMeshInputs(*mesh).UploadBytes(mesh->totalVertices,mesh->totalIndices);
                 if(!batch.empty()&&(batch.size()==BatchMeshLimit||bytes+size>1024*1024))flush();
                 batch.push_back(mesh);vertices+=mesh->totalVertices;indices+=mesh->totalIndices;bytes+=size;
                 if(size>1024*1024)flush();

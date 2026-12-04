@@ -7,7 +7,8 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../../../tools/RtxptPipelineCachePatch.cma
 rtr_apply_authorized_pipeline_cache_patch("${CMAKE_CURRENT_LIST_DIR}")
 find_package(JNI REQUIRED COMPONENTS JVM)
 add_library(rtrenderer_rtxpt SHARED "${CMAKE_CURRENT_LIST_DIR}/rtxpt_upstream_jni.cpp" "${CMAKE_CURRENT_LIST_DIR}/rtxpt_dense_graph_refresh.cpp")
-target_link_libraries(rtrenderer_rtxpt PRIVATE RtxptCore d3d12 dxgi)
+target_link_libraries(rtrenderer_rtxpt PRIVATE RtxptCore d3d12 dxgi lz4_static)
+target_include_directories(rtrenderer_rtxpt PRIVATE "${CMAKE_SOURCE_DIR}/External/Omm/external/lz4/lib")
 if(MSVC)
     target_compile_options(rtrenderer_rtxpt PRIVATE /bigobj /utf-8)
     # Donut explicitly loads the signed SL DLL only when its session needs it.

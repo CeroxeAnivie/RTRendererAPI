@@ -1,12 +1,34 @@
 #include "rtxpt_fence.h"
 #include "rtxpt_resource_reclaimer.h"
+#include "rtxpt_memory_resources.h"
 #include <iostream>
 #include <atomic>
 #include <stdexcept>
 #include <future>
 #include <chrono>
 static void require(bool value,const char* message){if(!value)throw std::runtime_error(message);}
+static void CheckSurfacePalette(){
+    const std::array<uint8_t,7> pairs{2,0,0,0,1,0,2};
+    RtrResourceReader pairReader(pairs.data(),pairs.size());
+    require(RtrReadSurfacePalette(pairReader,3,6)==std::vector<uint32_t>{1,1,0,0,2,2},"Paired palette must preserve canonical triangle order");
+    pairReader.finish();
+    const std::array<uint8_t,7> single{1,0,0,0,1,0,1};
+    RtrResourceReader singleReader(single.data(),single.size());
+    require(RtrReadSurfacePalette(singleReader,2,3)==std::vector<uint32_t>{1,0,1},"Single triangle palette must preserve an odd extent");
+    singleReader.finish();
+    auto reject=[](const auto& packet,size_t size,uint32_t groups,uint32_t triangles){
+        RtrResourceReader reader(packet.data(),size);
+        bool rejected=false;
+        try{RtrReadSurfacePalette(reader,groups,triangles);}catch(const std::invalid_argument&){rejected=true;}
+        require(rejected,"Malformed surface palette must be rejected before applying resources");
+    };
+    reject(pairs,6,3,6);
+    reject(pairs,7,3,5);
+    reject(pairs,7,2,6);
+    reject(single,7,3,3);
+}
 int main(){
+    CheckSurfacePalette();
     RtrDeviceFailure.store(0);RtrProtocolTrace::Reset();
     bool reasonRead=false;auto completed=RtrFenceObservation(7,[&]{reasonRead=true;return E_FAIL;});
     require(completed==7&&!reasonRead,"Normal fence observation must not call device-fault lookup");

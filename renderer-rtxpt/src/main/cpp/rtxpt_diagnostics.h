@@ -42,7 +42,8 @@ enum Stage : uint64_t { Frame=1, InstanceCache, SubInstances, Dispatch, Caller,
     LightingDirectionalGrid, LightingDirectionalJobs, LightingDirectionalFrameSetup, LightingDirectionalResources,
     LightingDirectionalBindings, LightingDirectionalGuideRecord, LightingDirectionalDepositRecord,
     LightingDirectionalMergeRecord, LightingDirectionalResolveRecord, LightingDirectionalAddJobs,
-    FrameOwnerDispatch, FrameOwnerExecute };
+    FrameOwnerDispatch, FrameOwnerExecute, MeshArchivePacking, ResourceRetireEnqueue,
+    ResourceReceiverUpdate, ResourceQueueSync, ResourcePublish, ResourceRelease };
 enum Flag : uint64_t { QueueWaitEnqueue=1, Failed=2, CacheHit=4, CacheMiss=8,
     Active=256, Truncated=512, Cancelled=1024, EnteredNativeFrame=2048, Aggregated=4096 };
 enum SubmissionKind : uint64_t { Initial=0, Update, Steady, Resized, Waited, KindCount };
@@ -258,16 +259,17 @@ inline void RecordInterval(Stage stage,uint64_t sequence,uint64_t sceneRevision,
     Record(event);
 }
 inline uint64_t MonitorToken(){return monitorGeneration.load(std::memory_order_acquire);}
-inline void SnapshotCopyYield(){
+inline void SnapshotChunkCopied(){
 #ifdef RTR_DIAGNOSTICS_SELFTEST
     if(snapshotChunkHook)snapshotChunkHook();
 #endif
-    std::this_thread::yield();
 }
 inline std::vector<uint64_t> Snapshot(uint64_t expectedGeneration=0,uint64_t afterTrigger=0,uint64_t nextEvent=0,uint64_t nextSubmission=0){
     // Allocate outside the recorder lock. Copy ring/slow data in bounded slices,
     // validating their immutable ordinals after each reacquisition. A concurrent
     // overwrite drops an explicit prefix; never splice different trigger trees.
+    // Release the lock between slices without yielding the CPU: a host can
+    // read its boundary snapshot before completing the current presentation.
     constexpr size_t CopyChunk=64;
     const bool incremental=nextEvent||nextSubmission;
     const size_t headerWords=Header+(incremental?2:0);
@@ -312,7 +314,7 @@ inline std::vector<uint64_t> Snapshot(uint64_t expectedGeneration=0,uint64_t aft
         const uint64_t end=std::min(cut+1,cursor+CopyChunk);
         for(;cursor<end;++cursor){const auto& event=events[(cursor-1)%Capacity];result.insert(result.end(),event.begin(),event.end());}
         }
-        SnapshotCopyYield();
+        SnapshotChunkCopied();
     }
     header[3]=cut+1-first;header[13]=first;
     const size_t slowStart=result.size();
@@ -328,7 +330,7 @@ inline std::vector<uint64_t> Snapshot(uint64_t expectedGeneration=0,uint64_t aft
             const uint64_t end=std::min(description[7],offset+CopyChunk);
             for(uint64_t i=offset;i<end;++i)result.insert(result.end(),source.events[i].begin(),source.events[i].end());
             }
-            SnapshotCopyYield();
+            SnapshotChunkCopied();
         }
         if(!valid){result.resize(slowStart);retainedGroups=retainedEvents=0;continue;}
         description[9]=retainedEvents;retainedEvents+=description[7];retained[retainedGroups++]=description;

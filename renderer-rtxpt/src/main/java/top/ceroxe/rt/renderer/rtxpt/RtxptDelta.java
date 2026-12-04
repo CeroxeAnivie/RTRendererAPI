@@ -255,7 +255,8 @@ final class RtxptDelta {
     /** Only attributes consumed by the resident geometry importer participate.
      * Baseline coordinates and authored tint have independent GPU publications. */
     static boolean sameGeometry(MeshAsset a,MeshAsset b){
-        return a==b || a!=null&&b!=null&&sameInputChannels(a,b)&&a.triangleMaterialIds().equals(b.triangleMaterialIds());
+        return a==b || a!=null&&b!=null&&(a.sharesNonLightmapChannels(b)
+            ||sameInputChannels(a,b)&&a.triangleMaterialIds().equals(b.triangleMaterialIds()));
     }
     static boolean sameInputChannels(MeshAsset a,MeshAsset b){
         return a==b || a!=null&&b!=null&&a.positions().equals(b.positions())&&a.normals().equals(b.normals())

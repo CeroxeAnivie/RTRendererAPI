@@ -15,6 +15,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -41,6 +42,7 @@
 #include "rtxpt_mesh_input_lease.h"
 #include "rtxpt_flat_normals.h"
 #include <optional>
+#include <lz4.h>
 
 namespace rtr::upstream {
 // Surface transport for the independent finite-signal pass. The embedded
@@ -131,10 +133,12 @@ struct AuthoredMeshInputs {
             tangents.empty()?0:vertices*sizeof(uint32_t),uv.empty()?0:vertices*sizeof(donut::math::float2)};
     }
 };
+#include "rtxpt_mesh_archive.inl"
+#include "rtxpt_mesh_archive_queue.inl"
 // The documented mesh factory boundary keeps the official MeshInfoEx behavior;
 // the only additional state is this adapter-owned pending input lease.
 struct AuthoredMeshInfo final : MeshInfoEx {
-    std::shared_ptr<const AuthoredMeshInputs> pendingInputs;
+    MeshInputSource pendingInputs;
     int publishedGeometryBase=-1;
     bool mutableDirectStorage=false;
     uint32_t directDirtyChannels=31;
@@ -169,8 +173,8 @@ public:
         return std::make_shared<AuthoredMeshInstance>(mesh);
     }
 };
-inline const std::shared_ptr<const AuthoredMeshInputs>& PendingMeshInputs(const donut::engine::MeshInfo& mesh){
-    static const std::shared_ptr<const AuthoredMeshInputs> empty;
+inline const MeshInputSource& PendingMeshInputs(const donut::engine::MeshInfo& mesh){
+    static const MeshInputSource empty;
     const auto* authored=dynamic_cast<const AuthoredMeshInfo*>(&mesh);
     return authored?authored->pendingInputs:empty;
 }
@@ -289,7 +293,7 @@ public:
         const auto& input=PendingMeshInputs(incoming);
         return m_directGeometryEnabled&&m_directInPlace&&a.mutableDirectStorage&&input
             &&incoming.totalVertices<=a.directVertexCapacity&&incoming.totalIndices<=a.directIndexCapacity
-            &&a.directLayout==input->Layout();
+            &&a.directLayout==input.Layout();
     }
     void PrepareMeshInputs(const std::vector<std::shared_ptr<donut::engine::MeshInfo>>& meshes){BatchMeshInputs(meshes);}
     void UploadDirectPrefix(nvrhi::ICommandList* commands,
@@ -622,8 +626,11 @@ private:
         m_instanceJournal.resize(GetSceneGraph()->GetMeshInstances().size());
         for(const auto& instance:GetSceneGraph()->GetMeshInstances()){
             auto& row=m_instanceJournal.at(instance->GetInstanceIndex());
+            auto next=InstanceRow(instance);
             if(!retainReceiverRows||!SameOwner(row.owner,instance))RecordChangedInstance(instance);
-            row=InstanceRow(instance);
+            else if(row.geometry!=next.geometry||!std::equal(row.pose.begin(),row.pose.begin()+12,next.pose.begin()))
+                m_rowChanges.tlasInstances.push_back(instance);
+            row=std::move(next);
             if(auto* authored=dynamic_cast<AuthoredMeshInstance*>(instance.get())){
                 authored->publishedPose=row.pose;authored->publishedPoseValid=true;
             }
@@ -814,7 +821,7 @@ private:
         using Mesh=donut::engine::MeshInfo;
         using Buffers=donut::engine::BufferGroup;
         constexpr size_t byteBudget=1024*1024,maxMeshes=32;
-        struct Segment {Mesh* mesh;std::shared_ptr<const AuthoredMeshInputs> inputs;};
+        struct Segment {Mesh* mesh;MeshInputSource inputs;};
         // Group only this call's pending input. An interleaved optional channel
         // must not flush an otherwise compatible immutable upload generation.
         // Layout has exactly the normal/tangent/UV bits; graph order is untouched.
@@ -827,7 +834,7 @@ private:
                 ||mesh->isSkinPrototype||mesh->skinPrototype.use_count()
                 ||!b->positionData.empty()||!b->indexData.empty())
                 throw std::logic_error("Pending authored mesh must have empty native upload channels");
-            const auto layout=input->Layout();
+            const auto layout=input.Layout();
             if(layout>=layouts.size())throw std::logic_error("Unknown authored mesh input layout");
             layouts[layout].push_back({mesh.get(),input});
         }
@@ -852,7 +859,8 @@ private:
             // Final channels have one allocation. Workers fill disjoint ranges;
             // shared ownership and native graph metadata publish only after join.
             RunFrameBatch(m_frameWorkers,batch.size(),[&](size_t at){
-                const auto& segment=batch[at];const auto& mesh=*segment.mesh;const auto& input=*segment.inputs;
+                const auto& segment=batch[at];const auto& mesh=*segment.mesh;
+                const auto owner=segment.inputs.Read();const auto& input=*owner;
                 const auto [vertexOffset,indexOffset]=offsets[at];
                 for(size_t v=0;v<mesh.totalVertices;++v){
                     const auto source=input.SourceVertex(v);const auto normal=input.NormalVertex(v);
@@ -870,15 +878,15 @@ private:
             });
             for(size_t at=0;at<batch.size();++at){
                 auto& mesh=*batch[at].mesh;mesh.vertexOffset=uint32_t(offsets[at].first);mesh.indexOffset=uint32_t(offsets[at].second);
-                mesh.buffers=shared;static_cast<AuthoredMeshInfo&>(mesh).pendingInputs.reset();
+                mesh.buffers=shared;static_cast<AuthoredMeshInfo&>(mesh).pendingInputs={};
             }
             batch.clear();bytes=vertices=indices=0;
         };
         for(uint32_t mask=0;mask<layouts.size();++mask){
             layout=mask;
             for(const auto& segment:layouts[mask]){
-                const auto* mesh=segment.mesh;const auto sizes=segment.inputs->AttributeSizes();
-                const size_t size=size_t(mesh->totalIndices)*sizeof(uint32_t)+sizes[0]+sizes[1]+sizes[2]+sizes[3];
+                const auto* mesh=segment.mesh;
+                const size_t size=segment.inputs.UploadBytes(mesh->totalVertices,mesh->totalIndices);
                 if(!batch.empty()&&(batch.size()>=maxMeshes||bytes+size>byteBudget))flush();
                 batch.push_back(segment);bytes+=size;vertices+=mesh->totalVertices;indices+=mesh->totalIndices;
                 // A single oversized authored mesh stays intact, as in the original
@@ -995,6 +1003,18 @@ public:
         m_meshInputRetention->bytes.load(std::memory_order_relaxed),
         m_meshInputRetention->peakBytes.load(std::memory_order_relaxed),
         m_meshInputRetention->packets.load(std::memory_order_relaxed)};}
+    template<class ReplaceReceiver> void PollMeshArchives(ReplaceReceiver&& replaceReceiver){
+        if(!m_meshArchive)return;
+        m_meshArchive->Consume([&](MeshArchiveQueue::Entry& entry){
+            const auto current=m_meshSources.find(entry.name);
+            if(current==m_meshSources.end()||!current->second.hot)return;
+            const auto generation=entry.generation.lock();
+            if(current->second.hot!=generation)return;
+            if(entry.compactReceiver.indexOwner)replaceReceiver(generation->lease.get(),entry.compactReceiver);
+            current->second.archive=std::move(entry.archive);
+            current->second.hot.reset();
+        });
+    }
     std::array<double,24> InstanceTransformState(const std::string& name) const {
         auto node=m_nodes.find(name);
         if(node==m_nodes.end())throw std::invalid_argument("Unknown adapter instance: "+name);
@@ -1038,6 +1058,7 @@ public:
     // returned policy. The original beauty material sampler is never replaced.
     void SetExternalTextureSampling(bool enabled) {
         m_externalTextureSampling=enabled;
+        if(enabled&&!m_meshArchive)m_meshArchive=std::make_unique<MeshArchiveQueue>();
         if(enabled&&!m_materials.contains(SurfaceCarrierName)){
             MaterialEntry entry;entry.material=m_factory.CreateMaterial();
             entry.material->name=SurfaceCarrierName;entry.textures.fill(-1);
@@ -1089,6 +1110,7 @@ public:
     // Call only after discarding the corresponding original scene, on its owner
     // thread. Never retain an ID mapping into a newly loaded scene graph.
     void Reset() {
+        m_meshArchive.reset();
         m_pendingTransforms.clear();m_nodes.clear();m_nodeGroups.Clear();
         m_meshes.clear();
         m_meshSources.clear();
@@ -1555,7 +1577,7 @@ public:
                 // shared native batch may have placed this mesh at any offset.
                 resident.vertexOffset=mesh->vertexOffset;
                 resident.indexOffset=mesh->indexOffset;
-                m_meshSources.at(name)=MeshSource::Capture(*mesh);
+                m_meshSources.at(name)=PendingMeshInputs(*mesh);
                 if(deformedMeshes.contains(name)||reshapedMeshes.contains(name)) {
                     const bool boundsChanged=dm::any(resident.objectSpaceBounds.m_mins!=mesh->objectSpaceBounds.m_mins)
                         ||dm::any(resident.objectSpaceBounds.m_maxs!=mesh->objectSpaceBounds.m_maxs);
@@ -1601,7 +1623,7 @@ public:
             }
             // The original uploader frees its CPU arrays. Retain only the
             // geometry inputs needed to prove a future update does not need AS.
-            m_meshSources.insert_or_assign(name,MeshSource::Capture(*mesh));
+            m_meshSources.insert_or_assign(name,PendingMeshInputs(*mesh));
             if (auto old = m_meshes.find(name); old != m_meshes.end()) {
                 changes.retiredMeshes.push_back(old->second);
                 for(size_t i=0;i<old->second->geometries.size();++i)
@@ -1772,6 +1794,17 @@ public:
             }else {RtrDiagnostics::Scope attributeScope(RtrDiagnostics::AttributePreparation,attributeUpdates.size());
                 dynamic_cast<ManagedScene&>(scene).RefreshAttributes(gpuCommands(),attributeUpdates);}
         }
+        if(m_meshArchive&&!packet.archiveCandidates.empty()){
+            for(const auto& candidate:packet.archiveCandidates){
+                const auto source=m_meshSources.find(*candidate.name);
+                if(source==m_meshSources.end()||!source->second.hot)continue;
+                const auto generation=candidate.generation.lock();
+                if(source->second.hot!=generation)continue;
+                const auto* receiver=candidate.receiver==SIZE_MAX?nullptr:&packet.receivers[candidate.receiver];
+                if(!m_meshArchive->Submit(*candidate.name,generation,candidate.bytes,receiver))break;
+            }
+            m_meshArchive->Publish();
+        }
         changes.receivers=std::move(packet.receivers);
         return changes;
     }
@@ -1884,15 +1917,7 @@ private:
         instance.group=group;instance.movingGroup=true;
         m_nodeGroups.Release(*graph,previous);
     }
-    struct MeshSource {
-        std::shared_ptr<const AuthoredMeshInputs> inputs;
-        static MeshSource Capture(const Mesh& mesh){
-            const auto& input=PendingMeshInputs(mesh);
-            if(!input)throw std::logic_error("Authored mesh source is missing its owned input");
-            return {input};
-        }
-    };
-    std::unordered_map<std::string,MeshSource> m_meshSources;
+    std::unordered_map<std::string,MeshInputSource> m_meshSources;
     static bool HasNativeOrPendingInputs(const Mesh& mesh){
         // An earlier packet may already have replaced this generation's CPU
         // inputs while its native upload is intentionally deferred. Absence of
@@ -1905,7 +1930,7 @@ private:
     };
     MeshEdit ClassifyMeshEdit(const std::string& name,const Mesh& mesh,bool allowDeformation)const{
         if(!CanRetainGeometryLayout(name,mesh))return {};
-        const auto& source=m_meshSources.at(name).inputs;const auto& input=PendingMeshInputs(mesh);
+        const auto source=m_meshSources.at(name).Read();const auto input=PendingMeshInputs(mesh).Read();
         if(!source||!input)return {};
         const auto& resident=*m_meshes.at(name);
         bool sameLayout=resident.totalVertices==mesh.totalVertices&&resident.totalIndices==mesh.totalIndices
@@ -1949,6 +1974,11 @@ private:
             &&x.domain==y.domain&&x.doubleSided==y.doubleSided;
     }
     struct Packet {
+        struct ArchiveCandidate {
+            const std::string* name;
+            std::weak_ptr<const AuthoredMeshInputs> generation;
+            size_t receiver,bytes;
+        };
         bool retainedDefinitions=false;
         std::unordered_map<int64_t, Texture> textures;
         std::unordered_map<std::string, MaterialEntry> materials;
@@ -1957,6 +1987,7 @@ private:
         std::vector<int64_t> removeTextures;
         std::vector<NodeInput> nodes;
         std::vector<ReceiverGeometry> receivers;
+        std::vector<ArchiveCandidate> archiveCandidates;
     };
 
     struct PacketUsers {
@@ -2242,12 +2273,12 @@ private:
         return i->second;
     }
 
-    Packet Decode(const void* bytes, size_t size,const MeshInputBlocks* transferred=nullptr) {
+    Packet Decode(const void* bytes,size_t size,const MeshInputBlocks* transferred) {
         RtrDiagnostics::AggregateScopes<10> decodeWork({RtrDiagnostics::ImportDefinitions,RtrDiagnostics::ImportMeshObjects,RtrDiagnostics::ImportAttributes,RtrDiagnostics::ImportReceivers,RtrDiagnostics::ImportNormals,RtrDiagnostics::ImportOwnership,RtrDiagnostics::ImportSurfaces,RtrDiagnostics::ImportNodeRemovals,RtrDiagnostics::ImportTransforms,RtrDiagnostics::ImportFinalRemovals});
         decodeWork.Next(0);
         RtrResourceReader reader(bytes, size);
         const auto protocol=reader.value<uint32_t>();
-        if (protocol < 0x52445259||protocol > 0x5244525f)
+        if (protocol < 0x52445259||protocol > 0x52445260)
             throw std::invalid_argument("Unknown resource transport");
         std::vector<uint8_t> transferUsed(transferred?transferred->size():0);
         size_t usedTransfers=0;
@@ -2419,10 +2450,10 @@ private:
                 // Only preceding entries have decoded and validated owned
                 // input. Never resolve a future name or trust packet metadata.
                 if(packetInputSources)if(auto prior=packet.meshes.find(source);prior!=packet.meshes.end()){
-                    sourceMesh=prior->second;baseInputs=PendingMeshInputs(*sourceMesh);
+                    sourceMesh=prior->second;baseInputs=PendingMeshInputs(*sourceMesh).Read();
                 }
                 if(!sourceMesh)if(auto found=m_meshSources.find(source);found!=m_meshSources.end()){
-                    baseInputs=found->second.inputs;sourceMesh=m_meshes.at(source);
+                    baseInputs=found->second.Read();sourceMesh=m_meshes.at(source);
                 }
                 if(!baseInputs||!sourceMesh)
                     throw std::invalid_argument(packetInputSources
@@ -2550,14 +2581,17 @@ private:
             const auto groups=implicitGroup?1u:groupCount;
             auto& authored=static_cast<AuthoredMeshInfo&>(*mesh);
             const auto triangleCount=indexCount/3;
+            const bool palette=protocol==0x52445260&&groups>=2&&groups<=256;
             std::vector<uint32_t> triangleGroups;
-            if(!implicitGroup)triangleGroups.assign(triangleCount,~0u);
+            if(!implicitGroup&&!palette)triangleGroups.assign(triangleCount,~0u);
             if(m_externalTextureSampling)authored.surfaceMaterials.reserve(groups);
             else if(!implicitGroup)inputs->groupedIndices.reserve(indexCount);
-            inputs->indices.reserve(groups);mesh->geometries.reserve(groups);
+            const uint32_t geometryCount=m_externalTextureSampling?1u:groups;
+            inputs->indices.reserve(geometryCount);mesh->geometries.reserve(geometryCount);
             uint32_t mappedTriangles=0;
             for (uint32_t group = 0; group < groups; ++group) {
-                const auto materialName=Name(reader);const auto material=FindMaterial(materialName,packet).material;
+                auto materialName=Name(reader);const auto& material=FindMaterial(materialName,packet).material;
+                if(palette){authored.surfaceMaterials.push_back(std::move(materialName));continue;}
                 const auto triangles=implicitGroup?triangleCount:reader.count();
                 if(!triangles||triangles>triangleCount-mappedTriangles)
                     throw std::invalid_argument("Invalid surface triangle count");
@@ -2580,7 +2614,8 @@ private:
                     mesh->geometries.push_back(std::move(geometry));
                 }
             }
-            if(mappedTriangles!=triangleCount)
+            if(palette)triangleGroups=RtrReadSurfacePalette(reader,groups,triangleCount);
+            else if(mappedTriangles!=triangleCount)
                 throw std::invalid_argument("Surface mapping omits a triangle");
             if(m_externalTextureSampling){
                 if(groups>1)authored.triangleSurfaces=std::move(triangleGroups);
@@ -2590,10 +2625,12 @@ private:
             }
             inputs->indexCount=indexCount;
             mesh->totalVertices = uint32_t(vertices); mesh->totalIndices = inputs->indexCount;
-            static_cast<AuthoredMeshInfo&>(*mesh).pendingInputs=std::move(inputs);
-            const auto name = mesh->name;
-            if (!packet.meshes.emplace(name, std::move(mesh)).second)
-                throw std::invalid_argument("Duplicate mesh identity");
+            const size_t archiveSize=m_meshArchive?MeshInputArchive::CandidateBytes(*inputs):0;
+            authored.pendingInputs.hot=std::move(inputs);
+            const auto [entry,inserted]=packet.meshes.try_emplace(mesh->name,mesh);
+            if(!inserted)throw std::invalid_argument("Duplicate mesh identity");
+            if(archiveSize)packet.archiveCandidates.push_back({&entry->first,authored.pendingInputs.hot,
+                decodedReceiver?packet.receivers.size()-1:SIZE_MAX,archiveSize});
         }
         if(usedTransfers!=transferUsed.size())throw std::invalid_argument("Unreferenced mesh input transfer");
         decodeWork.Next(7);
@@ -2682,7 +2719,7 @@ private:
                 if(removedMaterials.contains(name))
                     throw std::invalid_argument("Cannot remove a referenced material");
                 const auto& entry = FindMaterial(name, packet);
-                if (entry.textures[1] >= 0 && (!pending||pending->tangents.empty())&&mesh->buffers->tangentData.empty()
+                if (entry.textures[1] >= 0 && (!pending||!(pending.Layout()&2))&&mesh->buffers->tangentData.empty()
                     && !mesh->buffers->hasAttribute(donut::engine::VertexAttribute::Tangent))
                     throw std::invalid_argument("Normal-mapped meshes require explicit tangents on the original scene path");
             };
@@ -2729,6 +2766,7 @@ private:
 
     AuthoredSceneTypeFactory m_factory;
     std::shared_ptr<MeshInputRetention> m_meshInputRetention=std::make_shared<MeshInputRetention>();
+    std::unique_ptr<MeshArchiveQueue> m_meshArchive;
     bool m_externalTextureSampling = false;
     static constexpr const char* SurfaceCarrierName="~finite-signal-traversal";
     std::vector<std::string> m_surfaceNames;

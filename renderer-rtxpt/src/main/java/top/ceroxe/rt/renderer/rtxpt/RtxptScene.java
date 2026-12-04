@@ -56,17 +56,20 @@ final class RtxptScene {
     private static final class MeshMaterials {
         private final MeshAsset mesh;
         private final Set<Long> ids;
-        private final List<RtxptAttributeBatch.Group> groups;
+        private volatile List<RtxptAttributeBatch.Group> groups;
         private final MeshNameCache names;
-        MeshMaterials(MeshAsset mesh,Set<Long> ids,List<RtxptAttributeBatch.Group> groups){
-            this(mesh,ids,groups,new MeshNameCache(mesh.id()));
-        }
-        MeshMaterials(MeshAsset mesh,Set<Long> ids,List<RtxptAttributeBatch.Group> groups,MeshNameCache names){
-            this.mesh=mesh;this.ids=ids;this.groups=groups;this.names=names;
+        private final RtxptAttributeBatch.SurfacePalette palette;
+        MeshMaterials(MeshAsset mesh,Set<Long> ids,List<RtxptAttributeBatch.Group> groups,
+                      RtxptAttributeBatch.SurfacePalette palette,MeshNameCache names){
+            this.mesh=mesh;this.ids=ids;this.groups=groups;this.palette=palette;this.names=names;
         }
         MeshAsset mesh(){return mesh;}
         Set<Long> ids(){return ids;}
-        List<RtxptAttributeBatch.Group> groups(){return groups;}
+        List<RtxptAttributeBatch.Group> groups(){
+            var result=groups;
+            if(result==null){result=RtxptAttributeBatch.groups(mesh);groups=result;}
+            return result;
+        }
         String meshName(MediumBoundary boundary,float visibility){return names.name(boundary,visibility);}
     }
     private final RtxptPersistentMap<MeshMaterials> meshMaterials;
@@ -77,14 +80,24 @@ final class RtxptScene {
     long referenceChecks;
     Set<Long> materialIds(MeshAsset mesh){
         var cached=meshMaterials.get(mesh.id());if(cached!=null&&cached.mesh()==mesh)return cached.ids();
-        if(cached!=null&&cached.mesh().triangleMaterialIds().equals(mesh.triangleMaterialIds())){
-            meshMaterials.put(mesh.id(),new MeshMaterials(mesh,cached.ids(),cached.groups(),cached.names));return cached.ids();
+        if(cached!=null&&(cached.mesh().sharesNonLightmapChannels(mesh)||cached.mesh().triangleMaterialIds().equals(mesh.triangleMaterialIds()))){
+            meshMaterials.put(mesh.id(),new MeshMaterials(mesh,cached.ids(),cached.groups,cached.palette,cached.names));return cached.ids();
         }
-        var groups=RtxptAttributeBatch.groups(mesh);var ids=new LinkedHashSet<Long>();for(var group:groups)ids.add(group.material());
-        var result=Set.copyOf(ids);meshMaterials.put(mesh.id(),new MeshMaterials(mesh,result,groups,
+        var palette=nativeLighting?RtxptAttributeBatch.SurfacePalette.from(mesh):null;
+        var groups=palette==null?RtxptAttributeBatch.groups(mesh):null;
+        var ids=palette==null?groups.stream().map(RtxptAttributeBatch.Group::material).toList():palette.materials();
+        var result=Set.copyOf(ids);meshMaterials.put(mesh.id(),new MeshMaterials(mesh,result,groups,palette,
             cached==null?new MeshNameCache(mesh.id()):cached.names));return result;
     }
     List<RtxptAttributeBatch.Group> attributeGroups(MeshAsset mesh){materialIds(mesh);return meshMaterials.get(mesh.id()).groups();}
+    RtxptAttributeBatch.SurfacePalette surfacePalette(MeshAsset mesh){
+        materialIds(mesh);
+        var cached=meshMaterials.get(mesh.id());
+        if(cached.palette!=null||cached.ids.size()>256)return cached.palette;
+        var palette=RtxptAttributeBatch.SurfacePalette.from(mesh);
+        meshMaterials.put(mesh.id(),new MeshMaterials(mesh,cached.ids,null,palette,cached.names));
+        return palette;
+    }
     private List<SceneLight> sortedLights;
     private List<Item> residentItems;
     private FramePrimitiveBatch cachedPrimitiveBatch;

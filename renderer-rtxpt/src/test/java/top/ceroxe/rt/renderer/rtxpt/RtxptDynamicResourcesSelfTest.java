@@ -204,6 +204,34 @@ public final class RtxptDynamicResourcesSelfTest {
                     require(mesh.triangleMaterialIds().get(corner/3)==group.material()&&entry.colors()[i]==0xffa0b0c0,"Group and authored color preserved");}}
         }finally{Files.delete(path);}
     }
+    private static MeshAsset paletteMesh(long... materials){
+        var indices=new int[materials.length*3];
+        for(int i=0;i<indices.length;i++)indices[i]=i%3;
+        return MeshAsset.builder(1,new float[]{0,0,0,1,0,0,0,1,0},indices,materials).build();
+    }
+    private static void surfacePalettes(){
+        long[] extended=new long[256];
+        for(int i=0;i<extended.length;i++)extended[i]=1000+i;
+        for(var materials:List.of(new long[]{5,5,3,3,7,7,5,5},new long[]{5,5,3,7},new long[]{5,3,5},extended)){
+            var palette=RtxptAttributeBatch.SurfacePalette.from(paletteMesh(materials));
+            int stride=palette.trianglesPerEntry();
+            require(stride==(materials.length==8?2:1),"Pair encoding requires identical material in both triangles");
+            require(palette.entries().length*stride==materials.length,"Palette covers every original triangle");
+            for(int i=0;i<materials.length;i++)
+                require(palette.materials().get(Byte.toUnsignedInt(palette.entries()[i/stride]))==materials[i],"Palette preserves canonical material identity");
+        }
+        var uniform=RtxptAttributeBatch.SurfacePalette.from(paletteMesh(5,5,5));
+        require(uniform.entries()==null&&uniform.materials().equals(List.of(5L)),"Uniform meshes keep one implicit material");
+        var fallback=Arrays.copyOf(extended,257);fallback[256]=1280;
+        require(RtxptAttributeBatch.SurfacePalette.from(paletteMesh(fallback))==null,"Full byte palette selects the general layout");
+
+        var scene=new RtxptScene();scene.selectNativeLighting();
+        var mesh=paletteMesh(5,5,3,3);
+        var first=scene.surfacePalette(mesh);
+        require(scene.surfacePalette(mesh)==first,"Repeated mesh lookup shares its computed surface palette");
+        require(scene.surfacePalette(paletteMesh(5,5,3,3))==first,"Equivalent material channels share the cached palette");
+        require(scene.surfacePalette(paletteMesh(5,3,3,3))!=first,"Material edits invalidate the shared surface palette");
+    }
     public static void main(String[] args)throws Exception{
         try{
             if(args.length==1&&args[0].equals("--motion-vector-blocking-only")){
@@ -221,8 +249,8 @@ public final class RtxptDynamicResourcesSelfTest {
                 System.out.println("MATERIAL_EMISSION_CPU PASS linearRgb=true subRgba8Distinct=true copied=true retained=true packetFloat3=true stableSlot=true materialOnlyDelta=true");
                 return;
             }
-            pathDecomposition();frameRowsAcrossEdits();motionVectorBlocking();patches();resources();
-            System.out.println("DYNAMIC_RESOURCES_CPU PASS rows=true mips=true staleRejected=true snapshotIsolation=true noFiles=true primitiveGroups=true motionVectorBlocking=true");
+            pathDecomposition();frameRowsAcrossEdits();motionVectorBlocking();patches();resources();surfacePalettes();
+            System.out.println("DYNAMIC_RESOURCES_CPU PASS rows=true mips=true staleRejected=true snapshotIsolation=true noFiles=true primitiveGroups=true surfacePalettes=true motionVectorBlocking=true");
         }finally{PACKETS.close();}
     }
 }

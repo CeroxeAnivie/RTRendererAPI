@@ -28,6 +28,44 @@ public final class MeshAsset {
     private volatile int closedTopology;
     private final Topology sharedTopology;
 
+    private MeshAsset(long id, MeshAsset source, float[] lightmap) {
+        MaterialAsset.requireId(id, "id");
+        requireOptionalSize(lightmap.length, Math.multiplyExact(source.vertexCount(), 2),
+                "lightmap coordinates must be empty or contain one uv value per vertex");
+        this.id = id;
+        sharedTopology = source.sharedTopology;
+        closedTopology = source.closedTopology;
+        positions = source.positions;
+        normals = source.normals;
+        tangents = source.tangents;
+        textureCoordinates = source.textureCoordinates;
+        vertexColorsRgba8 = source.vertexColorsRgba8;
+        triangleIndices = source.triangleIndices;
+        triangleMaterialIds = source.triangleMaterialIds;
+        lightmapCoordinates = FloatBuffer.wrap(lightmap).asReadOnlyBuffer();
+        requireFinite(lightmapCoordinates, "lightmapCoordinates");
+    }
+
+    /** Creates a mesh sharing all channels except the replacement lightmap.
+     * @param id non-negative identifier for the result
+     * @param coordinates immutable UV pairs, one per vertex, or empty to remove the channel.
+     *                    The caller transfers ownership and must not modify the array.
+     * @return the new immutable mesh
+     */
+    public MeshAsset withAdoptedLightmap(long id, float[] coordinates) {
+        return new MeshAsset(id, this, Objects.requireNonNull(coordinates, "coordinates"));
+    }
+
+    /** @param other another mesh generation
+     * @return whether both meshes share the same immutable channels apart from their lightmaps
+     */
+    public boolean sharesNonLightmapChannels(MeshAsset other) {
+        return other != null && positions == other.positions && normals == other.normals
+                && tangents == other.tangents && textureCoordinates == other.textureCoordinates
+                && vertexColorsRgba8 == other.vertexColorsRgba8 && triangleIndices == other.triangleIndices
+                && triangleMaterialIds == other.triangleMaterialIds;
+    }
+
     private MeshAsset(
             long id,
             FloatBuffer positions,

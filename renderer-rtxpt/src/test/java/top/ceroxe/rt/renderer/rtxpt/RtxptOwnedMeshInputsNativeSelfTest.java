@@ -22,6 +22,66 @@ public final class RtxptOwnedMeshInputsNativeSelfTest {
     private static ByteBuffer storage(Arena arena,int elements,int elementBytes){
         return arena.allocate((long)elements*elementBytes,elementBytes).asByteBuffer().order(ByteOrder.nativeOrder());
     }
+    private static MeshAsset archivableMesh(long id,float depth){
+        int quads=512;
+        float[] positions=new float[quads*12],normals=new float[quads*12],baseline=new float[quads*8];
+        int[] indices=new int[quads*6],colors=new int[quads*4];
+        long[] materials=new long[quads*2];
+        Arrays.fill(materials,1);
+        Arrays.fill(colors,0xff7f9fbf);
+        for(int quad=0;quad<quads;quad++){
+            System.arraycopy(POSITIONS,0,positions,quad*12,12);
+            for(int vertex=0;vertex<4;vertex++){
+                int base=quad*12+vertex*3;
+                if(quad!=0)positions[base]+=10+quad%8;
+                positions[base+2]=depth+quad%7*.001f;
+                normals[base+2]=1;
+                baseline[quad*8+vertex*2]=.25f;
+                baseline[quad*8+vertex*2+1]=.75f;
+            }
+            for(int index=0;index<6;index++)indices[quad*6+index]=quad*4+INDICES[index];
+        }
+        return MeshAsset.builder(id,positions,indices,materials).normals(normals)
+                .lightmapCoordinates(baseline).vertexColorsRgba8(colors).build();
+    }
+    private static void verifyAsyncArchive(NativeLightingPlan plan,Path output)throws Exception{
+        try(var renderer=RtxptRenderers.openNativeLighting(RtxptRenderers.nativeLightingConfiguration(),plan)){
+            var lighting=renderer.extension(NativeLightingControl.class).orElseThrow();
+            var access=renderer.extension(RtxptAccess.class).orElseThrow();
+            lighting.lightingReconstruction(NativeLightingReconstruction.NONE);
+            var handleField=RtxptRenderer.class.getDeclaredField("handle");handleField.setAccessible(true);
+            renderer.apply(SceneTransaction.builder(1).resetScene().upsert(MaterialAsset.builder(1).doubleSided(true).build())
+                    .upsert(archivableMesh(1,0)).upsert(SceneInstance.builder(11,1).build()).build());
+            submit(renderer,lighting,access,1,11);
+            long handle=handleField.getLong(renderer);
+            Path before=output.resolve("async-archive-before.pfm"),after=output.resolve("async-archive-after.pfm");
+            RtxptNative.nativeLightingCapture(handle,before.toString(),2);
+            long sequence=1;
+            long[] retained=RtxptNative.meshInputRetentionState(handle);
+            while(retained[2]!=2&&sequence<61){
+                Thread.sleep(10);
+                renderer.apply(SceneTransaction.builder(++sequence).build());
+                submit(renderer,lighting,access,sequence,11);
+                retained=RtxptNative.meshInputRetentionState(handle);
+            }
+            require(retained[2]==2&&retained[0]<80_000,"Geometry and receiver never compacted into separate owners");
+            RtxptNative.nativeLightingCapture(handle,after.toString(),2);
+            require(Files.mismatch(before,after)==-1,"Archiving changed normal or hit distance");
+            double beforeBlas=RtxptNative.meshResourceState(handle,"i11")[0];
+            renderer.apply(SceneTransaction.builder(++sequence).upsert(archivableMesh(1,.5f)).build());
+            submit(renderer,lighting,access,sequence,11);
+            Path replaced=output.resolve("async-archive-replaced.pfm");
+            RtxptNative.nativeLightingCapture(handle,replaced.toString(),2);
+            require(Files.mismatch(before,replaced)!=-1,"Editing archived geometry left the previous hit distance");
+            require(RtxptNative.meshResourceState(handle,"i11")[0]!=0&&beforeBlas!=0,"Archived mesh lost its BLAS");
+            renderer.apply(SceneTransaction.builder(++sequence).upsert(archivableMesh(1,1)).build());
+            submit(renderer,lighting,access,sequence,11);
+            renderer.apply(SceneTransaction.builder(++sequence).resetScene().build());
+            submit(renderer,lighting,access,sequence);
+            require(RtxptNative.meshInputRetentionState(handle)[0]==0,"Reset left an archived mesh generation resident");
+            System.out.println("ASYNC_MESH_ARCHIVE PASS retainedBytes="+retained[0]+" unchangedNormalDistance=true edit=true reset=true");
+        }
+    }
     private static void verifyLargePublication(NativeLightingPlan plan)throws ReflectiveOperationException{
         // Make wire bandwidth large without millions of source triangles or
         // unrelated BLAS work. Shared optional attributes still belong to
@@ -72,6 +132,7 @@ public final class RtxptOwnedMeshInputsNativeSelfTest {
         var output=Path.of(args[0]);Files.createDirectories(output);RtxptNative.load();
         var plan=new NativeLightingPlan(64,64,Set.of(NativeLightingPlan.Signal.DIRECT_GAIN,NativeLightingPlan.Signal.NORMAL_DISTANCE),0,6,0,NativeLightingStyle.defaults());
         if(args.length>1&&args[1].equals("--large")){verifyLargePublication(plan);return;}
+        if(args.length>1&&args[1].equals("--archive")){verifyAsyncArchive(plan,output);return;}
         rejected(()->RtxptNative.allocateMeshInputs(new int[0]));rejected(()->RtxptNative.allocateMeshInputs(new int[]{0}));
         rejected(()->RtxptNative.allocateMeshInputs(new int[]{-1}));
         rejected(()->RtxptNative.allocateMeshInputs(new int[]{(512<<20)+1}));
@@ -114,7 +175,7 @@ public final class RtxptOwnedMeshInputsNativeSelfTest {
             try(var pool=new RtxptMemoryResources.PacketPool()){
                 pool.meshTransfers(true);var items=scene.items(RenderFrameRequest.builder(3,64,64,CameraState.lookAt(0,0,3,0,0,0).build()).build());
                 var packet=RtxptMemoryResources.pack(new RtxptScene(),scene,items,List.of(new RtxptScene.Variant(1,null,1)),items,List.of(),List.of(),Map.of(),pool,List.of(),List.of(),List.of(),Map.of());
-                require(packet.getInt(0)==0x5244525f,"Owned transport protocol did not activate");long abandoned=pool.pendingMeshTransfer();
+                require(packet.getInt(0)==RtxptMemoryResources.RECEIVER_PALETTE_PROTOCOL,"Owned receiver transport protocol did not activate");long abandoned=pool.pendingMeshTransfer();
                 require(abandoned!=0&&RtxptNative.meshInputBuffer(abandoned,0).capacity()>0,"Missing independently owned block");
                 pool.clear();rejected(()->RtxptNative.meshInputBuffer(abandoned,0));
             }

@@ -12,6 +12,33 @@ final class RtxptAttributeBatch {
         int triangle(int index){return ordinals==null?index:ordinals[index];}
         int corner(int index){return 3*triangle(index/3)+index%3;}
     }
+    // The native lighting carrier keeps canonical triangle order. Consecutive
+    // pairs with the same material (e.g. triangulated quads) share one byte.
+    record SurfacePalette(List<Long> materials,byte[] entries,int trianglesPerEntry) {
+        static SurfacePalette from(MeshAsset mesh){
+            var materials=mesh.triangleMaterialIds();
+            int count=materials.remaining();
+            long first=materials.get(0);
+            int split=1;
+            while(split<count&&materials.get(split)==first)split++;
+            if(split==count)return new SurfacePalette(List.of(first),null,0);
+
+            int stride=2;
+            if(((count|split)&1)!=0)stride=1;
+            else for(int i=split;i<count;i+=2){
+                if(materials.get(i)!=materials.get(i+1)){stride=1;break;}
+            }
+            var entries=new byte[count/stride];
+            var index=new GroupIndex();
+            index.get(first);
+            for(int i=split;i<count;i+=stride){
+                var group=index.get(materials.get(i));
+                if(group.slot>=256)return null;
+                entries[i/stride]=(byte)group.slot;
+            }
+            return new SurfacePalette(index.order.stream().map(g->g.material).toList(),entries,stride);
+        }
+    }
     static List<Group> groups(MeshAsset mesh){
         var materials=mesh.triangleMaterialIds();int count=materials.remaining();long first=materials.get(0);
         int split=1;while(split<count&&materials.get(split)==first)split++;
@@ -22,12 +49,18 @@ final class RtxptAttributeBatch {
         for(int t=0;t<count;t++){var g=index.get(materials.get(t));g.ordinals[g.cursor++]=t;}
         return index.order.stream().map(g->new Group(g.material,g.count,g.ordinals)).toList();
     }
-    private static final class MutableGroup {final long material;int count,cursor;int[] ordinals;MutableGroup(long material){this.material=material;}}
+    private static final class MutableGroup {
+        final long material;
+        final int slot;
+        int count,cursor;
+        int[] ordinals;
+        MutableGroup(long material,int slot){this.material=material;this.slot=slot;}
+    }
     private static final class GroupIndex {
         MutableGroup[] table=new MutableGroup[16];final List<MutableGroup> order=new ArrayList<>();
         int slot(long id){long h=id;h^=h>>>33;h*=0xff51afd7ed558ccdl;h^=h>>>33;return (int)h&(table.length-1);}
         MutableGroup get(long id){int slot=slot(id);while(table[slot]!=null){if(table[slot].material==id)return table[slot];slot=(slot+1)&(table.length-1);}
-            var result=new MutableGroup(id);table[slot]=result;order.add(result);
+            var result=new MutableGroup(id,order.size());table[slot]=result;order.add(result);
             if(order.size()*2>table.length){table=new MutableGroup[table.length*2];for(var g:order){int i=slot(g.material);while(table[i]!=null)i=(i+1)&(table.length-1);table[i]=g;}}
             return result;
         }
