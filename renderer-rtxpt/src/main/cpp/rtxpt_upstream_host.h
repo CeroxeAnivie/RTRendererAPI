@@ -416,6 +416,7 @@ public:
         // Finalize this Frame's resource packets after Animate and before any
         // renderer reads. The single native graph refresh sees the final pose.
         PollResourceRetirement();
+        m_resources.PollMeshArchives([&](const auto* original,auto& compact){lighting.CompactReceiver(original,compact);});
         constexpr unsigned UploadMaintenanceInterval = 16;
         if (GetFrameIndex() % UploadMaintenanceInterval == 0) {
             TrimCompletedUploads(m_graphicsCommandList);
@@ -628,6 +629,9 @@ public:
         if (!m_managedScene || !m_scene || !IsSceneLoaded())
             throw std::logic_error("In-memory resources require the loaded managed scene");
         RtrDiagnostics::Scope resourceScope(RtrDiagnostics::ResourcePlan);
+        // Start this scope at the end of the transaction so it measures the
+        // destruction of the changes and command handles declared below it.
+        std::optional<RtrDiagnostics::Scope> release;
         PollResourceRetirement();
         m_resources.SetTextureResources(GetDevice(),m_DescriptorTable);
         static_cast<ManagedScene&>(*m_scene).SetDirectGeometry(lighting.active,
@@ -662,6 +666,8 @@ public:
             RefreshDeformedDirectStructures(changed,commands);
         if(retainRemoved&&(!changed.retiredMeshes.empty()||!changed.retiredBuffers.empty()
             ||!changed.retiredStructures.empty()||!changed.retiredTextures.empty())){
+            RtrDiagnostics::Scope enqueue(RtrDiagnostics::ResourceRetireEnqueue,
+                changed.retiredMeshes.size()+changed.retiredBuffers.size()+changed.retiredStructures.size()+changed.retiredTextures.size(),0,2);
             LimitResourceRetirement();
             RetiredResources retired;
             retired.graphics=GetDevice()->createEventQuery();retired.compute=GetDevice()->createEventQuery();
@@ -671,15 +677,21 @@ public:
             retired.structures=changed.retiredStructures;retired.textures=changed.retiredTextures;
             m_resourceRetirement.push_back(std::move(retired));
         }
-        // Drop cached group names and mappings before touching their logical keys.
-        // Resource transactions carry the exact owners; no name lookup by group.
-        for(const auto& mesh:changed.retiredMeshes)lighting.ForgetMeshMetadata(mesh);
-        for(const auto& mesh:changed.reboundMeshes)lighting.ForgetMeshMetadata(mesh);
-        for(const auto& [before,after]:changed.renamedGeometries)lighting.RenameGeometry(before,after);
-        for(const auto& name:changed.surfaceGeometries)lighting.dirtySurfaces.insert(name);
-        for(const auto& name:changed.retiredInstances)lighting.RetireInstance(name);
-        for(const auto& name:changed.retiredGeometries)lighting.RetireGeometry(name);
-        lighting.PublishReceivers(changed.receivers);
+        {
+            RtrDiagnostics::Scope update(RtrDiagnostics::ResourceReceiverUpdate,
+                changed.retiredInstances.size()+changed.retiredGeometries.size(),0,2);
+            // Drop cached group names and mappings before touching their logical keys.
+            // Resource transactions carry the exact owners; no name lookup by group.
+            for(const auto& mesh:changed.retiredMeshes)lighting.ForgetMeshMetadata(mesh);
+            for(const auto& mesh:changed.reboundMeshes)lighting.ForgetMeshMetadata(mesh);
+            for(const auto& [before,after]:changed.renamedGeometries)lighting.RenameGeometry(before,after);
+            for(const auto& name:changed.surfaceGeometries)lighting.dirtySurfaces.insert(name);
+            for(const auto& name:changed.retiredInstances)lighting.RetireInstance(name);
+            for(const auto& name:changed.retiredGeometries)lighting.RetireGeometry(name);
+            RtrDiagnostics::Scope publish(RtrDiagnostics::ResourceReceiverUpdate,changed.receivers.size(),0,2,
+                0,HostDiagnosticIdentity("resource-publish-receivers"));
+            lighting.PublishReceivers(changed.receivers);
+        }
         if(asynchronousPrefix&&changed.pendingTopologyRefresh&&!changed.pendingUploadMeshes.empty()){
             // Geometry buffers are independent of the later camera, poses and
             // dense scene rows. Record their uploads on the resource owner
@@ -689,63 +701,77 @@ public:
             static_cast<ManagedScene&>(*m_scene).UploadDirectPrefix(commands,changed.pendingUploadMeshes);
         }
         if(commands){
-            commands->close();
-            const auto submitted=GetDevice()->executeCommandList(commands);
+            {
+                RtrDiagnostics::Scope close(RtrDiagnostics::CommandSubmit,1,0,2,0,
+                    HostDiagnosticIdentity("resource-close-commands"));
+                commands->close();
+            }
+            uint64_t submitted;
+            {
+                RtrDiagnostics::Scope execute(RtrDiagnostics::CommandSubmit,1,0,2,0,
+                    HostDiagnosticIdentity("resource-execute-commands"));
+                submitted=GetDevice()->executeCommandList(commands);
+            }
             // These uploads are outside Sample::Render's own lastGraphicsSubmit.
             // Its async prefix must observe them before reading the scene tables.
+            RtrDiagnostics::Scope sync(RtrDiagnostics::ResourceQueueSync,1,0,2);
             GetDevice()->queueWaitForCommandList(nvrhi::CommandQueue::Compute,
                 nvrhi::CommandQueue::Graphics,submitted);
         }
-        if (changed.topology || changed.materials || changed.textures) {
-            // Register new/reconfigured materials through the original baker.
-            // A texture publication is not a material-definition publication:
-            // existing PTTexture slots have their own public rebinding contract.
-            const auto& currentMaterials=m_scene->GetSceneGraph()->GetMaterials();
-            // Removing users/materials cannot invalidate the surviving baker rows
-            // or shader permutations. Only an unregistered object needs a new
-            // native bake; graph materialID compaction does not change PT indices.
-            bool hasUnregisteredMaterial=false;
-            if(lighting.active)m_completeMaterialBakeDirty=true;
-            else {
-                for(const auto& material:currentMaterials)
-                    if(!m_importedMaterials.contains(material)){hasUnregisteredMaterial=true;break;}
-                if(hasUnregisteredMaterial)ReimportMaterials();
-                else if(changed.materials)m_resources.ConfigureMaterials(m_importedMaterials);
-                // Alpha testing changes the PT hit group's any-hit export. A
-                // retained material keeps its permutation, so updating its GPU
-                // data or rebuilding ASes alone cannot refresh that hit group.
-                // Use the sample's public reload lifecycle only for domain edits.
-                if(changed.materialDomainsChanged)m_ui.ShaderReloadRequested=true;
-            }
-            if((lighting.active||!hasUnregisteredMaterial)&&changed.topology) {
-                InvalidateBindingSet();
-                m_ui.AccelerationStructRebuildRequested=true;
-            }
-            if(changed.textures||changed.materials)m_resources.RebindMaterialTextures(GetLocalPath(c_AssetsFolder));
-            // These original scene consumers cache geometry-sized state. A
-            // host graph edit does not pass through Sample::SceneLoaded again.
-            if(!lighting.active) {
-                if(!m_beautyOmmPrimed)m_beautyOmmAdmissionPending=true;
-                if(m_ommBaker){m_ommBaker->SceneLoaded(*m_scene);m_ui.AccelerationStructRebuildRequested=true;}
-                if(m_lightsBaker)m_lightsBaker->SceneReloaded();
-                if(auto* sharc=GetSharc())sharc->NotifySceneReloaded();
-            }
-            // Direct consumers use ordinary, non-OMM BLASes. The sample's
-            // scene-wide rebuild discards every pooled handle; its public
-            // compactor can instead build just the newly published meshes.
-            // Keep policy edits on the original complete rebuild path.
-            if(changed.topology&&!changed.pendingTopologyRefresh&&!changed.materialDomainsChanged&&!changed.requiresCoverageRebuild) {
-                if(!RefreshRetainedDirectStructures(changed)){
-                    DrainResourceRetirement("retained-structures-fallback-idle",RtrDiagnostics::Topology|RtrDiagnostics::BuildFlags);
+        {
+            RtrDiagnostics::Scope publish(RtrDiagnostics::ResourcePublish,changed.pendingUploadMeshes.size(),0,2);
+            if (changed.topology || changed.materials || changed.textures) {
+                // Register new/reconfigured materials through the original baker.
+                // A texture publication is not a material-definition publication:
+                // existing PTTexture slots have their own public rebinding contract.
+                const auto& currentMaterials=m_scene->GetSceneGraph()->GetMaterials();
+                // Removing users/materials cannot invalidate the surviving baker rows
+                // or shader permutations. Only an unregistered object needs a new
+                // native bake; graph materialID compaction does not change PT indices.
+                bool hasUnregisteredMaterial=false;
+                if(lighting.active)m_completeMaterialBakeDirty=true;
+                else {
+                    for(const auto& material:currentMaterials)
+                        if(!m_importedMaterials.contains(material)){hasUnregisteredMaterial=true;break;}
+                    if(hasUnregisteredMaterial)ReimportMaterials();
+                    else if(changed.materials)m_resources.ConfigureMaterials(m_importedMaterials);
+                    // Alpha testing changes the PT hit group's any-hit export. A
+                    // retained material keeps its permutation, so updating its GPU
+                    // data or rebuilding ASes alone cannot refresh that hit group.
+                    // Use the sample's public reload lifecycle only for domain edits.
+                    if(changed.materialDomainsChanged)m_ui.ShaderReloadRequested=true;
+                }
+                if((lighting.active||!hasUnregisteredMaterial)&&changed.topology) {
+                    InvalidateBindingSet();
+                    m_ui.AccelerationStructRebuildRequested=true;
+                }
+                if(changed.textures||changed.materials)m_resources.RebindMaterialTextures(GetLocalPath(c_AssetsFolder));
+                // These original scene consumers cache geometry-sized state. A
+                // host graph edit does not pass through Sample::SceneLoaded again.
+                if(!lighting.active) {
+                    if(!m_beautyOmmPrimed)m_beautyOmmAdmissionPending=true;
+                    if(m_ommBaker){m_ommBaker->SceneLoaded(*m_scene);m_ui.AccelerationStructRebuildRequested=true;}
+                    if(m_lightsBaker)m_lightsBaker->SceneReloaded();
+                    if(auto* sharc=GetSharc())sharc->NotifySceneReloaded();
+                }
+                // Direct consumers use ordinary, non-OMM BLASes. The sample's
+                // scene-wide rebuild discards every pooled handle; its public
+                // compactor can instead build just the newly published meshes.
+                // Keep policy edits on the original complete rebuild path.
+                if(changed.topology&&!changed.pendingTopologyRefresh&&!changed.materialDomainsChanged&&!changed.requiresCoverageRebuild) {
+                    if(!RefreshRetainedDirectStructures(changed)){
+                        DrainResourceRetirement("retained-structures-fallback-idle",RtrDiagnostics::Topology|RtrDiagnostics::BuildFlags);
+                    }
                 }
             }
+            if (changed.topology || !changed.reshapedMeshes.empty()) lighting.metadataDirty = true;
+            lighting.InvalidateMaterialMetadata(changed.materialPolicyChanges,changed.materialOpacityChanges);
+            if (changed.topology || changed.transforms || changed.attributes) ++lighting.geometryGeneration;
+            if(changed.topology||changed.materials||changed.textures||changed.transforms||changed.attributes)
+                m_ui.ResetAccumulation = true;
+            if(changed.pendingTopologyRefresh)m_pendingDirectPreparation.Add(changed);
         }
-        if (changed.topology || !changed.reshapedMeshes.empty()) lighting.metadataDirty = true;
-        lighting.InvalidateMaterialMetadata(changed.materialPolicyChanges,changed.materialOpacityChanges);
-        if (changed.topology || changed.transforms || changed.attributes) ++lighting.geometryGeneration;
-        if(changed.topology||changed.materials||changed.textures||changed.transforms||changed.attributes)
-            m_ui.ResetAccumulation = true;
-        if(changed.pendingTopologyRefresh)m_pendingDirectPreparation.Add(changed);
+        release.emplace(RtrDiagnostics::ResourceRelease,0,0,2);
     }
 
     std::unique_ptr<SampleUI> CreateUI(donut::app::DeviceManager* manager,

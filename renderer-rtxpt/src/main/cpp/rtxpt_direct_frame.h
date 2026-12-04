@@ -26,6 +26,9 @@ class DirectFrameInputs final {
     // lane owns disjoint descriptor rows and appends only to its own journal.
     // Only the owner merges them and records NVRHI commands.
     static constexpr size_t MinRowsPerLane=1024, MaxLanes=4;
+    // PayloadPack subject "Direct TLAS input rows". Low bits are shared diagnostic flags.
+    enum PackFlag : uint64_t { InputGrew=1ull<<16, NoBaseline=1ull<<17, PolicyChanged=1ull<<18,
+        BlasRevisionChanged=1ull<<19, GraphSnapshot=1ull<<20, WholeBufferUpload=1ull<<21 };
     std::array<std::vector<uint32_t>,MaxLanes> m_denseChanges;
     std::vector<uint64_t> m_marks;
     uint64_t m_epoch=0,m_blasRevision=0;
@@ -40,9 +43,15 @@ public:
         const auto& instances=graph.GetMeshInstances();
         if(instances.empty()||!tlas||!graph.GetSkinnedMeshInstances().empty())
             throw std::logic_error("Direct frame requires live authored non-skinned instances");
-        const size_t previousCount=m_rows.size();m_rows.resize(instances.size());m_dirty.clear();
+        const size_t previousCount=m_rows.size();
+        const bool baselineValid=m_valid;
+        // A failed growth or a partial CPU update must force complete publication on retry.
+        m_valid=false;
+        m_rows.resize(instances.size());m_dirty.clear();
         const bool allocate=!m_instances||m_instances->getDesc().byteSize<instances.size()*sizeof(m_rows[0]);
+        nvrhi::BufferHandle previousBuffer;
         if(allocate){
+            if(baselineValid)previousBuffer=m_instances;
             nvrhi::BufferDesc desc;
             desc.byteSize=nvrhi::align<size_t>(instances.size(),1024)*sizeof(m_rows[0]);
             desc.structStride=sizeof(m_rows[0]);desc.debugName="API retained direct TLAS inputs";
@@ -53,15 +62,20 @@ public:
         // Native reindexing, policy changes and complete AS recreation retain
         // full reconciliation. Local BLAS-address and pose edits use the exact
         // instance users recorded by Resources, without inspecting other rows.
-        const bool full=allocate||!m_valid||m_policy!=forceOpaque||m_blasRevision!=blasRevision
-            ||changes.RequiresSpatialSnapshot();
+        const bool full=!baselineValid||m_policy!=forceOpaque||m_blasRevision!=blasRevision||changes.snapshot;
         m_marks.resize(instances.size());if(++m_epoch==0){std::fill(m_marks.begin(),m_marks.end(),0);++m_epoch;}
+        size_t copyBytes=0;
+        bool fullUpload=false;
         {RtrDiagnostics::Scope pack(RtrDiagnostics::PayloadPack,full?instances.size():changes.tlasInstances.size()+changedMasks.size(),0,1,0,
             RtrDiagnostics::Identity("Direct TLAS input rows"));
         size_t examined=0;
-        const bool republish=allocate||!m_valid;
-        // A partially prepared CPU array cannot serve as the published GPU baseline.
-        m_valid=false;
+        const bool republish=!baselineValid;
+        // DEEP records why all rows needed reconciliation and whether GPU storage grew.
+        if(allocate)pack.event[11]|=InputGrew;
+        if(!baselineValid)pack.event[11]|=NoBaseline;
+        if(m_policy!=forceOpaque)pack.event[11]|=PolicyChanged;
+        if(m_blasRevision!=blasRevision)pack.event[11]|=BlasRevisionChanged;
+        if(changes.snapshot)pack.event[11]|=GraphSnapshot;
         const auto packRow=[&](size_t i,const auto& instance,std::vector<uint32_t>& dirty){
             const auto& mesh=instance->GetMesh();
             if(!mesh->accelStruct)throw std::logic_error("Direct TLAS input is not prepared");
@@ -116,17 +130,25 @@ public:
             for(const auto& name:changedMasks)if(auto instance=findInstance(name))reconcile(size_t(instance->GetInstanceIndex()),instance);
             std::sort(m_dirty.begin(),m_dirty.end());
         }
-        pack.event[8]=m_dirty.size();pack.event[9]=examined;}
         // Like the 5.0 upload planner, combine adjacent dirty rows. A fragmented
         // change uses one full upload rather than hundreds of tiny writes.
         size_t runs=0;
         for(size_t i=0;i<m_dirty.size();++i)if(i==0||m_dirty[i]!=m_dirty[i-1]+1)++runs;
-        if(runs>64||m_dirty.size()==m_rows.size())
+        fullUpload=runs>64||m_dirty.size()==m_rows.size();
+        if(fullUpload)pack.event[11]|=WholeBufferUpload;
+        else if(previousBuffer)copyBytes=previousCount*sizeof(m_rows[0]);
+        pack.event[8]=m_dirty.size();pack.event[9]=examined;pack.event[21]=copyBytes;}
+        if(fullUpload)
             commands->writeBuffer(m_instances,m_rows.data(),m_rows.size()*sizeof(m_rows[0]));
-        else for(size_t first=0;first<m_dirty.size();){
-            size_t end=first+1;while(end<m_dirty.size()&&m_dirty[end]==m_dirty[end-1]+1)++end;
-            commands->writeBuffer(m_instances,m_rows.data()+m_dirty[first],(end-first)*sizeof(m_rows[0]),size_t(m_dirty[first])*sizeof(m_rows[0]));
-            first=end;
+        else {
+            // The command list retains both buffers through the copy. Dirty rows overwrite
+            // the copied prefix, including dense swaps, changed masks and BLAS addresses.
+            if(copyBytes)commands->copyBuffer(m_instances,0,previousBuffer,0,copyBytes);
+            for(size_t first=0;first<m_dirty.size();){
+                size_t end=first+1;while(end<m_dirty.size()&&m_dirty[end]==m_dirty[end-1]+1)++end;
+                commands->writeBuffer(m_instances,m_rows.data()+m_dirty[first],(end-first)*sizeof(m_rows[0]),size_t(m_dirty[first])*sizeof(m_rows[0]));
+                first=end;
+            }
         }
         commands->setBufferState(m_instances,nvrhi::ResourceStates::AccelStructBuildInput);
         commands->setAccelStructState(tlas,nvrhi::ResourceStates::AccelStructWrite);commands->commitBarriers();

@@ -4,6 +4,10 @@
 #include <type_traits>
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <emmintrin.h>
 #endif
@@ -95,6 +99,24 @@ public:
     std::vector<uint8_t> bytes(){auto n=count();auto p=take(n);return {p,p+n};}
     void finish(){if(cursor!=end)throw std::invalid_argument("Trailing resource packet data");}
 };
+
+// Each canonical triangle has exactly one palette entry, so order, coverage
+// and uniqueness need no scattered ordinal reconstruction on the owner.
+inline std::vector<uint32_t> RtrReadSurfacePalette(RtrResourceReader& reader,uint32_t groups,uint32_t triangles){
+    const auto stride=reader.value<uint32_t>();
+    if(groups<2||groups>256||(stride!=1&&stride!=2)||triangles%stride)
+        throw std::invalid_argument("Invalid surface palette extent");
+    const auto count=triangles/stride;
+    const auto* entries=reader.take(count);
+    std::array<bool,256> used{};
+    for(size_t i=0;i<count;++i)used[entries[i]]=true;
+    for(size_t i=0;i<used.size();++i)if(used[i]!=(i<groups))
+        throw std::invalid_argument("Invalid surface palette material reference");
+    if(stride==1)return {entries,entries+count};
+    std::vector<uint32_t> result(triangles);
+    for(size_t i=0;i<count;++i)result[2*i]=result[2*i+1]=entries[i];
+    return result;
+}
 
 // Immutable channels may share an existing native owner. Reading through memcpy
 // preserves exact bits even when a preceding wire string left a channel unaligned.

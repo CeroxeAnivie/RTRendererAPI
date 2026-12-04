@@ -12,6 +12,7 @@ final class RtxptMemoryResources {
     private static final int MAX_PACKET_BYTES=512*1024*1024;
     private static final int MAX_MESH_INPUT_BLOCK_BYTES=512*1024*1024;
     static final int PROTOCOL=0x5244525d; // Native generation of missing flat normals from canonical indexed input.
+    static final int RECEIVER_PALETTE_PROTOCOL=0x52445260;
     static void validatePacketSize(long packetBytes){
         if(packetBytes<=0||packetBytes>MAX_PACKET_BYTES)throw new IllegalArgumentException("Resource packet exceeds 512 MiB capacity");
     }
@@ -102,7 +103,7 @@ final class RtxptMemoryResources {
     private record NodeTransfer(byte[] name,byte[] mesh,AffineTransform transform) { }
     private record GroupTransfer(byte[] material,RtxptAttributeBatch.Group triangles) { }
     private record Geometry(byte[] name,MeshAsset data,
-                            List<GroupTransfer> groups,byte[] inheritedFrom,float[] baseline) { }
+                            List<GroupTransfer> groups,RtxptAttributeBatch.SurfacePalette palette,byte[] inheritedFrom,float[] baseline) { }
     private record InputSource(String name,MeshAsset mesh) { }
     private static byte[] name(String value){return value.getBytes(StandardCharsets.UTF_8);}
     private record Channel(Object heap,long address,long bytes) {
@@ -190,11 +191,15 @@ final class RtxptMemoryResources {
             // Compare that actual generation, never the stale resident lookup.
             if(source!=null&&RtxptDelta.sameInputChannels(writtenInputs.getOrDefault(source.name(),source.mesh()),mesh))
                 inheritedFrom=source.name();
+            var palette=receiverBaselines==null?null:scene.surfacePalette(mesh);
             var groups=new ArrayList<GroupTransfer>();
-            for(var group:scene.attributeGroups(mesh))groups.add(new GroupTransfer(
-                    name(new RtxptScene.Variant(group.material(),item.boundary(),item.visibility()).name()),group));
+            if(palette!=null){
+                for(long id:palette.materials())groups.add(new GroupTransfer(
+                    name(new RtxptScene.Variant(id,item.boundary(),item.visibility()).name()),null));
+            }else for(var group:scene.attributeGroups(mesh))groups.add(new GroupTransfer(
+                name(new RtxptScene.Variant(group.material(),item.boundary(),item.visibility()).name()),group));
             geometry.add(new Geometry(name(RtxptScene.meshName(item)),mesh,
-                    groups,inheritedFrom==null?null:name(inheritedFrom),receiverBaselines==null?null:receiverBaselines.get(item.mesh())));
+                    groups,palette,inheritedFrom==null?null:name(inheritedFrom),receiverBaselines==null?null:receiverBaselines.get(item.mesh())));
             var written=new InputSource(RtxptScene.meshName(item),mesh);
             writtenInputs.put(written.name(),mesh);
             byStorage.put(channels,written);byName.put(written.name(),written);
@@ -241,7 +246,7 @@ final class RtxptMemoryResources {
     }
     private static void write(Writer w,List<TextureTransfer> textures,List<MaterialTransfer> materials,
             List<Geometry> meshes,List<NodeTransfer> nodes,List<byte[]> removals,List<byte[]> coverage,List<Long> removedTextures,List<byte[]> removedMaterials,List<byte[]> removedMeshes,boolean receivers,int[] transferIndices){
-        w.i(transferIndices!=null?0x5244525f:receivers?0x5244525e:PROTOCOL);w.i(textures.size());
+        w.i(receivers?RECEIVER_PALETTE_PROTOCOL:PROTOCOL);w.i(textures.size());
         for(var transfer:textures){var t=transfer.texture();w.l(t.id());w.i(t.width());w.i(t.height());w.i(t.mipLevelCount());w.i(t.colorSpace().ordinal());
             w.i(t.addressU().ordinal());w.i(t.addressV().ordinal());w.i(t.filter().ordinal());w.l(t.generation());
             var patch=transfer.patch();w.i(transfer.transport());
@@ -270,6 +275,10 @@ final class RtxptMemoryResources {
                 }
             }
             if(g.groups.size()==1){w.i(0);w.s(g.groups.getFirst().material());continue;}
+            if(g.palette!=null){
+                w.i(g.groups.size());for(var group:g.groups)w.s(group.material());
+                w.i(g.palette.trianglesPerEntry());w.raw(g.palette.entries());continue;
+            }
             w.i(g.groups.size());for(var group:g.groups){w.s(group.material());w.i(group.triangles().triangleCount());
                 if(w.data==null)w.offset+=(long)group.triangles().triangleCount()*4;
                 else for(int i=0;i<group.triangles().triangleCount();i++)w.i(group.triangles().triangle(i));}}
@@ -292,6 +301,7 @@ final class RtxptMemoryResources {
         void l(long v){offset+=8;if(data!=null)data.putLong(v);}
         void f(float v){i(Float.floatToRawIntBits(v));}
         void s(byte[] bytes){i(bytes.length);offset+=bytes.length;if(data!=null)data.put(bytes);}
+        void raw(byte[] bytes){offset+=bytes.length;if(data!=null)data.put(bytes);}
         void bytes(ByteBuffer value){i(value.remaining());offset+=value.remaining();if(data!=null)data.put(value);}
         void floats(FloatBuffer value){i(value.remaining());offset+=(long)value.remaining()*4;if(data!=null){int bytes=value.remaining()*4;data.asFloatBuffer().put(value);data.position(data.position()+bytes);}}
         void affine(AffineTransform transform) {

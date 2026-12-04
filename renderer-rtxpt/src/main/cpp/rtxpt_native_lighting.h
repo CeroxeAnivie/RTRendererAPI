@@ -190,6 +190,17 @@ public:
             if(values[i]!=(receiver.colors.empty()?0xffffffffu:receiver.colors[receiver.indices[i]]))return false;
         return true;
     }
+    void CompactReceiver(const rtr::upstream::MeshInputLease* original,rtr::upstream::ReceiverGeometry& compact){
+        const auto found=meshReceivers.find(compact.name);
+        if(found==meshReceivers.end()||found->second.indexOwner.get()!=original)return;
+        // The channel contents and metadata identity are unchanged. Do not
+        // mark GPU attribute rows dirty just because the backing moved.
+        auto& receiver=found->second;
+        receiver.baseline=compact.baseline;
+        receiver.colors=compact.colors;
+        receiver.indices=compact.indices;
+        receiver.indexOwner=std::move(compact.indexOwner);
+    }
     void PublishReceivers(std::vector<rtr::upstream::ReceiverGeometry>& values){
         for(auto& value:values){
             // A geometry/identity packet republishes canonical receiver input,
