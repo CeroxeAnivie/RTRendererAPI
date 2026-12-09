@@ -40,6 +40,7 @@ public final class RtxptRuntimeBundleSelfTest {
             System.setProperty("os.name", "Windows 11");
             System.setProperty("os.arch", "amd64");
             coldAndHot(root.resolve("cold-hot"));
+            playerOnly(root.resolve("player-only"));
             explicitCacheRoot(root.resolve("explicit-cache-root"));
             requiredPaths(root.resolve("required-paths"));
             digestMismatch(root.resolve("digest"));
@@ -84,6 +85,27 @@ public final class RtxptRuntimeBundleSelfTest {
             noStages(fixture.cache());
         }
         passed("cold-hot-current-layout-no-private-manifest");
+    }
+
+    private static void playerOnly(Path root) throws Exception {
+        var entries = runtimeEntries();
+        entries.keySet().removeIf(name -> name.startsWith("bin/ShaderDynamic/") || name.endsWith(".exe") || name.endsWith("/sources.tsv"));
+        entries.put("bin/PrecompiledShaders/player-v1", bytes("1\n"));
+        entries.put("bin/PrecompiledShaders/blobs/test.bin", bytes("fixture"));
+        var fixture = fixture(root, entries, null);
+        System.setProperty(CACHE, fixture.cache().toString());
+        try (var loader = fixture.open()) {
+            Path bin = bin(loader);
+            require(Files.isRegularFile(bin.resolve("PrecompiledShaders/index.tsv")), "Player shader catalogue not extracted");
+            require(Files.notExists(bin.resolve("ShaderDynamic")), "Extraction installed development inputs");
+            try {
+                call(loader, "RtxptRuntime", "jvmHostExecutable");
+                throw new AssertionError("A player distribution returned a missing host path");
+            } catch (IllegalStateException expected) {
+                require(expected.getMessage().contains("development JVM host"), "Unexpected host failure: " + expected);
+            }
+        }
+        passed("player-only-no-compiler-sources-or-jvm-host");
     }
 
     private static void requiredPaths(Path root) throws Exception {
@@ -349,7 +371,8 @@ public final class RtxptRuntimeBundleSelfTest {
                 "bin/ShaderDynamic/Source/External/fixture.hlsli"})
             entries.put(path, bytes("non-executable fixture: " + path));
         entries.put("Assets/EnvironmentMaps/", new byte[0]);
-        for (var shader : new String[]{"RtrNativeLighting", "RtrNativeDirectLighting", "RtrNativeLightingReconstruct",
+        for (var shader : new String[]{"RtrNativeLighting", "RtrNativeDirectLighting", "RtrApertureLighting", "RtrNativeLightingReconstruct",
+                "RtrNativeSparseDirectLighting", "RtrNativeSparseDirectionalLighting",
                 "RtrNativeDynamicLighting", "RtrNativeDynamicLightingReconstruct",
                 "RtrNativeLightingDeep", "RtrNativeLightingEncode", "RtrNativeLightingResolve", "RtrNativeDielectric",
                 "RtrNativeGiReduce", "RtrNativeGiUpsample"})

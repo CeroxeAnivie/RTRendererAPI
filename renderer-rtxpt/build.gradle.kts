@@ -37,6 +37,7 @@ val cpuTests = listOf(
     "RtxptBoundaryDiagnosticsSelfTest", "RtxptBudgetContractSelfTest", "RtxptDynamicResourcesSelfTest",
     "RtxptHighFramerateResourcesSelfTest", "RtxptGeometryInheritanceSelfTest", "RtxptLocalPreparationSelfTest",
     "RtxptNativeLightingCompactContractSelfTest", "RtxptNativeLightingDiffuseContractSelfTest", "RtxptNativeLightingProjectionSelfTest",
+    "RtxptLocalContourContractSelfTest",
     "RtxptRetainedDependencySelfTest", "RtxptAnalyticTransportSelfTest", "RtxptMaterialLifetimeSelfTest",
     "RtxptMeshDefinitionLifetimeSelfTest")
 cpuTests.forEach { name ->
@@ -111,8 +112,29 @@ val runtimeRoot = rootProject.layout.buildDirectory.dir("upstream-rtxpt/runtime/
 val buildBridge = tasks.register<Exec>("buildRtxptBridge") {
     group = "build"
     workingDir(rootProject.projectDir)
-    inputs.files(rootProject.fileTree("renderer-rtxpt/src/main/cpp") { include("**/*.cpp", "**/*.h", "**/*.inl", "**/*.manifest", "CMakeLists.txt") }, rootProject.file("tools/Build-RtxptBridge.ps1"), rootProject.file("tools/Build-RtxptUpstream.ps1"), rootProject.file("tools/RtxptBridgeProject.cmake"), rootProject.file("tools/RtxptProgressPatch.cmake"), rootProject.file("tools/patches/progress-noninteractive.patch"), rootProject.file("tools/RtxptOfflinePatch.cmake"), rootProject.file("tools/RtxptPipelineCachePatch.cmake"), rootProject.file("tools/patches/streamline-offline-preferences.patch"), rootProject.file("tools/patches/runtime-root-lookup.patch"), rootProject.file("tools/patches/runtime-root-lookup.json"), rootProject.file("tools/patches/embedded-window.json"), rootProject.file("tools/patches/embedded-window.patch"), rootProject.file("tools/Assert-RtxptAuthorizedPatches.ps1"))
+    inputs.files(
+        rootProject.fileTree("renderer-rtxpt/src/main/cpp") {
+            include("**/*.cpp", "**/*.h", "**/*.inl", "**/*.manifest", "CMakeLists.txt")
+        },
+        rootProject.file("build/upstream-rtxpt/source-manifest.json"),
+        rootProject.file("tools/Build-RtxptBridge.ps1"),
+        rootProject.file("tools/Build-RtxptUpstream.ps1"),
+        rootProject.file("tools/Assert-RtxptUpstream.ps1"),
+        rootProject.file("tools/Assert-RtxptAuthorizedPatches.ps1"),
+        rootProject.file("tools/Invoke-BoundedBuild.ps1"),
+        rootProject.file("tools/RtxptBridgeProject.cmake"),
+        rootProject.file("tools/RtxptProgressPatch.cmake"),
+        rootProject.file("tools/patches/progress-noninteractive.patch"),
+        rootProject.file("tools/RtxptOfflinePatch.cmake"),
+        rootProject.file("tools/RtxptPipelineCachePatch.cmake"),
+        rootProject.file("tools/patches/streamline-offline-preferences.patch"),
+        rootProject.file("tools/patches/runtime-root-lookup.patch"),
+        rootProject.file("tools/patches/runtime-root-lookup.json"),
+        rootProject.file("tools/patches/embedded-window.json"),
+        rootProject.file("tools/patches/embedded-window.patch")
+    )
     inputs.property("releaseDxilDebug", "stripped")
+    inputs.files(rootProject.file("tools/RtxptPackagedShaders.cmake"), rootProject.file("tools/PackagedShaderVariants.py"))
     inputs.file(layout.projectDirectory.file("src/main/cpp/rtxpt_d3d12_upload_maintenance.inl"))
     inputs.file(layout.projectDirectory.file("src/main/cpp/rtxpt_mesh_archive.inl"))
     outputs.files(runtimeRoot.map { it.file("bin/rtrenderer_rtxpt.dll") }, runtimeRoot.map { it.file("bin/rtrenderer_jvm_host.exe") })
@@ -131,6 +153,10 @@ val buildAdapterShaders = tasks.register<Exec>("buildAdapterShaders") {
     doNotTrackState("ShaderMake owns the shared adapter blobs and incremental signatures")
     commandLine("pwsh", "-NoProfile", "-File", "tools/Build-AdapterShaders.ps1")
 }
+val dxcCompiler = rootProject.file("build/toolchain/dxc-1.10.2611/bin/x64/dxc.exe")
+val dxcLibraries = listOf("dxcompiler.dll", "dxil.dll").map {
+    rootProject.file("build/toolchain/dxc-1.10.2611/bin/x64/$it")
+}
 val buildPrecompiledRuntime = tasks.register<Exec>("buildPrecompiledRuntime") {
     group = "build"
     dependsOn(buildAdapterShaders)
@@ -139,11 +165,12 @@ val buildPrecompiledRuntime = tasks.register<Exec>("buildPrecompiledRuntime") {
     inputs.property("releaseDxilDebug", "stripped")
     inputs.file(rootProject.file("tools/rtxpt-precompiled-commands.json"))
     inputs.file(rootProject.layout.buildDirectory.file("upstream-rtxpt/source-manifest.json"))
+    inputs.files(dxcCompiler, dxcLibraries)
     outputs.dir(runtimeRoot.map { it.dir("bin/PrecompiledShaders") })
     commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
         "tools/Build-PrecompiledRuntime.py", "--runtime", runtimeRoot.get().dir("bin").asFile.absolutePath,
         "--sdk", rootProject.file("build/upstream-rtxpt/source").absolutePath,
-        "--compiler", rootProject.file("build/upstream-rtxpt/source/External/dxc/build/native/bin/x64/dxc.exe").absolutePath,
+        "--compiler", dxcCompiler.absolutePath,
         "--output", rootProject.file("build/reports/precompiled-runtime").absolutePath)
 }
 // These are runtime support assets, not the upstream demonstration scenes.
@@ -159,17 +186,23 @@ val coreRuntimeAssets = listOf(
     "Assets/loading_splash.png", "Assets/ArtLicenses.txt"
 ) + proceduralSkyAssets
 val coreRuntimeFiles = listOf(
-    "bin/rtrenderer_jvm_host.exe", "bin/rtrenderer_rtxpt.dll",
+    "bin/rtrenderer_rtxpt.dll",
     "bin/NRD.dll", "bin/omm-lib.dll",
     "bin/nvngx_dlss.dll", "bin/nvngx_dlssd.dll", "bin/nvngx_dlssg.dll",
     "bin/sl.common.dll", "bin/sl.interposer.dll", "bin/sl.pcl.dll",
     "bin/sl.reflex.dll", "bin/sl.dlss.dll", "bin/sl.dlss_d.dll", "bin/sl.dlss_g.dll",
     "bin/D3D12/**", "bin/ShaderPrecompiled/**", "bin/AdapterShaders/**",
-    "bin/PrecompiledShaders/**", "bin/ShaderDynamic/Source/**",
-    // The unmodified ShaderCompilerConfig::Initialize checks this real path.
-    // Compilation remains prohibited; compiler DLLs are build-time inputs only.
-    "bin/ShaderDynamic/Tools/d3d12/x64/dxc.exe"
+    "bin/PrecompiledShaders/**"
 )
+val playerShaderMarker = layout.buildDirectory.file("player-shader-layout/player-v1")
+val preparePlayerShaderMarker = tasks.register("preparePlayerShaderMarker") {
+    outputs.file(playerShaderMarker)
+    doLast {
+        val marker = playerShaderMarker.get().asFile
+        marker.parentFile.mkdirs()
+        marker.writeText("1\n", Charsets.US_ASCII)
+    }
+}
 val coreRuntimeLayout = layout.buildDirectory.dir("core-runtime-layout")
 val prepareCoreRuntimeLayout = tasks.register("prepareCoreRuntimeLayout") {
     outputs.dir(coreRuntimeLayout)
@@ -179,36 +212,44 @@ val prepareCoreRuntimeLayout = tasks.register("prepareCoreRuntimeLayout") {
         coreRuntimeLayout.get().dir("Assets/EnvironmentMaps").asFile.mkdirs()
     }
 }
-// Package the same complete runtime that was validated on the release host.
+// Publish only the precompiled player runtime; development inputs stay in the local build tree.
 val preparedRuntime = providers.gradleProperty("preparedRtxptRuntime").map { rootProject.file(it) }
 val packageSource = preparedRuntime.orElse(runtimeRoot.map { it.asFile })
 val runtimeArchive = tasks.register<Zip>("packageRtxptRuntime") {
     group = "build"
     // GPU binaries and textures are already encoded. Avoid serial deflation
-    // of the complete runtime on every bridge release; contents stay identical.
+    // of the runtime on every bridge release; contents stay identical.
     entryCompression = org.gradle.api.tasks.bundling.ZipEntryCompression.STORED
-    dependsOn(prepareCoreRuntimeLayout)
+    dependsOn(prepareCoreRuntimeLayout, preparePlayerShaderMarker)
     if (!preparedRuntime.isPresent) dependsOn(buildPrecompiledRuntime)
     archiveFileName.set("rtxpt-runtime.zip")
     destinationDirectory.set(layout.buildDirectory.dir("native-package"))
     from(packageSource) {
         (coreRuntimeFiles + coreRuntimeAssets).forEach { include(it) }
-        exclude("**/*.pdb", "**/*.signature", "bin/Rtxpt.exe", "bin/IntroSample.exe", "bin/ShaderDynamic/Bin/**")
+        exclude("**/*.pdb", "**/*.signature", "bin/Rtxpt.exe", "bin/IntroSample.exe",
+            "bin/PrecompiledShaders/player-v1", "bin/PrecompiledShaders/sources.tsv")
     }
+    from(playerShaderMarker) { into("bin/PrecompiledShaders") }
     from(coreRuntimeLayout) { includeEmptyDirs = true }
     doFirst {
         val root = packageSource.get()
         val bin = root.resolve("bin")
-        (coreRuntimeFiles + coreRuntimeAssets).filterNot { it.contains('*') }.forEach {
-            check(root.resolve(it).isFile) { "Missing core runtime input: $it" }
-        }
-        listOf("rtrenderer_rtxpt.dll", "rtrenderer_jvm_host.exe", "NRD.dll", "omm-lib.dll", "sl.interposer.dll", "D3D12/D3D12Core.dll", "ShaderDynamic/Tools/d3d12/x64/dxc.exe", "ShaderDynamic/Source/Rtxpt/PathTracer/PathTracer.hlsli").forEach {
+        listOf("rtrenderer_rtxpt.dll", "NRD.dll", "omm-lib.dll", "sl.interposer.dll", "D3D12/D3D12Core.dll",
+            "PrecompiledShaders/index.tsv", "PrecompiledShaders/globals.txt").forEach {
             check(bin.resolve(it).isFile) { "Missing upstream runtime input: $it" }
         }
         check(bin.resolve("ShaderPrecompiled/Rtxpt").isDirectory)
-        check(bin.resolve("PrecompiledShaders/index.tsv").isFile)
-        check(bin.resolve("PrecompiledShaders/globals.txt").isFile)
-        check(bin.resolve("PrecompiledShaders/sources.tsv").isFile)
+        check(bin.resolve("PrecompiledShaders/blobs").listFiles()?.any { it.isFile } == true) {
+            "Missing precompiled shader payloads"
+        }
+        val developmentRuntime = !bin.resolve("PrecompiledShaders/player-v1").isFile
+        if (developmentRuntime) {
+            listOf("rtrenderer_jvm_host.exe", "PrecompiledShaders/sources.tsv",
+                "ShaderDynamic/Tools/d3d12/x64/dxc.exe",
+                "ShaderDynamic/Source/Rtxpt/PathTracer/PathTracer.hlsli").forEach {
+                check(bin.resolve(it).isFile) { "Missing development runtime input: $it" }
+            }
+        }
         rootProject.file("renderer-rtxpt/src/main/cpp/AdapterShaders.cfg").readLines().forEach { line ->
             Regex("^\\s*(Rtr\\w+)\\.hlsl\\s").find(line)?.let { shader ->
                 check(bin.resolve("AdapterShaders/app/ProcessingPasses/" + shader.groupValues[1] + ".bin").let { it.isFile && it.length() > 0 }) {
@@ -224,6 +265,18 @@ val runtimeArchive = tasks.register<Zip>("packageRtxptRuntime") {
                 "The original runtime requires an empty EnvironmentMaps directory"
             }
             val entries = zip.entries().asSequence().filterNot { it.isDirectory }.toList()
+            check(zip.getEntry("bin/PrecompiledShaders/player-v1") != null) {
+                "Player runtime layout marker is missing"
+            }
+            check(entries.none { entry ->
+                val name = entry.name.lowercase()
+                name.endsWith(".exe") || name.endsWith(".bat") || name.endsWith(".cmd") || name.endsWith(".ps1")
+                    || name.endsWith(".hlsl") || name.endsWith(".hlsli") || name.endsWith(".glsl")
+                    || name.endsWith(".fsh") || name.endsWith(".vsh") || name.endsWith(".comp")
+                    || name.endsWith(".vert") || name.endsWith(".frag") || name.endsWith(".slang")
+                    || name.startsWith("bin/ShaderDynamic/Source/") || name.contains("/ShaderDynamic/Tools/")
+                    || name == "bin/PrecompiledShaders/sources.tsv"
+            }) { "Development files must not enter the player runtime" }
             check(entries.none { it.name.startsWith("Assets/Models/")
                 || it.name.startsWith("Assets/Materials/")
                 || it.name.startsWith("Assets/EnvironmentMaps/")
@@ -281,6 +334,7 @@ val runtimeDigest = tasks.register("hashRtxptRuntime") {
     }
 }
 tasks.named<Jar>("jar") {
+    manifest.attributes["Rtr-Player-Shader-Layout"] = "1"
     // Store the nested runtime without a multi-gigabyte deflate pass.
     entryCompression = org.gradle.api.tasks.bundling.ZipEntryCompression.STORED
     dependsOn(runtimeDigest)

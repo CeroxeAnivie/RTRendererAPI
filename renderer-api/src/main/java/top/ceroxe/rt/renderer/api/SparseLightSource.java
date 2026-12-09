@@ -17,16 +17,16 @@ import java.util.Objects;
 public record SparseLightSource(long id,Shape shape,double x,double y,double z,
         float halfX,float halfY,float halfZ,float directionX,float directionY,float directionZ,
         float red,float green,float blue,float intensity,float range,float falloffExponent,
-        float innerConeCosine,float outerConeCosine,Composition composition,int group,boolean castsShadow,Layer layer,Attenuation attenuation,Visibility visibility,float visibilityRadius) {
+        float innerConeCosine,float outerConeCosine,Composition composition,int group,boolean castsShadow,Layer layer,Attenuation attenuation,Visibility visibility,float visibilityRadius,float emitterRadius) {
     public enum Shape { POINT, BOX, SPOT }
     public enum Composition { PHYSICAL_SUM, VISIBLE_GROUP_MAX, VISIBLE_GROUP_CHANNEL_MAX }
     public enum Layer { STATIC, DYNAMIC }
     /** Finite inverse-square field, or intensity * max(1 - L1(nearest-point delta)/range, 0). */
     public enum Attenuation { INVERSE_SQUARE_FINITE, MANHATTAN_LINEAR }
     /** Opt-in center visibility fields, with attenuation still measured to the
-     * nearest AABB point. Center rays use a world-unit endpoint inset of .004,
-     * shading-normal origin offset of .003, ray minimum of .001, and hemisphere
-     * cutoff of .0001. BOX stops at the center ray's near AABB boundary and treats
+     * nearest AABB point. Center rays use a shading-normal origin offset of .003,
+     * ray minimum of .001, and hemisphere cutoff of .0001. BOX stops just before
+     * the center ray's near AABB boundary (a floating-point guard, not a world-space gap) and treats
      * only points on or inside the actual AABB as visible. SPHERE treats the common half extent
      * as radius, uses distance-radius-.004 (at least .002) and direct visibility
      * at {@code distance <= radius + .005}. No instance/occluder is globally excluded.
@@ -52,35 +52,43 @@ public record SparseLightSource(long id,Shape shape,double x,double y,double z,
         if(visibility!=Visibility.NEAREST_POINT&&shape==Shape.SPOT)throw new IllegalArgumentException("Center support visibility applies to POINT or BOX");
         if(!Float.isFinite(visibilityRadius)||visibilityRadius< -1||(visibilityRadius<0&&visibilityRadius!= -1))throw new IllegalArgumentException("Visibility radius must be -1 (emitter extent) or finite and nonnegative");
         if(visibilityRadius>=0&&visibility!=Visibility.CENTER_SPHERE_SUPPORT_V1)throw new IllegalArgumentException("Independent visibility radius requires sphere support");
+        if(emitterRadius!=-1&&(!Float.isFinite(emitterRadius)||emitterRadius<0||visibilityRadius<0||emitterRadius>visibilityRadius))
+            throw new IllegalArgumentException("Emitter radius must be -1 or fit inside the explicit spherical visibility support");
         if(visibility==Visibility.CENTER_SPHERE_SUPPORT_V1&&visibilityRadius<0&&(halfX!=halfY||halfX!=halfZ))throw new IllegalArgumentException("Sphere visibility requires equal BOX half extents or an explicit radius");
         double bound=(double)range+Math.max(halfX,Math.max(halfY,halfZ));
         if(bound>Float.MAX_VALUE/4)throw new IllegalArgumentException("Source support bounds overflow");
     }
     public SparseLightSource withLayer(Layer value) {
         return new SparseLightSource(id,shape,x,y,z,halfX,halfY,halfZ,directionX,directionY,directionZ,red,green,blue,
-            intensity,range,falloffExponent,innerConeCosine,outerConeCosine,composition,group,castsShadow,value,attenuation,visibility,visibilityRadius);
+            intensity,range,falloffExponent,innerConeCosine,outerConeCosine,composition,group,castsShadow,value,attenuation,visibility,visibilityRadius,emitterRadius);
     }
     public SparseLightSource withComposition(Composition value,int group) {
         return new SparseLightSource(id,shape,x,y,z,halfX,halfY,halfZ,directionX,directionY,directionZ,red,green,blue,
-            intensity,range,falloffExponent,innerConeCosine,outerConeCosine,value,group,castsShadow,layer,attenuation,visibility,visibilityRadius);
+            intensity,range,falloffExponent,innerConeCosine,outerConeCosine,value,group,castsShadow,layer,attenuation,visibility,visibilityRadius,emitterRadius);
     }
     public SparseLightSource withAttenuation(Attenuation value) {
         return new SparseLightSource(id,shape,x,y,z,halfX,halfY,halfZ,directionX,directionY,directionZ,red,green,blue,
-            intensity,range,falloffExponent,innerConeCosine,outerConeCosine,composition,group,castsShadow,layer,value,visibility,visibilityRadius);
+            intensity,range,falloffExponent,innerConeCosine,outerConeCosine,composition,group,castsShadow,layer,value,visibility,visibilityRadius,emitterRadius);
     }
     public SparseLightSource withVisibility(Visibility value) {
         return new SparseLightSource(id,shape,x,y,z,halfX,halfY,halfZ,directionX,directionY,directionZ,red,green,blue,
             intensity,range,falloffExponent,innerConeCosine,outerConeCosine,composition,group,castsShadow,layer,attenuation,value,
-            value==Visibility.CENTER_SPHERE_SUPPORT_V1?visibilityRadius:-1);
+            value==Visibility.CENTER_SPHERE_SUPPORT_V1?visibilityRadius:-1,value==Visibility.CENTER_SPHERE_SUPPORT_V1?emitterRadius:-1);
     }
     /** Sphere visibility is independent of the BOX field used for attenuation. */
     public SparseLightSource withVisibility(Visibility value,float radius) {
         return new SparseLightSource(id,shape,x,y,z,halfX,halfY,halfZ,directionX,directionY,directionZ,red,green,blue,
-            intensity,range,falloffExponent,innerConeCosine,outerConeCosine,composition,group,castsShadow,layer,attenuation,value,radius);
+            intensity,range,falloffExponent,innerConeCosine,outerConeCosine,composition,group,castsShadow,layer,attenuation,value,radius,
+            value==Visibility.CENTER_SPHERE_SUPPORT_V1&&radius>=0?emitterRadius:-1);
+    }
+    /** Physical emitting radius in world units, independent of the larger ray self-intersection guard. */
+    public SparseLightSource withEmitterRadius(float radius){
+        return new SparseLightSource(id,shape,x,y,z,halfX,halfY,halfZ,directionX,directionY,directionZ,red,green,blue,
+                intensity,range,falloffExponent,innerConeCosine,outerConeCosine,composition,group,castsShadow,layer,attenuation,visibility,visibilityRadius,radius);
     }
     public static SparseLightSource point(long id,double x,double y,double z,float red,float green,float blue,float intensity,float range) {
         return new SparseLightSource(id, Shape.POINT, x, y, z, 0, 0, 0, 0, -1, 0, red, green, blue,
                 intensity, range, 2, 1, -1, Composition.PHYSICAL_SUM, 0, true, Layer.STATIC,
-                Attenuation.INVERSE_SQUARE_FINITE, Visibility.NEAREST_POINT, -1);
+                Attenuation.INVERSE_SQUARE_FINITE, Visibility.NEAREST_POINT, -1, -1);
     }
 }

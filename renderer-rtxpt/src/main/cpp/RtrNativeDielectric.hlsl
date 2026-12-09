@@ -1,6 +1,16 @@
 #define RTR_NATIVE_LIGHTING_LIBRARY
 #define RTR_NATIVE_EXTERIOR_MEDIUM
+#define RTR_OPTICAL_TERMINAL_SHADOWS 1
 #define RTR_WORK_STATISTICS 0
+
+// Selected from the published light inventory, not the material or the camera.
+// All active finite sources use the same per-channel maximum group, and there
+// are no independent analytic emitters. Keep all per-source visibility tests.
+#if RTR_OPTICAL_SINGLE_CHANNEL_GROUP
+#define RTR_LIGHT_GROUP_CAPACITY 1
+#define RTR_MAX_COMPOSITION 2
+#define RTR_ANALYTIC_LIGHTS 0
+#endif
 
 #if RTR_DIELECTRIC_PASS == 1
 #define RTR_DIELECTRIC_PROBE 1
@@ -36,8 +46,9 @@ Texture2D<float4> t_DielectricSky : register(t15);
 static const uint RtrPathLimit = 24u;
 static const uint RtrWorkLimit = 48u;
 static const uint RtrDeferredLimit = 2u;
-// Don't launch a secondary branch carrying less than 0.2% of incident power.
-static const float RtrMinSecondaryPower = 1.f / 512.f;
+// Cull only the weaker lobe, and only when every RGB channel carries less
+// than 1/128 of the incident path power. The dominant ray and TIR are unchanged.
+static const float RtrMinSecondaryPower = 1.f / 128.f;
 
 void RtrWriteOpticalSignal(uint2 pixel,float4 signal){
     RTR_PROBE(16,uint3(pixel,0),signal);
@@ -123,6 +134,10 @@ float3 RtrOpticalTerminal(RayDesc ray,RtrOpticalHit hit,uint path,uint depth)
         emission*=RtrSampleTexture(material.emissiveTextureIndex,receiver.uv,mapping.emissivePolicy).rgb;
 #if RTR_DIELECTRIC_PROBE
     rtrTerminalProbePath=uint2(path,depth);
+#else
+    // A terminal without a diffuse return contributes its emission only. Do not trace
+    // shadow rays whose result is multiplied by zero. Probes retain the incident-light record.
+    [branch]if(receiver.diffuseWeight==0 || !any(receiver.albedo!=0))return emission;
 #endif
     float3 incident=RtrReflectedLight(receiver,true);
     float3 lighting=(receiver.albedo*incident)*receiver.diffuseWeight;
@@ -170,16 +185,39 @@ struct RtrDeferredOpticalRay {
 #endif
 };
 
+static float rtrTransmittedFlight;
+static float4 rtrEntryPlane;
+static float rtrPrimaryReceiverDistance;
+
+// Only the coarse primary uses the just-written NORMAL_DISTANCE. Its 32-bit distance
+// comes from the same camera ray and the same non-opaque receiver predicate. Never
+// borrow a neighbouring grid ray for a viewport ray or a secondary path.
+bool RtrPrimaryBlocked(RayDesc ray,float receiverDistance){
+    if(receiverDistance>=0){
+        if(receiverDistance==0)return false;
+        float contact=RtrOpticalContactTolerance(max(receiverDistance,ray.TMax));
+        if(abs(receiverDistance-ray.TMax)>contact)return receiverDistance<ray.TMax;
+    }
+    return RtrHasOpticalReceiver(ray);
+}
+
 float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
 {
+    rtrTransmittedFlight=0;rtrEntryPlane=0;
+    bool ballistic=true;
     RtrSetSourcePixel(pixel);
     float2 ndc=(float2(pixel)+.5)/float2(extent)*float2(2,-2)+float2(-1,1)+g.farJitter.yz;
     float4 nearView=mul(g.inverseClip,float4(ndc,g.cameraNear.w,1)),farView=mul(g.inverseClip,float4(ndc,g.farJitter.x,1));
     RayDesc ray;
     ray.Origin=g.cameraNear.xyz;
-    ray.Direction=normalize(mul((float3x3)g.cameraToWorld,farView.xyz/farView.w-nearView.xyz/nearView.w));
+    ray.Direction=RtrNormalize(mul((float3x3)g.cameraToWorld,farView.xyz/farView.w-nearView.xyz/nearView.w));
     ray.TMin=g.gi.z;ray.TMax=1e20;
     bool immersed=g.cameraMediumSlots.x!=0&&g.cameraMediumSlots.x!=0xffffffffu;
+    rtrPrimaryReceiverDistance=-1;
+#if RTR_DIELECTRIC_PASS == 0
+    if(!immersed&&(g.grid.z&4u)!=0&&RtrQueryFlags()==RAY_FLAG_FORCE_NON_OPAQUE)
+        rtrPrimaryReceiverDistance=u_Geometry[pixel].w;
+#endif
     RTR_PROBE(1,uint3(pixel,immersed),float4(ray.Origin,ray.TMin));
     RTR_PROBE(2,uint3(extent,0),float4(ray.Direction,0));
     RtrDielectricStack stack=RtrDielectricEmptyStack();
@@ -204,16 +242,22 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
         }
     }else{
         // Dedicated hardware mask lets ordinary pixels leave without traversing receiver geometry.
-        if(!RtrFindOpticalHit(ray,RtrMediumRole,hit)||hit.surface==0||t_SurfaceMaterials[hit.surface-1].mediumPriorityPlusOne==0){
+        RayDesc visible=ray;
+        if(rtrPrimaryReceiverDistance>0)visible.TMax=rtrPrimaryReceiverDistance+RtrOpticalContactTolerance(rtrPrimaryReceiverDistance);
+        if(!RtrFirstMedium(visible,hit)||hit.surface==0||t_SurfaceMaterials[hit.surface-1].mediumPriorityPlusOne==0){
             RTR_PROBE(14,uint3(0,0,3),float4(0,0,0,0));
             return 0;
         }
         RayDesc front=ray;front.TMax=hit.distance+RtrOpticalContactTolerance(hit.distance);
+#if RTR_DIELECTRIC_PROBE
         RtrOpticalHit blocker;
         if(RtrFindOpticalHit(front,RtrReceiverRole,blocker)){
             RTR_PROBE(17,uint3(blocker.instance,blocker.geometry,blocker.primitive),float4(blocker.distance,hit.distance,0,0));
             return 0;
         }
+#else
+        if(RtrPrimaryBlocked(front,rtrPrimaryReceiverDistance))return 0;
+#endif
     }
 
     float firstDistance=immersed?0:hit.distance;
@@ -236,6 +280,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
             float eta=cameraIor/incident.ior;
             if(!hasHit){
                 if(firstDistance>0&&stack.count==0){
+                    if(ballistic&&depth>=2)rtrTransmittedFlight=1e20;
                     float3 contribution=power*(eta*eta)*RtrOpticalEscapeRadiance(ray.Direction);
                     RTR_PROBE(13,uint3(path,depth,0),float4(contribution,eta));
                     radiance+=contribution;
@@ -272,6 +317,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
                     return float4(power,-(straightDistance+hit.distance));
                 }
                 float3 contribution=power*(eta*eta)*RtrOpticalTerminal(ray,hit,path,depth);
+                if(ballistic&&depth>=2&&stack.count==0)rtrTransmittedFlight=hit.distance;
                 RTR_PROBE(12,uint3(path,depth,0),float4(contribution,eta));
                 radiance+=contribution;
                 resolved=true;
@@ -327,6 +373,8 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
                 RtrDielectricInterface scatter=RtrTraceInterface(ray,hit,normal,incident.ior,transmitted.ior,path,depth);
                 float reflectance=scatter.reflectance,transmittance=1.f-reflectance;
                 bool reflect=reflectance>=transmittance;
+                if(work==1)rtrEntryPlane=float4(outward,dot(outward,ray.Origin-g.cameraNear.xyz));
+                if(reflect)ballistic=false;
                 float3 secondary=power*min(reflectance,transmittance);
                 RTR_PROBE(6,uint3(path,depth,scatter.totalInternalReflection),float4(reflectance,transmittance,incident.ior,transmitted.ior));
                 RTR_PROBE(7,uint3(path,depth,0),float4(scatter.reflectedDirection,reflectance));
@@ -367,6 +415,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
         }
         if(deferredCount==0||work>=RtrWorkLimit)break;
         RtrDeferredOpticalRay next=deferred[--deferredCount];
+        ballistic=false;
         ray.Origin=next.origin;ray.Direction=next.direction;
         power=next.power;stack=next.stack;depth=next.depth;
 #if RTR_DIELECTRIC_PROBE
@@ -385,6 +434,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
 float4 RtrTraceViewportPixel(uint2 pixel){return RtrTraceDielectric(pixel,g.opticalViewport.xy);}
 
 #if RTR_DIELECTRIC_PASS < 2
+RWTexture2D<float> u_DetailMask : register(u20);
 [numthreads(8,8,1)]
 void main(uint2 pixel:SV_DispatchThreadID)
 {
@@ -394,7 +444,18 @@ void main(uint2 pixel:SV_DispatchThreadID)
     rtrProbeCount=0;
     rtrProbeBase=0;
 #endif
-    RtrWriteOpticalSignal(pixel,RtrTraceDielectric(pixel,g.grid.xy));
+    float4 signal=RtrTraceDielectric(pixel,g.grid.xy);RtrWriteOpticalSignal(pixel,signal);
+    if(g.opticalViewport.w!=0){
+        bool hidden=false;
+        if(signal.a>0&&signal.a<8&&rtrTransmittedFlight>max(12.,4.*signal.a)){
+            float2 ndc=(float2(pixel)+.5)/float2(g.grid.xy)*float2(2,-2)+float2(-1,1)+g.farJitter.yz;
+            float4 a=mul(g.inverseClip,float4(ndc,g.cameraNear.w,1)),b=mul(g.inverseClip,float4(ndc,g.farJitter.x,1));
+            RayDesc direct;direct.Origin=g.cameraNear.xyz;direct.Direction=normalize(mul((float3x3)g.cameraToWorld,b.xyz/b.w-a.xyz/a.w));
+            direct.TMin=g.gi.z;direct.TMax=min(12.,rtrTransmittedFlight*.4);
+            hidden=RtrPrimaryBlocked(direct,rtrPrimaryReceiverDistance);
+        }
+        u_DetailMask[pixel]=hidden?1:0;
+    }
 #if RTR_DIELECTRIC_PROBE
     if(rtrProbeSelected&&g.opticalViewport.z!=0){
         uint bytes;
@@ -416,76 +477,107 @@ void main(uint2 pixel:SV_DispatchThreadID)
 RWTexture2D<float4> u_Refinement : register(u17);
 uint2 RtrAtlasPosition(uint index){return uint2(index%g.grid.x,index/g.grid.x);}
 uint2 RtrRefinementStride(){return (g.opticalViewport.xy+g.grid.xy-1)/g.grid.xy;}
+// The viewport contract limits each cell to 1..4 pixels per axis. Quota and
+// trace must agree on how many *whole* cells fit in a 64-thread group.
+uint RtrRefinementCellsPerGroup(uint2 stride){return 64u/(stride.x*stride.y);}
 uint2 RtrViewportCellBegin(uint2 cell){return (2*cell*g.opticalViewport.xy+g.grid.xy-1)/(2*g.grid.xy);}
 uint RtrMetadataTexels(){return (g.grid.x*g.grid.y+3)/4;}
 
-#if RTR_DIELECTRIC_PASS == 2
+#if RTR_DIELECTRIC_PASS == 2 || RTR_DIELECTRIC_PASS >= 4
 Texture2D<float4> t_CoarseDielectric : register(t17);
+Texture2D<float> t_DetailMask : register(t18);
 RWByteAddressBuffer u_RefinementJobs : register(u18);
 RWByteAddressBuffer u_RefinementDispatch : register(u19);
+// The queue prefix stays compatible with the trace pass. Its tail holds one
+// count per 256 coarse cells, converted in place to an exclusive prefix.
+uint RtrTileCount(){return (RtrMetadataTexels()+63)/64;}
+uint RtrTileWord(uint tile){return 4*(2+g.opticalViewport.z+g.opticalViewport.w+2*tile);}
+#if RTR_DIELECTRIC_PASS == 2
+groupshared uint rtrTileCount,rtrDetailCount;
 
 float3 RtrEdgeMetric(float3 radiance){return sqrt(max(radiance,0)/(1+max(radiance,0)));}
 static const float RtrRefinementRadianceThreshold=0.075f;
-bool RtrNeedsRefinement(uint2 cell,float4 center){
-    if(center.a<0)return false; // Straight opaque receivers have a separate resolve.
-    float3 reference=RtrEdgeMetric(center.rgb);
-    [loop]for(int dy=-1;dy<=1;++dy){
-        [unroll]for(int dx=-1;dx<=1;++dx){
-            if(dx==0&&dy==0)continue;
-            int2 neighbor=int2(cell)+int2(dx,dy);
-            if(any(neighbor<0)||any(neighbor>=int2(g.grid.xy)))continue;
-            float4 other=t_CoarseDielectric.Load(int3(neighbor,0));
-            if((center.a>0)!=(other.a>0))return true;
-            if(center.a>0&&any(abs(reference-RtrEdgeMetric(other.rgb))>RtrRefinementRadianceThreshold))return true;
+
+bool RtrBracketsDielectricEdge(float3 radiance[9], float3 metric[9]){
+    const float contrastRatio = 2.5;
+    const float darkTolerance = .001;
+    [unroll]for(uint axis=0;axis<2;++axis){
+        uint3 towardBright=0,towardDark=0;
+        [unroll]for(uint k=0;k<3;++k){
+            uint a=axis==0?k:3*k;
+            uint b=a+(axis==0?6:2);
+            float3 delta=metric[b]-metric[a];
+            towardBright+=uint3((delta>RtrRefinementRadianceThreshold)&(radiance[b]>contrastRatio*radiance[a]+darkTolerance));
+            towardDark+=uint3((delta<-RtrRefinementRadianceThreshold)&(radiance[a]>contrastRatio*radiance[b]+darkTolerance));
         }
+        if(any(towardBright>=2)||any(towardDark>=2))return true;
     }
     return false;
 }
 
+bool RtrNeedsRefinement(uint2 cell,float4 center){
+    if(center.a<0)return false; // Straight opaque receivers have a separate resolve.
+    float3 reference=RtrEdgeMetric(center.rgb);
+    float3 lo=reference,hi=reference;
+    float3 radiance[9],metric[9];
+    bool complete=true;
+    [loop]for(int dy=-1;dy<=1;++dy){
+        [unroll]for(int dx=-1;dx<=1;++dx){
+            if(dx==0&&dy==0)continue;
+            int2 neighbor=int2(cell)+int2(dx,dy);
+            uint tap=uint((dy+1)*3+dx+1);
+            if(any(neighbor<0)||any(neighbor>=int2(g.grid.xy))){
+                complete=false;
+                radiance[tap]=0;metric[tap]=0;
+                continue;
+            }
+            float4 other=t_CoarseDielectric.Load(int3(neighbor,0));
+            if((center.a>0)!=(other.a>0))return true;
+            float3 next=RtrEdgeMetric(other.rgb);
+            if(center.a>0&&any(abs(reference-next)>RtrRefinementRadianceThreshold))return true;
+            lo=min(lo,next);hi=max(hi,next);
+            radiance[tap]=max(other.rgb,0);metric[tap]=next;
+        }
+    }
+    // A cell whose centre lands between both sides can pass the centre-only
+    // test, then abruptly switch to exact rays as it moves. Ask for two
+    // parallel contrast witnesses so a smooth gradient or lone tap cannot
+    // consume the nearby cells' refinement budget.
+    radiance[4]=max(center.rgb,0);metric[4]=reference;
+    return center.a>0&&complete&&any(hi-lo>RtrRefinementRadianceThreshold)
+        &&RtrBracketsDielectricEdge(radiance,metric);
+}
+
 [numthreads(64,1,1)]
-void main(uint2 thread:SV_DispatchThreadID){
+void main(uint2 thread:SV_DispatchThreadID,uint local:SV_GroupIndex){
     uint header=thread.x+thread.y*65536u;
-    uint lastJob=0;
+    if((header>>6)>=RtrTileCount())return;
+    if(local==0){rtrTileCount=0;rtrDetailCount=0;}
+    GroupMemoryBarrierWithGroupSync();
+    uint eligible=0,details=0;
     if(header<RtrMetadataTexels()){
         float4 pointers=0;
         [unroll]for(uint lane=0;lane<4;++lane){
             uint index=header*4+lane;
             if(index>=g.grid.x*g.grid.y)break;
             uint2 cell=RtrAtlasPosition(index);
+            if(g.opticalViewport.w!=0&&t_DetailMask.Load(int3(cell,0))>0){++details;pointers[lane]=2;continue;}
             if(!RtrNeedsRefinement(cell,t_CoarseDielectric.Load(int3(cell,0))))continue;
-            uint job;
-            u_RefinementJobs.InterlockedAdd(0,1,job);
-            if(job>=g.opticalViewport.z)continue;
-            lastJob=job+1;
-            u_RefinementJobs.Store(4*lastJob,index);
-            pointers[lane]=float(lastJob);
+            ++eligible;pointers[lane]=1;
         }
         u_Refinement[RtrAtlasPosition(header)]=pointers;
     }
-    // Every accepted job has a dense index. Publish only the largest extent
-    // per wave; zero accepted jobs leave the indirect dispatch empty.
-    uint count=WaveActiveMax(lastJob);
-    if(WaveIsFirstLane()&&count!=0){
-        uint2 stride=RtrRefinementStride();
-        uint unused;
-        u_RefinementDispatch.InterlockedMax(0,(count*stride.x*stride.y+63)/64,unused);
-    }
+    uint count=WaveActiveSum(eligible);
+    if(WaveIsFirstLane())InterlockedAdd(rtrTileCount,count);
+    count=WaveActiveSum(details);if(WaveIsFirstLane())InterlockedAdd(rtrDetailCount,count);
+    GroupMemoryBarrierWithGroupSync();
+    if(local==0)u_RefinementJobs.Store2(RtrTileWord(header>>6),uint2(rtrTileCount,rtrDetailCount));
 }
 #else
+#include "RtrRefinementAllocation.hlsli"
+#endif
+#else
 ByteAddressBuffer t_RefinementJobs : register(t16);
-
-[numthreads(64,1,1)]
-void main(uint thread:SV_DispatchThreadID){
-    uint2 stride=RtrRefinementStride();
-    uint samples=stride.x*stride.y;
-    uint job=thread/samples;
-    if(job>=min(t_RefinementJobs.Load(0),g.opticalViewport.z))return;
-    uint sample=thread%samples;
-    uint2 cell=RtrAtlasPosition(t_RefinementJobs.Load(4*(job+1)));
-    uint2 pixel=RtrViewportCellBegin(cell)+uint2(sample%stride.x,sample/stride.x);
-    if(any(pixel>=RtrViewportCellBegin(cell+1)))return;
-    uint atlasIndex=RtrMetadataTexels()+thread;
-    u_Refinement[RtrAtlasPosition(atlasIndex)]=RtrTraceViewportPixel(pixel);
-}
+#include "RtrDielectricDetail.hlsli"
 #endif
 #endif

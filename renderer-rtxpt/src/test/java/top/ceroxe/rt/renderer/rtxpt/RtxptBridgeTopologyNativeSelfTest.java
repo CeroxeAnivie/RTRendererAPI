@@ -166,7 +166,7 @@ public final class RtxptBridgeTopologyNativeSelfTest {
     }
 
     private static void render(Renderer renderer,RtxptAccess access,NativeLightingControl lighting,CameraState camera,Set<Long> active,long sequence) {
-        lighting.publishLightingAttributes(new NativeLightingPublication(sequence,active.stream().map(id->NativeLightingPublication.Instance.receiver(id*11)).toList(),List.of(),null,null));
+        lighting.publishLightingAttributes(new NativeLightingPublication(sequence,active.stream().map(id->NativeLightingPublication.Instance.receiver(id*11)).toList(),List.of(),null,null, null));
         renderer.submit(RenderFrameRequest.builder(sequence,SIZE,SIZE,camera).minimumSceneRevision(sequence).build());access.awaitIdle();
         try(var lease=lighting.acquireLightingFrame().orElseThrow()) {
             var frame=lease.frame();require(frame.sequence()==sequence&&frame.sceneRevision()==sequence&&frame.attributeGeneration()==sequence,"Topology output was not current");

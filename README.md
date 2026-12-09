@@ -13,41 +13,30 @@
 
 ---
 
-> **简介**
->
-> RTRendererAPI 8.0.0 让 Java 应用把网格、实例、材质、光源和相机交给 NVIDIA RTXPT。桌面应用可以用它渲染并直接显示完整画面；已有渲染器也可以只取 GPU 光照信号，继续用自己的管线合成。
->
-> **推荐场景**：Java 桌面渲染器、实时 RTX 场景预览、已有渲染管线的 GPU 光照集成。
+RTRendererAPI 8.0.0 让 Java 应用把保留式场景交给 NVIDIA RTXPT。桌面应用可以直接呈现路径追踪画面；已有渲染器也可以接收 GPU 光照信号并自行合成。
 
----
+**适用场景**：Java 桌面渲染器、实时 RTX 预览、现有渲染管线的 GPU 光照集成。
 
-### ✨ 核心亮点
+### ✨ 核心能力
 
-- 🧩 **保留式场景**：提交一次网格并在多个实例间共享。场景事务只更新有变化的资产和实例，帧请求单独提交相机、尺寸和时序。
-- 🚀 **完整路径追踪**：原生 RTXPT 负责渲染和窗口呈现。DLSS 重建、帧生成、Reflex 等能力按会话配置和硬件选择。
-- 💧 **介质传输**：支持折射、RGB 吸收和嵌套介质，可运行[原生光学场景示例](examples/native-scenes/README.md)查看效果。
-- 🔗 **独立光照**：宿主可请求直接光、介质等信号，通过 GPU 共享资源和 fence 接收结果，不需要回读到 CPU。宿主负责最终合成和按 GPU 完成时间归还租约。
-- 📊 **结构化诊断**：分别读取功能请求、原生运行状态和帧执行证据。诊断可按需开启，不依赖解析日志文本。
-- 📦 **预编译运行时**：后端 JAR 自带原生运行时，应用不用安装 RTXPT SDK 或手工部署 DLL。
+- **保留式场景**：网格、材质、实例和光源按事务提交，相机与画面参数按帧更新。
+- **完整路径追踪**：RTXPT 原生窗口呈现；DLSS、帧生成和 Reflex 等能力按会话请求并由运行时探测。
+- **介质传输**：支持折射、RGB 吸收和嵌套介质。
+- **独立光照**：通过共享 GPU 资源和 fence 交接光照信号，宿主按 GPU 完成时间归还租约，无需 CPU 回读。
+- **预编译运行时**：后端 JAR 自带 Windows 运行时，消费方无需安装 RTXPT SDK 或 shader 编译器。
 
 ### 🧩 支持范围
 
-| 项目 | 8.0.0 要求 |
+| 项目 | 8.0.0 |
 | --- | --- |
 | Java | Java 25 或更高版本 |
 | 平台 | Windows x86_64 |
-| GPU | 支持硬件光线追踪的 NVIDIA RTX GPU；可选 RTX 能力由运行时探测 |
-| 图形 API | Direct3D 12（D3D12）与 DirectX Raytracing（DXR） |
-| 完整画面 | RTXPT 原生窗口呈现，可显式隐藏窗口 |
-| 宿主合成 | 有限光照 GPU 输出，通过 `LightingFrameLease` 交接 |
-
----
+| GPU | 支持硬件光线追踪的 NVIDIA RTX GPU |
+| 图形 API | Direct3D 12 与 DXR |
 
 ## 🚀 快速开始
 
-### 📦 添加依赖
-
-以下示例从 Maven Local 读取 8.0.0。使用源码时，先按下方的构建步骤安装两份制品。
+发布到 Maven Central 后，依赖 `renderer-rtxpt` 即可；它会带入同版本的 `renderer-api`。
 
 **Maven**
 
@@ -63,7 +52,6 @@
 
 ```kotlin
 repositories {
-    mavenLocal()
     mavenCentral()
 }
 
@@ -72,61 +60,39 @@ dependencies {
 }
 ```
 
-`renderer-rtxpt` 会带入同版本的 `renderer-api`。JAR 包含预编译运行时；应用不用安装 RTXPT SDK 或运行 shader 编译器。
-
-### 🖼️ 渲染第一帧
-
-将程序放在应用的 Java 源集，通过 `rtrenderer_jvm_host.exe` 启动应用的 `main`。`RtxptRuntime.jvmHostExecutable()` 从包内提取并返回宿主路径；JVM 和应用参数用 `RTR_JVM_*` 传递，见[启动步骤和参数](docs/runtime-distribution.md)。
-
-1. 用 `RtxptRenderers.openOfficial(RendererConfig.pathTracedPresentation())` 创建官方渲染会话。
-2. 用 `SceneTransaction` 提交网格、材质、实例和光源。
-3. 用 `RenderFrameRequest` 提交相机、画面大小和场景版本，在原生窗口看到渲染结果。持续处理窗口与帧提交；最后在创建会话的线程上关闭。
-
-可以直接从仓库运行[玻璃和嵌套介质示例](examples/native-scenes/README.md)，也可以把示例的场景数据换成应用自己的模型。若应用自己绘制最终画面，改用 `RtxptRenderers.openNativeLighting(...)`，按[有限光照契约](docs/Java.md#输出与生命周期)提交和归还信号。解析 beauty 是另一个显式选项，见[三种渲染路线的区别](docs/official-rendering.md)。
-
----
-
-## 📁 项目结构
-
-```text
-renderer-api/                    Java 场景、帧、资源和生命周期契约
-renderer-rtxpt/                  Java 后端、JNI、独立光照 shader 和运行时打包
-examples/                        原生窗口和宿主 GPU 合成示例
-gradle/published-consumer-smoke/ 独立 Maven 消费方验证
-tools/                           源码构建、运行与验收工具
-docs/                            接入指南、API 参考和升级说明
-```
-
----
+运行[原生场景示例](examples/native-scenes/README.md)，可以看到从创建会话、提交场景到更新帧并正确关闭的完整流程。需要自行合成画面的应用可按[有限光照指南](docs/Java.md#输出与生命周期)接入。
 
 ## 🛠️ 构建与验证
 
-从仓库根目录运行。CPU 检查只需要 Java 25 和 Gradle 依赖，不打开窗口：
+在 Java 25 下运行 CPU 检查。构建通过仓库工具限制进程树内存为 10 GiB：
 
 ```powershell
-.\gradlew.bat check --no-daemon --no-parallel --max-workers=1
+$pwsh = (Get-Command pwsh -ErrorAction Stop).Source
+.\tools\Invoke-BoundedBuild.ps1 `
+  -FilePath $pwsh `
+  -ArgumentList @('-NoProfile', '-Command', '& .\gradlew.bat check --no-daemon --no-parallel --max-workers=1') `
+  -MemoryLimitGB 10
 ```
 
-要构建原生运行时和安装本地 Maven 制品，先按[源码工具说明](tools/README.md)准备锁定的 RTXPT 源码和 Windows 工具链，再执行：
+仓库开发和发布前的本地验证可将两个模块安装到 Maven Local。先按[源码构建说明](tools/README.md)准备锁定的 RTXPT 源码和 Windows 工具链，再运行：
 
 ```powershell
-.\gradlew.bat publishToMavenLocal --no-daemon --no-parallel --max-workers=1
+$pwsh = (Get-Command pwsh -ErrorAction Stop).Source
+.\tools\Invoke-BoundedBuild.ps1 `
+  -FilePath $pwsh `
+  -ArgumentList @('-NoProfile', '-Command', '& .\gradlew.bat publishToMavenLocal --no-daemon --no-parallel --max-workers=1') `
+  -MemoryLimitGB 10
 ```
 
-两个模块均写入 Maven Local 的 `top.ceroxe.rt` 组，版本为 `8.0.0`。此命令不会发布到 Central。
-
-要分发已经验收过的原生运行库，在上面的命令后加 `"-PpreparedRtxptRuntime=D:/release/runtime"`。目录须同时包含 `bin` 和 `Assets`，包括预编译 shader。打包直接读取这份运行库，沿用相同的文件筛选、完整性检查和 SHA-256 清单。
-
----
+该命令把 `8.0.0` 安装到本机 Maven 仓库，不会发布到 Maven Central。消费者发布后使用上面的 Maven Central 配置即可。
 
 ## 📚 文档
 
 - [Java 接入](docs/Java.md)：场景、帧、配置和输出生命周期。
 - [API 参考](docs/Java-API-Reference.md)：公开类型与源码。
-- [诊断接口](docs/rtxpt-diagnostics.md)：采集级别、游标与计时边界。
+- [运行时与 JVM 宿主](docs/runtime-distribution.md)：启动宿主和运行时打包。
+- [诊断接口](docs/rtxpt-diagnostics.md)：运行状态、执行证据和采集控制。
 - [兼容性与升级](docs/COMPATIBILITY.md)：8.0.0 的破坏性变更和迁移方式。
-
----
 
 ## 🔐 许可证
 

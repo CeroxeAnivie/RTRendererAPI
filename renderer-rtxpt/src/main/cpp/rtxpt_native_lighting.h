@@ -17,9 +17,12 @@
 #include "rtxpt_host_response_lookup.h"
 #include "rtxpt_gpu_profile.h"
 #include "rtxpt_native_rr.h"
+#include "rtxpt_visibility_history.h"
 #include "rtxpt_resource_reclaimer.h"
 #include "rtxpt_directional_flux.h"
+#include "rtxpt_contour_caster_index.h"
 #include "rtxpt_dielectric_probe.h"
+#include "rtxpt_aperture_field.h"
 
 // Independent execution resources. The caller supplies the existing scene/AS,
 // descriptor table and command list; this object never owns a second RT scene.
@@ -29,6 +32,7 @@ public:
     static constexpr unsigned DielectricSignal=6;
     static constexpr uint32_t DielectricMask=1u<<DielectricSignal,LegacySignalMask=DielectricMask-1;
     static constexpr uint32_t RefinementMask=DielectricMask<<1;
+    static constexpr uint32_t ContourMask=1u<<8;
     static constexpr uint32_t DielectricUav=15,DielectricSkySrv=15,DielectricSkyFlag=1u<<7;
     static constexpr uint32_t RefinementUav=17,CoarseDielectricSrv=17,RefinementJobsUav=18,RefinementJobsSrv=16,RefinementDispatchUav=19;
     struct alignas(16) Constants {std::array<float,96> words{};std::array<uint32_t,4> cameraSlots{},opticalViewport{};std::array<float,4> exteriorMedium{};};
@@ -60,12 +64,10 @@ public:
     std::unordered_set<std::string> specialInstances;
     std::unordered_set<std::string> scrollingNormals;
     bool instanceCandidates=false,maskedScalarCandidates=false;
-    bool diagnosticDecomposition=false;
     RtrNativeRR reconstruction;
-    nvrhi::BindingLayoutHandle deepLayout;
-    nvrhi::ComputePipelineHandle deepPipeline;
-    nvrhi::BufferHandle deepReceivers;
-    std::array<nvrhi::BufferHandle,3> deepConstants;
+    RtrApertureField apertureField;
+    uint64_t apertureMaterialRevision=0;
+    bool useApertureField=false;
     RtrCachedBindings dispatchBindings,encodeBindings,penumbraDispatchBindings,dielectricDispatchBindings;
     RtrCachedBindings dielectricClassifyBindings,dielectricRefineBindings;
     std::array<RtrCachedBindings,2> sourceHistoryBindings;
@@ -73,7 +75,6 @@ public:
     std::array<nvrhi::TextureHandle,2> sourceHistory;
     unsigned sourceHistoryRead=0;
     bool sourceHistoryActive=false,sourceHistoryClear=false;
-    std::array<RtrCachedBindings,3> phaseBindings;
     uint32_t width=0,height=0,mask=0;
     uint64_t executedFrames=0,beautyFrames=0,publication=0,metadataUploads=0;
     // The built-in evaluator is deterministic and independent of frame time.
@@ -85,46 +86,33 @@ public:
     uint64_t analyticGeneration=0,retainedAnalyticGeneration=0;
     Constants retainedConstants;
     int64_t timeNanos=0,deltaNanos=0;
-    bool workStatisticsEnabled=false,workStatisticsRequested=false,diagnosticsEnabled=true;
+    bool workStatisticsEnabled=false;
     size_t specialRoleCount=0;
     uint64_t sequence=0,sceneRevision=0;
-    struct WorkReadback {nvrhi::BufferHandle staging;nvrhi::EventQueryHandle done;uint64_t sequence=0,revision=0;bool pending=false;};
-    std::array<WorkReadback,3> workReadbacks;
-    std::array<uint64_t,15> latestWork{};
-    uint64_t workCopies=0,workQueries=0,workPolls=0;
-    void PollWork(nvrhi::IDevice* device){
-        for(auto& slot:workReadbacks)if(slot.pending&&((++workPolls),device->pollEventQuery(slot.done))){
-            auto* words=static_cast<const uint32_t*>(device->mapBuffer(slot.staging,nvrhi::CpuAccessMode::Read));
-            if(words){if(!latestWork[0]||slot.sequence>=latestWork[1]){latestWork={1,slot.sequence,slot.revision,words[0],words[1],words[2],words[3],words[4],words[5],words[6],words[7],words[8],words[9],words[10],words[11]};}device->unmapBuffer(slot.staging);}
-            slot.pending=false;
-        }
-    }
-    void RecordWork(nvrhi::IDevice* device){
-        PollWork(device);if(!workStatisticsEnabled)return;
-        for(auto& slot:workReadbacks)if(!slot.pending){
-            if(!slot.staging){nvrhi::BufferDesc desc;desc.byteSize=48;desc.cpuAccess=nvrhi::CpuAccessMode::Read;desc.initialState=nvrhi::ResourceStates::CopyDest;desc.debugName="Optional native lighting statistics";
-                slot.staging=device->createBuffer(desc);slot.done=device->createEventQuery();}
-            auto commands=device->createCommandList();commands->open();commands->copyBuffer(slot.staging,0,work,0,48);commands->close();device->executeCommandList(commands);
-            device->setEventQuery(slot.done,nvrhi::CommandQueue::Graphics);++workCopies;++workQueries;slot.sequence=sequence;slot.revision=sceneRevision;slot.pending=true;break;
-        }
-    }
     nvrhi::TextureHandle direct,indirect,geometry,identity,directionalSpecular,dummyColor,dummyIdentity;
     nvrhi::TextureHandle sunPenumbra,sunEvidence;
     nvrhi::BindingLayoutHandle penumbraLayout;
-    nvrhi::ComputePipelineHandle penumbraPipeline;
+    nvrhi::ComputePipelineHandle penumbraPipeline,apertureContourPipeline;
     nvrhi::TextureHandle dielectricRadiance;
-    nvrhi::TextureHandle dielectricRefinement;
+    nvrhi::TextureHandle dielectricRefinement,dielectricDetailMask;
     nvrhi::BufferHandle dielectricRefinementJobs,dielectricRefinementDispatch;
     uint32_t refinementCapacity=0;
     nvrhi::TextureHandle dielectricSky;
     std::vector<float> pendingDielectricSky;
     nvrhi::BindingLayoutHandle dielectricLayout;
-    nvrhi::ComputePipelineHandle dielectricPipeline;
+    std::array<nvrhi::ComputePipelineHandle,2> dielectricPipelines,dielectricRefinePipelines;
+    bool singleOpticalChannelGroup=false;
     nvrhi::BindingLayoutHandle dielectricClassifyLayout,dielectricRefineLayout;
-    nvrhi::ComputePipelineHandle dielectricClassifyPipeline,dielectricRefinePipeline;
+    nvrhi::ComputePipelineHandle dielectricClassifyPipeline,dielectricQuotaPipeline,dielectricAllocationPipeline;
     RtrDielectricProbe dielectricProbe;
     RtrDirectionalFlux directionalFlux;
     rtr::optical::DirectionalMediumBounds directionalMedia;
+    rtr::optical::DirectionalMediumBounds contourCasters;
+    rtr::optical::ContourCasterIndex contourIndex;
+    nvrhi::BufferHandle contourNodes;
+    std::unordered_set<std::string> pendingContourCasters;
+    uint64_t contourUploadRevision=0;
+    bool contourSynchronized=false,contourIndexActive=false;
     std::unordered_set<std::string> pendingMediumRoles;
     uint32_t directionalBoundsEpsilon=0;
     bool directionalBoundsSynchronized=false;
@@ -143,18 +131,22 @@ public:
     nvrhi::ComputePipelineHandle sparseOnlyPipeline,sparseOnlySingleGroupPipeline,smallGroupPipeline,sparseOnlySmallGroupPipeline;
     nvrhi::ComputePipelineHandle pairGroupPipeline,sparseOnlyPairGroupPipeline;
     std::array<nvrhi::ComputePipelineHandle,8> uninstrumentedPipelines,directPipelines,directChannelPipelines;
+    RtrVisibilityHistory visibilityHistory;
+    nvrhi::ComputePipelineHandle sparseDirectional,selectedSparseDirect;
+    std::array<nvrhi::ComputePipelineHandle,8> sparseDirectSum,sparseDirectChannel;
+    bool sparseDirectUnavailable=false;
     bool UseDirectPipeline(bool maximum) const{
         return !reconstruction.requested&&!maximum&&(!(mask&2u)||constants.words[43]==0);
     }
     bool UseReceiverSignalsPipeline() const{
-        return !(mask&1u)&&UseDirectPipeline(false)&&!workStatisticsEnabled&&!diagnosticDecomposition;
+        return !(mask&1u)&&UseDirectPipeline(false)&&!workStatisticsEnabled;
     }
     bool UseDirectionalLightingPipeline(const RtrSparseLighting& sources,uint32_t analyticCount) const{
         // Slot zero in the analytic table is metadata, not a source.
         return analyticCount<=1&&sources.records.empty()&&UseDirectPipeline(false)&&
-            !workStatisticsEnabled&&!diagnosticDecomposition;
+            !workStatisticsEnabled;
     }
-    bool RunMainLighting() const{return (mask&LegacySignalMask)||reconstruction.requested||workStatisticsEnabled||diagnosticDecomposition;}
+    bool RunMainLighting() const{return (mask&LegacySignalMask)||reconstruction.requested||workStatisticsEnabled;}
     std::array<nvrhi::ComputePipelineHandle,16> maxPipelines;
     std::array<nvrhi::ComputePipelineHandle,8> countedMaxPipelines;
     std::array<nvrhi::ComputePipelineHandle,16> channelMaxPipelines;
@@ -168,6 +160,7 @@ public:
     bool roleMaskTraversal=false;
     std::unordered_map<std::string,std::vector<float>> meshBaselines; // two floats per corner
     std::unordered_map<std::string,std::vector<uint32_t>> meshColors;
+    std::function<bool(const std::string&)> geometryTransmits;
     std::unordered_map<std::string,rtr::upstream::ReceiverGeometry> meshReceivers;
     bool SameBaseline(const std::string& name,const std::vector<float>& values)const{
         if(const auto old=meshBaselines.find(name);old!=meshBaselines.end())
@@ -181,7 +174,7 @@ public:
         }
         return true;
     }
-    bool SameColors(const std::string& name,const std::vector<uint32_t>& values)const{
+    bool SamePublishedColors(const std::string& name,const std::vector<uint32_t>& values)const{
         if(const auto old=meshColors.find(name);old!=meshColors.end())return old->second==values;
         const auto found=meshReceivers.find(name);
         if(found==meshReceivers.end()||values.size()!=found->second.indices.size())return false;
@@ -189,6 +182,29 @@ public:
         for(size_t i=0;i<values.size();++i)
             if(values[i]!=(receiver.colors.empty()?0xffffffffu:receiver.colors[receiver.indices[i]]))return false;
         return true;
+    }
+    template<class GetColor>
+    void ChangingColors(const std::string& name,size_t count,GetColor after){
+        // Compare just the effective alpha unless this material actually uses
+        // vertex RGB in transmission. Baseline-only updates never enter here.
+        if(!visibilityHistory.previous&&!visibilityHistory.pending&&!apertureField.available&&!apertureField.pending)return;
+        const auto invalidate=[&]{apertureField.Invalidate();visibilityHistory.Invalidate(RtrVisibilityTrace::Vertex);};
+        if(!geometryTransmits||geometryTransmits(name)){invalidate();return;}
+        const auto expanded=meshColors.find(name), end=meshColors.end();
+        const auto source=meshReceivers.find(name);
+        if((expanded!=end&&expanded->second.size()!=count)||(expanded==end&&source!=meshReceivers.end()&&source->second.indices.size()!=count)){
+            invalidate();return;
+        }
+        for(size_t i=0;i<count;++i){const auto before=expanded!=end?expanded->second[i]:
+            source!=meshReceivers.end()&&!source->second.colors.empty()?source->second.colors[source->second.indices[i]]:0xffffffffu;
+            if((before^after(i))&0xff000000u){invalidate();return;}
+        }
+    }
+    // Publication gate used immediately before the JNI batch replaces the
+    // override. This is the last point at which both effective colors exist.
+    bool SameColors(const std::string& name,const std::vector<uint32_t>& values){
+        if(SamePublishedColors(name,values))return true;
+        ChangingColors(name,values.size(),[&](size_t i){return values[i];});return false;
     }
     void CompactReceiver(const rtr::upstream::MeshInputLease* original,rtr::upstream::ReceiverGeometry& compact){
         const auto found=meshReceivers.find(compact.name);
@@ -253,6 +269,7 @@ public:
                         if(colors->second[i]!=(value.colors.empty()?0xffffffffu:value.colors[value.indices[i]])){colorsChanged=true;break;}
                 }
             }
+            if(colorsChanged)ChangingColors(value.name,value.indices.size(),[&](size_t i){return value.colors.empty()?0xffffffffu:value.colors[value.indices[i]];});
             meshBaselines.erase(value.name);meshColors.erase(value.name);
             if(value.alpha)alphaMeshes.insert(value.name);else alphaMeshes.erase(value.name);
             if(baselineChanged||colorsChanged)dirtyVertexAttributes.insert(value.name);
@@ -561,7 +578,8 @@ public:
         for(auto v:parameters)if(!std::isfinite(v))throw std::invalid_argument("Non-finite native-lighting parameter");
         auto integer=[&](size_t i,uint32_t minimum,uint32_t maximum){float value=parameters[i];
             if(value<float(minimum)||value>float(maximum)||float(uint32_t(value))!=value)throw std::invalid_argument("Invalid native-lighting integer parameter");return uint32_t(value);};
-        uint32_t w=integer(40,1,16384),h=integer(41,1,16384),outputs=integer(42,1,RefinementMask|DielectricMask|LegacySignalMask),samples=integer(43,0,8);
+        uint32_t w=integer(40,1,16384),h=integer(41,1,16384),outputs=integer(42,1,ContourMask|RefinementMask|DielectricMask|LegacySignalMask),samples=integer(43,0,8);
+        if((outputs&ContourMask)&&(!(outputs&1)||(outputs&32)))throw std::invalid_argument("Combined shadow contours require direct gain and replace directional penumbra");
         const bool separateAlbedo=parameters.size()>=99&&integer(98,0,1)!=0;
         if(separateAlbedo&&(!(outputs&2)||samples!=0))
             throw std::invalid_argument("Material-independent diffuse output requires INDIRECT_DIFFUSE and zero GI samples");
@@ -581,14 +599,15 @@ public:
             std::copy_n(parameters.begin()+99,4,prepared.exteriorMedium.begin());
             for(auto value:prepared.exteriorMedium)if(value<0)throw std::invalid_argument("Exterior medium parameters must be nonnegative");
         }
-        if(outputs&RefinementMask){
+        if(outputs&(ContourMask|RefinementMask)){
             const uint32_t vw=integer(96,0,16384),vh=integer(97,0,16384);
-            if(vw>=w&&vh>=h&&vw<=4*w&&vh<=4*h&&(vw>w||vh>h)){
+            if(outputs&ContourMask){prepared.opticalViewport[0]=vw;prepared.opticalViewport[1]=vh;}
+            if((outputs&RefinementMask)&&vw>=w&&vh>=h&&vw<=4*w&&vh<=4*h&&(vw>w||vh>h)){
                 const uint32_t rays=((vw+w-1)/w)*((vh+h-1)/h);
                 const uint32_t atlasTexels=w*h-(w*h+3)/4;
                 // Bound work independently of the number of discontinuities and the display size.
                 const uint32_t jobs=std::min({atlasTexels/rays,vw*vh/(32*rays),16384u});
-                if(jobs)prepared.opticalViewport={vw,vh,jobs,0};
+                if(jobs)prepared.opticalViewport={vw,vh,jobs,std::min(atlasTexels-jobs*rays,131072u)};
             }
             if(!prepared.opticalViewport[2])outputs&=~RefinementMask;
         }
@@ -600,6 +619,8 @@ public:
         if(materialIndependentDiffuse!=separateAlbedo)retainedSignals=false;
         materialIndependentDiffuse=separateAlbedo;
         constants=prepared;cameraVolumes.reset();active=true;
+        static const bool traceRequested=RtrVisibilityTrace::Requested();
+        if(traceRequested&&SparseVisibilityOpted())visibilityHistory.trace.enabled=true;
     }
     static nvrhi::BufferHandle Buffer(nvrhi::IDevice* device,size_t bytes,size_t stride,const char* name,bool raw=false){
         nvrhi::BufferDesc desc;desc.byteSize=std::max<size_t>(bytes,stride?stride:4);desc.structStride=uint32_t(stride);
@@ -628,7 +649,9 @@ public:
         for(const auto& buffer:old.buffers)if(buffer)directionalFlux.RetireBindingFor(buffer,nullptr,old.bindings);
         for(const auto& texture:old.textures)if(texture)directionalFlux.RetireBindingFor(nullptr,texture,old.bindings);
         for(auto& cache:sourceHistoryBindings)retireBindings(cache);
-        for(auto& cache:phaseBindings)retireBindings(cache);
+        for(auto& cache:apertureField.bindings)retireBindings(cache);
+        for(auto& cache:apertureField.contourBindings)retireBindings(cache);
+        for(auto& cache:visibilityHistory.bindings)retireBindings(cache);
         retireBindings(reconstruction.resolveBindings);retireBindings(reconstruction.reduceBindings);retireBindings(reconstruction.upsampleBindings);
         for(auto& b:old.buffers)if(b)old.bytes+=b->getDesc().byteSize;
         old.done=device->createEventQuery();old.computeDone=device->createEventQuery();
@@ -653,6 +676,13 @@ public:
             nvrhi::IBindingLayout* bindless, unsigned variant, bool direct, unsigned instrumented) {
         auto& pipeline = direct ? directChannelPipelines[variant] : channelMaxPipelines[instrumented * 8 + variant];
         if (pipeline) return;
+        // Single-group direct uses the uniform analytic-count guard in the shader.
+        // Both dispatch slots share a PSO, including when a host adds its first analytic light.
+        if (direct && variant == 3) {
+            if (!directChannelPipelines[1]) PrepareChannelMaximum(device, factory, bindless, 1, true, instrumented);
+            pipeline = directChannelPipelines[1];
+            return;
+        }
         const char* capacity = variant >= 6 ? "2" : variant >= 4 ? "4" : (variant & 1) ? "1" : "32";
         const bool hasAnalytic = variant >= 4 ? !(variant & 1) : !(variant & 2);
         const std::vector<donut::engine::ShaderMacro> macros{{"RTR_LIGHT_GROUP_CAPACITY", capacity},
@@ -667,17 +697,56 @@ public:
         if (!pipeline) throw std::runtime_error("Channel-maximum lighting pipeline unavailable");
     }
 
+    bool SparseVisibilityOpted()const{
+        const float policy=constants.words[71];constexpr uint32_t sparseVisibilityBit=4;
+        return policy>=0&&policy<16777216.f&&float(uint32_t(policy))==policy&&(uint32_t(policy)&sparseVisibilityBit);
+    }
+    bool SparseDirectEligible(bool authoritative,bool maximum)const{
+        return authoritative&&SparseVisibilityOpted()&&(mask&1u)&&UseDirectPipeline(maximum)&&!workStatisticsEnabled;
+    }
+    void DenseVisibilityFallback(const std::runtime_error& error){
+        std::fprintf(stderr,"RTXPT sparse direct unavailable; using dense direct: %s\n",error.what());
+        sparseDirectUnavailable=true;visibilityHistory.Invalidate(RtrVisibilityTrace::Fallback);
+    }
     void PrewarmDirectChannelMaximum(nvrhi::IDevice* device, donut::engine::ShaderFactory& factory,
-            nvrhi::IBindingLayout* bindless) {
+            nvrhi::IBindingLayout* bindless,bool authoritative) {
         if (!RtrSparseLighting::ChannelExecutorEnabled()) return;
         // Warm the single-group variants for scenes with and without analytic lights.
         // Prepare selects larger capacities when the published scene requires them.
+        if(SparseDirectEligible(authoritative,false)&&!sparseDirectUnavailable){
+            try{
+                PrepareSparseDirectPipeline(device,factory,bindless,0,true,false);
+                for(unsigned variant:{1u,3u})PrepareSparseDirectPipeline(device,factory,bindless,variant,false,true);
+                return;
+            }catch(const std::runtime_error& error){DenseVisibilityFallback(error);}
+        }
         for (unsigned variant : {1u, 3u})
             PrepareChannelMaximum(device, factory, bindless, variant, true, 0);
+        if(layout)apertureField.Prepare(device,factory,layout,bindless,0,0);
+    }
+
+    // PSO-only: empty-scene and explicit startup prewarm hit the very same
+    // cache entries as production. Neither owns history images or a CB.
+    nvrhi::ComputePipelineHandle PrepareSparseDirectPipeline(nvrhi::IDevice* device,donut::engine::ShaderFactory& factory,
+            nvrhi::IBindingLayout* bindless,unsigned variant,bool directional,bool channel){
+        auto& h=visibilityHistory;h.PrepareLayout(device);
+        auto& target=directional?sparseDirectional:(channel?sparseDirectChannel:sparseDirectSum)[variant];
+        if(!target){
+            const char* capacity=variant>=6?"2":variant>=4?"4":(variant&1)?"1":"32";
+            const bool analytic=variant>=4?!(variant&1):!(variant&2);
+            const std::vector<donut::engine::ShaderMacro> macros{{"RTR_LIGHT_GROUP_CAPACITY",capacity},
+                {"RTR_ANALYTIC_LIGHTS",analytic?"1":"0"},{"RTR_WORK_STATISTICS","0"},{"RTR_MAX_COMPOSITION",channel?"2":"0"}};
+            nvrhi::ComputePipelineDesc pso;pso.bindingLayouts={layout,bindless,h.layout};
+            pso.CS=factory.CreateShader(directional?"app/ProcessingPasses/RtrNativeSparseDirectionalLighting.hlsl"
+                :"app/ProcessingPasses/RtrNativeSparseDirectLighting.hlsl","main",directional?nullptr:&macros,nvrhi::ShaderType::Compute);
+            target=CreateLightingPipeline(device,pso,directional?"sparse-directional-direct":channel?"sparse-direct-channel-maximum":"sparse-direct-sum",variant);
+            if(!target)throw std::runtime_error("Sparse direct lighting pipeline unavailable");
+        }
+        return target;
     }
 
     void Prepare(nvrhi::IDevice* device,donut::engine::ShaderFactory& factory,nvrhi::IBindingLayout* bindlessLayout,
-            const RtrSparseLighting* sources,uint32_t analyticCount){
+            const RtrSparseLighting* sources,uint32_t analyticCount,bool authoritativeVisibility,bool hasGeometry){
         dielectricProbe.Poll();
         // Retirement must advance on stable and empty frames too. Polling only
         // from Retire keeps the final replaced buffers alive indefinitely once
@@ -714,18 +783,11 @@ public:
                 throw std::runtime_error("Could not allocate native-lighting common resources");
             layout=preparedLayout;
         }
-        if(diagnosticDecomposition&&RtrDiagnostics::level.load()==2&&!deepPipeline){
-            auto desc=*layout->getDesc();desc.bindings.push_back(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(5));
-            auto next=device->createBindingLayout(desc);auto shader=factory.CreateShader("app/ProcessingPasses/RtrNativeLightingDeep.hlsl","main",nullptr,nvrhi::ShaderType::Compute);
-            if(!shader||!next)throw std::runtime_error("DEEP receiver decomposition shader unavailable");
-            nvrhi::ComputePipelineDesc pso;pso.bindingLayouts={next,bindlessLayout};pso.CS=shader;
-            auto nextPipeline=CreateLightingPipeline(device,pso,"receiver-decomposition");if(!nextPipeline)throw std::runtime_error("DEEP receiver decomposition pipeline unavailable");deepLayout=next;deepPipeline=nextPipeline;
-        }
         const auto* integers=reinterpret_cast<const uint32_t*>(constants.words.data());
         const bool extentChanged=width!=integers[40]||height!=integers[41];
-        if(extentChanged||((mask^integers[42])&LegacySignalMask)){
+        if(extentChanged||((mask^integers[42])&(LegacySignalMask|ContourMask))){
             std::array<nvrhi::TextureHandle,DielectricSignal> next{};
-            for(unsigned i=0;i<next.size();i++)if((integers[42]&(1u<<i))!=0){
+            for(unsigned i=0;i<next.size();i++)if((integers[42]&((1u<<i)|(i==5?ContourMask:0)))!=0){
                 auto desc=nvrhi::TextureDesc().setWidth(integers[40]).setHeight(integers[41])
                     .setFormat(i==3?nvrhi::Format::RGBA32_UINT:i==2?nvrhi::Format::RGBA32_FLOAT:nvrhi::Format::RGBA16_FLOAT).setIsUAV(true)
                     .setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true);
@@ -755,24 +817,30 @@ public:
             dielectricRadiance=std::move(next);
         }
         if(extentChanged||((mask^integers[42])&RefinementMask)){
-            nvrhi::TextureHandle next;
+            nvrhi::TextureHandle next,detail;
             if(integers[42]&RefinementMask){
                 auto desc=dielectricRadiance->getDesc();desc.debugName="Sparse exact-pixel dielectric radiance";
                 next=device->createTexture(desc);
                 if(!next)throw std::runtime_error("Could not allocate dielectric refinement atlas");
+                desc.format=nvrhi::Format::R32_FLOAT;desc.debugName="Dielectric disocclusion classification";
+                detail=device->createTexture(desc);
+                if(!detail)throw std::runtime_error("Could not allocate dielectric disocclusion mask");
             }
+            if(dielectricDetailMask)Retire(device,{}, {dielectricDetailMask});
+            dielectricDetailMask=std::move(detail);
             if(dielectricRefinement)Retire(device,{}, {dielectricRefinement});
             dielectricRefinement=std::move(next);
         }
-        if(dielectricRefinement&&refinementCapacity<constants.opticalViewport[2]){
-            nvrhi::BufferDesc desc;desc.byteSize=(1+constants.opticalViewport[2])*sizeof(uint32_t);
+        const uint32_t refinementWords=4+constants.opticalViewport[2]+constants.opticalViewport[3]+2*((integers[40]*integers[41]+255)/256);
+        if(dielectricRefinement&&refinementCapacity<refinementWords){
+            nvrhi::BufferDesc desc;desc.byteSize=size_t(refinementWords)*sizeof(uint32_t);
             desc.canHaveUAVs=true;desc.canHaveRawViews=true;
             desc.initialState=nvrhi::ResourceStates::UnorderedAccess;desc.keepInitialState=true;
             desc.debugName="Dielectric refinement job queue";
             auto next=device->createBuffer(desc);
             if(!next)throw std::runtime_error("Could not allocate dielectric refinement jobs");
             if(dielectricRefinementJobs)Retire(device,{dielectricRefinementJobs});
-            dielectricRefinementJobs=std::move(next);refinementCapacity=constants.opticalViewport[2];
+            dielectricRefinementJobs=std::move(next);refinementCapacity=refinementWords;
         }
         if(dielectricRefinement&&!dielectricRefinementDispatch){
             nvrhi::BufferDesc desc;desc.byteSize=sizeof(nvrhi::DispatchIndirectArguments);
@@ -792,19 +860,30 @@ public:
         }
         if(indirect&&mediumTraversalCount&&(!directionalFlux.triangles.Empty()||constants.words[47]>0||constants.words[55]>0))
             directionalFlux.Prepare(device,factory,layout,bindlessLayout);
-        if(dielectricRadiance&&!dielectricPipeline){
+        singleOpticalChannelGroup=dielectricRadiance&&analyticCount<=1&&sources&&sources->SingleGroup()
+            &&(sources->records.empty()||sources->ChannelExecutor());
+        auto createOpticalPipeline=[&](nvrhi::IBindingLayout* passLayout,const char* pass,const char* name,bool trace,bool specialize){
+            nvrhi::ComputePipelineDesc pso;pso.bindingLayouts={passLayout};
+            if(trace)pso.bindingLayouts.push_back(bindlessLayout);
+            std::vector<donut::engine::ShaderMacro> macros{{"RTR_DIELECTRIC_PASS",pass}};
+            if(specialize)macros.push_back({"RTR_OPTICAL_SINGLE_CHANNEL_GROUP","1"});
+            pso.CS=factory.CreateShader("app/ProcessingPasses/RtrNativeDielectric.hlsl","main",&macros,nvrhi::ShaderType::Compute);
+            auto pipeline=CreateLightingPipeline(device,pso,name,specialize?1:0);
+            if(!pipeline)throw std::runtime_error(std::string("Could not prepare ")+name);
+            return pipeline;
+        };
+        if(dielectricRadiance&&!dielectricLayout){
             auto desc=*layout->getDesc();
             desc.bindings.push_back(nvrhi::BindingLayoutItem::Texture_UAV(DielectricUav));
+            desc.bindings.push_back(nvrhi::BindingLayoutItem::Texture_UAV(20));
             desc.bindings.push_back(nvrhi::BindingLayoutItem::Texture_SRV(DielectricSkySrv));
             auto nextLayout=device->createBindingLayout(desc);
             if(!nextLayout)throw std::runtime_error("Could not prepare dielectric radiance bindings");
-            nvrhi::ComputePipelineDesc pso;pso.bindingLayouts={nextLayout,bindlessLayout};
-            std::vector<donut::engine::ShaderMacro> macros{{"RTR_DIELECTRIC_PASS","0"}};
-            pso.CS=factory.CreateShader("app/ProcessingPasses/RtrNativeDielectric.hlsl","main",&macros,nvrhi::ShaderType::Compute);
-            auto nextPipeline=CreateLightingPipeline(device,pso,"dielectric-radiance");
-            if(!nextPipeline)throw std::runtime_error("Could not prepare dielectric radiance pipeline");
-            dielectricLayout=nextLayout;dielectricPipeline=nextPipeline;
+            dielectricLayout=nextLayout;
         }
+        auto& coarsePipeline=dielectricPipelines[singleOpticalChannelGroup];
+        if(dielectricRadiance&&!coarsePipeline)
+            coarsePipeline=createOpticalPipeline(dielectricLayout,"0","dielectric-radiance",true,singleOpticalChannelGroup);
         if(dielectricRadiance&&!dielectricProbe.pipeline&&dielectricProbe.NeedsPipeline()){
             auto desc=*dielectricLayout->getDesc();
             desc.bindings.push_back(nvrhi::BindingLayoutItem::RawBuffer_UAV(RtrDielectricProbe::UavSlot));
@@ -817,49 +896,85 @@ public:
             if(!nextPipeline)throw std::runtime_error("Could not prepare dielectric probe pipeline");
             dielectricProbe.layout=nextLayout;dielectricProbe.pipeline=nextPipeline;
         }
-        if(dielectricRefinement&&!dielectricRefinePipeline){
+        if(dielectricRefinement&&!dielectricClassifyPipeline){
             nvrhi::BindingLayoutDesc classify;classify.visibility=nvrhi::ShaderType::Compute;
             classify.bindings={nvrhi::BindingLayoutItem::ConstantBuffer(0),nvrhi::BindingLayoutItem::Texture_SRV(CoarseDielectricSrv),
+                nvrhi::BindingLayoutItem::Texture_SRV(18),
                 nvrhi::BindingLayoutItem::Texture_UAV(RefinementUav),nvrhi::BindingLayoutItem::RawBuffer_UAV(RefinementJobsUav),
                 nvrhi::BindingLayoutItem::RawBuffer_UAV(RefinementDispatchUav)};
             auto classifyLayout=device->createBindingLayout(classify);
             auto refine=*dielectricLayout->getDesc();
             refine.bindings.erase(std::remove_if(refine.bindings.begin(),refine.bindings.end(),[](const auto& item){
-                return item.slot==DielectricUav&&item.type==nvrhi::ResourceType::Texture_UAV;
+                return (item.slot==DielectricUav||item.slot==20)&&item.type==nvrhi::ResourceType::Texture_UAV;
             }),refine.bindings.end());
             refine.bindings.push_back(nvrhi::BindingLayoutItem::Texture_UAV(RefinementUav));
             refine.bindings.push_back(nvrhi::BindingLayoutItem::RawBuffer_SRV(RefinementJobsSrv));
             auto refineLayout=device->createBindingLayout(refine);
             if(!classifyLayout||!refineLayout)throw std::runtime_error("Could not prepare dielectric refinement bindings");
-            auto create=[&](const char* pass,const char* name,bool trace){
-                nvrhi::ComputePipelineDesc pso;
-                if(trace)pso.bindingLayouts={refineLayout,bindlessLayout};
-                else pso.bindingLayouts={classifyLayout};
-                std::vector<donut::engine::ShaderMacro> macros{{"RTR_DIELECTRIC_PASS",pass}};
-                pso.CS=factory.CreateShader("app/ProcessingPasses/RtrNativeDielectric.hlsl","main",&macros,nvrhi::ShaderType::Compute);
-                auto pipeline=CreateLightingPipeline(device,pso,name);
-                if(!pipeline)throw std::runtime_error(std::string("Could not prepare ")+name);
-                return pipeline;
-            };
-            auto classifyPipeline=create("2","dielectric-classify",false);
-            auto refinePipeline=create("3","dielectric-refine",true);
+            auto classifyPipeline=createOpticalPipeline(classifyLayout,"2","dielectric-classify",false,false);
+            auto quotaPipeline=createOpticalPipeline(classifyLayout,"4","dielectric-quota",false,false);
+            auto allocationPipeline=createOpticalPipeline(classifyLayout,"5","dielectric-allocation",false,false);
             dielectricClassifyLayout=classifyLayout;dielectricRefineLayout=refineLayout;
-            dielectricClassifyPipeline=classifyPipeline;dielectricRefinePipeline=refinePipeline;
+            dielectricClassifyPipeline=classifyPipeline;
+            dielectricQuotaPipeline=quotaPipeline;dielectricAllocationPipeline=allocationPipeline;
         }
-        if(sunPenumbra&&!penumbraPipeline){
+        auto& exactPipeline=dielectricRefinePipelines[singleOpticalChannelGroup];
+        if(dielectricRefinement&&!exactPipeline)
+            exactPipeline=createOpticalPipeline(dielectricRefineLayout,"3","dielectric-refine",true,singleOpticalChannelGroup);
+        if(sunPenumbra&&!penumbraLayout){
             auto desc=*layout->getDesc();
             desc.bindings.pop_back(); // u13 is written by direct lighting and read as t14 here.
             desc.bindings.push_back(nvrhi::BindingLayoutItem::Texture_SRV(14));
             desc.bindings.push_back(nvrhi::BindingLayoutItem::Texture_UAV(14));
-            auto nextLayout=device->createBindingLayout(desc);
-            auto shader=factory.CreateShader("app/ProcessingPasses/RtrSunPenumbra.hlsl","main",nullptr,nvrhi::ShaderType::Compute);
-            if(!shader||!nextLayout)throw std::runtime_error("Directional shadow penumbra shader unavailable");
-            nvrhi::ComputePipelineDesc pso;pso.bindingLayouts={nextLayout,bindlessLayout};pso.CS=shader;
-            auto nextPipeline=CreateLightingPipeline(device,pso,"sun-penumbra");
-            if(!nextPipeline)throw std::runtime_error("Could not prepare directional shadow penumbra");
-            penumbraLayout=nextLayout;penumbraPipeline=nextPipeline;
+            desc.bindings.push_back(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(15));
+            penumbraLayout=device->createBindingLayout(desc);
+            if(!penumbraLayout)throw std::runtime_error("Directional shadow penumbra bindings unavailable");
+        }
+        if(sunPenumbra&&!penumbraPipeline){
+            nvrhi::ComputePipelineDesc pso;
+            pso.bindingLayouts={penumbraLayout,bindlessLayout};
+            pso.CS=factory.CreateShader("app/ProcessingPasses/RtrSunPenumbra.hlsl","main",nullptr,nvrhi::ShaderType::Compute);
+            if(!pso.CS)throw std::runtime_error("Directional shadow penumbra shader unavailable");
+            penumbraPipeline=CreateLightingPipeline(device,pso,"sun-penumbra",0);
+            if(!penumbraPipeline)throw std::runtime_error("Could not prepare directional shadow penumbra");
         }
         PrepareCompact(device,factory);
+        useApertureField=hasGeometry&&(mask&1u)&&(mask&ContourMask)&&sources&&sources->VisibleMax()
+            &&!workStatisticsEnabled;
+        if(apertureField.image&&(extentChanged||!useApertureField)){Retire(device,{}, {apertureField.image,apertureField.alternate,apertureField.receiverLighting});apertureField.image=nullptr;apertureField.alternate=nullptr;apertureField.receiverLighting=nullptr;}
+        if(useApertureField){
+            apertureField.Prepare(device,factory,layout,bindlessLayout,width,height);
+            if(!apertureContourPipeline){
+                nvrhi::ComputePipelineDesc p;p.bindingLayouts={penumbraLayout,bindlessLayout,apertureField.contourLayout};
+                p.CS=factory.CreateShader("app/ProcessingPasses/RtrApertureContour.hlsl","main",nullptr,nvrhi::ShaderType::Compute);
+                if(!p.CS)throw std::runtime_error("Missing local aperture contour shader");
+                apertureContourPipeline=CreateLightingPipeline(device,p,"aperture-contour",0);
+                if(!apertureContourPipeline)throw std::runtime_error("Could not prepare local aperture contours");
+            }
+        }
+        // words[71] is a numeric policy word, unlike the raw uint grid. Only
+        // the two direct-only binaries have space4. A plan without DirectGain,
+        // a standalone scene, or an instrumented/full pipeline stays dense.
+        const bool opted=SparseVisibilityOpted();
+        const bool sparseEligible=sources&&SparseDirectEligible(authoritativeVisibility,sources->VisibleMax());
+        selectedSparseDirect=nullptr;
+        if(!opted||extentChanged)sparseDirectUnavailable=false;
+        auto& history=visibilityHistory;
+        if(history.images[0]&&(!opted||extentChanged)){
+            Retire(device,{history.constants},{history.images[0],history.images[1]});
+            history.images={};history.constants=nullptr;
+            history.Invalidate((opted?0u:RtrVisibilityTrace::OptOut)|(extentChanged?RtrVisibilityTrace::Extent:0u));
+        }
+        if(sparseEligible&&!sparseDirectUnavailable){
+            const bool directional=UseDirectionalLightingPipeline(*sources,analyticCount);
+            const unsigned group=sources->SingleGroup()?1:sources->PairGroups()?6:sources->SmallGroups()?4:0;
+            const unsigned variant=directional?0:group+(analyticCount>1?0:group<4?2:1);
+            try{
+                auto prepared=PrepareSparseDirectPipeline(device,factory,bindlessLayout,variant,directional,sources->ChannelExecutor());
+                if(hasGeometry){history.PrepareImages(device,width,height);selectedSparseDirect=prepared;}
+                sourceHistoryActive=false;return;
+            }catch(const std::runtime_error& error){DenseVisibilityFallback(error);}
+        }
         if(!RunMainLighting())return;
         if(UseReceiverSignalsPipeline()){
             if(!receiverSignalsPipeline){
@@ -956,8 +1071,8 @@ public:
         reconstruction.Prepare(device,factory,layout,bindlessLayout,sourceHistoryLayout,width,height,groupVariant,maximum,allDynamic,channelMaximum);
     }
     float maximumGi()const{return constants.words[70];}
-    std::array<nvrhi::TextureHandle,DielectricSignal+2> Outputs()const{
-        return {compactEncoding?compactDirect:direct,compactEncoding?compactIndirect:(reconstruction.requested&&reconstruction.valid?reconstruction.result:indirect),geometry,identity,directionalSpecular,sunPenumbra,dielectricRadiance,dielectricRefinement};
+    std::array<nvrhi::TextureHandle,DielectricSignal+3> Outputs()const{
+        return {compactEncoding?compactDirect:direct,compactEncoding?compactIndirect:(reconstruction.requested&&reconstruction.valid?reconstruction.result:indirect),geometry,identity,directionalSpecular,(mask&32)?sunPenumbra:nvrhi::TextureHandle{},dielectricRadiance,dielectricRefinement,(mask&ContourMask)?sunPenumbra:nvrhi::TextureHandle{}};
     }
     void PrepareCompact(nvrhi::IDevice* device,donut::engine::ShaderFactory& factory){
         if(!compactEncoding||!(mask&3)){
@@ -1011,6 +1126,22 @@ public:
         specialRoleCount=specialInstances.size();
     }
     void PublishInstanceAttributes(const std::string& name,const InstanceAttributes& value){
+        const auto oldAttributes=instanceAttributes.find(name);
+        const InstanceAttributes defaults;
+        if(MaterialContourCaster(value)!=MaterialContourCaster(oldAttributes==instanceAttributes.end()?defaults:oldAttributes->second))
+            pendingContourCasters.insert(name);
+        if(CertifiedShadowCaster(value)!=(oldAttributes!=instanceAttributes.end()&&CertifiedShadowCaster(oldAttributes->second)))
+            traversalMaskChanges.insert(name);
+        if(visibilityHistory.previous||visibilityHistory.pending||apertureField.available||apertureField.pending){
+            const auto found=instanceAttributes.find(name);
+            const InstanceAttributes defaults;const auto& old=found==instanceAttributes.end()?defaults:found->second;
+            // GI-only and dielectric-boundary-only role changes affect neither
+            // primary nor directional/sky shadow traversal. Sidedness does.
+            constexpr uint32_t visibilityRoles=1u|2u|8u|16u;
+            if(((uint32_t(old.rolesVisibility.x)^uint32_t(value.rolesVisibility.x))&visibilityRoles)||(old.rolesVisibility.w!=0)!=(value.rolesVisibility.w!=0)
+                ||old.surfaceVisibility.x!=value.surfaceVisibility.x||old.surfaceVisibility.w!=value.surfaceVisibility.w)
+                {apertureField.Invalidate();visibilityHistory.Invalidate(RtrVisibilityTrace::Instance);}
+        }
         const uint32_t roles=uint32_t(value.rolesVisibility.x)&AllTraversalRoles;
         const uint32_t previousRoles=TraversalRoles(name);
         if(roles!=previousRoles){
@@ -1030,12 +1161,30 @@ public:
         const auto found=traversalRoles.find(name);
         return found==traversalRoles.end()?DefaultTraversalRoles:found->second;
     }
+    static bool CertifiedShadowCaster(const InstanceAttributes& a){
+        return (uint32_t(a.rolesVisibility.x)&18u)==18u&&a.surfaceVisibility.w==1&&a.surfaceVisibility.x==1&&a.rolesVisibility.w==0;
+    }
+    static bool MaterialContourCaster(const InstanceAttributes& a){
+        return (uint32_t(a.rolesVisibility.x)&2u)!=0&&!CertifiedShadowCaster(a);
+    }
+    // Auxiliary TLAS masks partition the existing shadow set, never replace
+    // its public traversal roles. Only double-sided, full-coverage rows can
+    // terminate a visibility ray without checking any material or triangle.
+    uint32_t DirectInstanceMask(const std::string& name)const{
+        const auto roles=TraversalRoles(name);if(!(roles&2u))return roles;
+        const auto a=instanceAttributes.find(name);
+        return roles|(a!=instanceAttributes.end()&&CertifiedShadowCaster(a->second)?64u:128u);
+    }
     void ClearTraversalMasks(){
+        apertureField.Invalidate();
+        visibilityHistory.Invalidate(RtrVisibilityTrace::ClearAttributes);
         for(const auto& [name,roles]:traversalRoles)traversalMaskChanges.insert(name);
+        for(const auto& [name,value]:instanceAttributes)if(CertifiedShadowCaster(value))traversalMaskChanges.insert(name);
         traversalRoles.clear();mediumTraversalCount=0;
         ResetDirectionalBounds();
     }
     void RetireInstance(const std::string& name){
+        contourCasters.Erase(name);pendingContourCasters.erase(name);
         if(!scrollingNormals.empty())scrollingNormals.erase(name);
         if(auto role=traversalRoles.find(name);role!=traversalRoles.end()){
             if(role->second&MediumTraversalRole){
@@ -1048,7 +1197,36 @@ public:
         instanceAttributes.erase(name);instanceSlots.erase(name);dirtyInstances.erase(name);specialInstances.erase(name);specialRoleCount=specialInstances.size();metadataDirty=true;
     }
     void ResetDirectionalBounds(){
+        contourCasters.Clear();pendingContourCasters.clear();contourSynchronized=false;
         directionalMedia.Clear();pendingMediumRoles.clear();directionalBoundsSynchronized=false;retainedSignals=false;
+    }
+    void SyncContourIndex(nvrhi::IDevice* device,nvrhi::ICommandList* command,const std::shared_ptr<donut::engine::Scene>& scene,
+            const RtrSceneRowChanges& changes,bool enabled){
+        const bool snapshot=enabled&&(!contourSynchronized||changes.RequiresSpatialSnapshot());
+        const auto& live=scene->GetSceneGraph()->GetMeshInstances();
+        const auto update=[&](const auto& instance){
+            const auto& name=instance->GetNode()->GetName();const auto row=instanceAttributes.find(name);
+            if(row!=instanceAttributes.end()&&!MaterialContourCaster(row->second)){contourCasters.Erase(name);return;}
+            const auto& local=instance->GetMesh()->objectSpaceBounds;
+            if(!rtr::optical::ValidDirectionalMediumBounds(local)){contourCasters.Erase(name);return;}
+            float pose[12];rtr::upstream::ManagedScene::CopyPublishedCurrentPose(instance,pose);
+            contourCasters.Set(name,rtr::optical::TransformDirectionalMediumBounds(local,pose,0));
+        };
+        if(snapshot){contourCasters.Clear();for(auto& instance:live)update(instance);}
+        else if(enabled){
+            for(auto& name:pendingContourCasters){auto slot=instanceSlots.find(name);
+                if(slot!=instanceSlots.end()&&slot->second<live.size())update(live[slot->second]);}
+            for(auto& instance:changes.boundsInstances)update(instance);
+        }else contourCasters.Clear();
+        pendingContourCasters.clear();contourSynchronized=enabled;
+        if(contourNodes&&contourUploadRevision==contourCasters.Revision()&&contourIndexActive==enabled)return;
+        auto nodes=contourIndex.Build(contourCasters.Rows());const size_t bytes=nodes.size_bytes();
+        if(!contourNodes||contourNodes->getDesc().byteSize<bytes){
+            auto next=Buffer(device,bytes,sizeof(nodes[0]),"Directional contour caster bounds");
+            if(contourNodes)Retire(device,{contourNodes});contourNodes=std::move(next);
+        }
+        command->writeBuffer(contourNodes,nodes.data(),bytes);contourUploadRevision=contourCasters.Revision();
+        contourIndexActive=enabled;retainedSignals=false;
     }
     void SyncDirectionalBounds(const std::shared_ptr<donut::engine::Scene>& scene,
             const RtrSceneRowChanges& changes,bool managed,float epsilon){
@@ -1400,6 +1578,7 @@ public:
             surfaceCandidateCount-=surfaceCoverage.at(slot);surfaceCandidateCount+=candidate;surfaceCoverage[slot]=candidate;
         }
         if(!surfaceDirty.empty()){
+            apertureField.Invalidate();
             RtrDiagnostics::Scope rowsScope(RtrDiagnostics::SceneMaterialRows,surfaceDirty.size(),surfaceDirty.size(),1,0,0,0,
                 RtrDiagnostics::Material|RtrDiagnostics::Attributes,surfaceDirty.size()*sizeof(rtr::upstream::SurfaceMaterialRow));
             UploadAttributeRuns(command,surfaceMaterials,surfaceRows,surfaceDirty);++metadataUploads;
@@ -1426,7 +1605,7 @@ public:
         }
         const bool runMain=RunMainLighting();
         if(runMain&&sourceHistoryClear){for(auto& texture:sourceHistory)command->clearTextureUInt(texture,nvrhi::AllSubresources,0);sourceHistoryClear=false;}
-        const bool seeded=runMain&&sourceHistoryActive&&!workStatisticsEnabled&&!(diagnosticDecomposition&&RtrDiagnostics::level.load()==2);
+        const bool seeded=runMain&&sourceHistoryActive&&!workStatisticsEnabled;
         auto* words=reinterpret_cast<uint32_t*>(constants.words.data());words[72]=uint32_t(applicationData.size());words[73]=uint32_t(publication);words[74]=uint32_t(publication>>32);
         const bool mappedSky=dielectricRadiance&&dielectricSky;
         words[75]=(workStatisticsEnabled?1:0)|((specialRoleCount||!alphaMeshes.empty())?2:0)|(instanceCandidates?4:0)|(seeded?8:0)|((maskedScalarCandidates||surfaceCandidateCount)?32:0)
@@ -1443,7 +1622,11 @@ public:
         const bool runDirectionalFlux=indirect&&mediumTraversalCount&&directionalFlux.Prepared()&&(constants.words[47]>0||constants.words[55]>0);
         if(runDirectionalFlux)SyncDirectionalBounds(scene,rows,managed,constants.words[58]);
         else directionalBoundsSynchronized=false;
-        const bool retain=retainSignalsAllowed&&!workStatisticsEnabled&&!diagnosticDecomposition
+        if(sunPenumbra)SyncContourIndex(device,command,scene,rows,managed&&(mask&ContourMask)&&
+            (constants.opticalViewport[0]+2)/3==width&&(constants.opticalViewport[1]+2)/3==height&&
+            (constants.words[47]>0||constants.words[55]>0)&&scene->GetSceneGraph()->GetSkinnedMeshInstances().empty());
+        else contourSynchronized=false;
+        const bool retain=retainSignalsAllowed&&!workStatisticsEnabled
             &&(!disableReuse||std::string(disableReuse)!="1");
         const bool probeFrame=dielectricRadiance&&dielectricProbe.Select(sequence,sceneRevision,width,height,constants.words.data(),timeNanos);
         const bool runFiniteFlux=indirect&&mediumTraversalCount&&directionalFlux.Prepared()&&!directionalFlux.triangles.Empty();
@@ -1451,7 +1634,7 @@ public:
             throw std::logic_error("Material-independent diffuse output requires reconstruction NONE");
         // RR rewrites its result every evaluation. In this case the finite
         // pass must composite again, without entering the RR history.
-        const bool reuse=!probeFrame&&!(runFiniteFlux&&reconstruction.requested)&&retain&&retainedSignals
+        const bool reuse=!selectedSparseDirect&&!probeFrame&&!(runFiniteFlux&&reconstruction.requested)&&retain&&retainedSignals
             &&(scrollingNormals.empty()||std::memcmp(words+76,retainedConstants.words.data()+76,2*sizeof(uint32_t))==0)
             &&retainedReconstruction==reconstruction.requested&&retainedInputGeneration==inputGeneration
             &&retainedAnalyticGeneration==analyticGeneration
@@ -1503,6 +1686,7 @@ public:
             penumbraBindings=bindings;
             penumbraBindings.bindings.push_back(nvrhi::BindingSetItem::Texture_SRV(14,sunEvidence));
             penumbraBindings.bindings.push_back(nvrhi::BindingSetItem::Texture_UAV(14,sunPenumbra));
+            penumbraBindings.bindings.push_back(nvrhi::BindingSetItem::StructuredBuffer_SRV(15,contourNodes));
         }
         bindings.bindings.push_back(nvrhi::BindingSetItem::Texture_UAV(13,sunEvidence?sunEvidence:dummyColor));
         nvrhi::BindingSetDesc fluxBindings;
@@ -1515,6 +1699,7 @@ public:
             if(dielectricRefinement){
                 nvrhi::BindingSetDesc classify;
                 classify.bindings={nvrhi::BindingSetItem::ConstantBuffer(0,constantBuffer),
+                    nvrhi::BindingSetItem::Texture_SRV(18,dielectricDetailMask),
                     nvrhi::BindingSetItem::Texture_SRV(CoarseDielectricSrv,dielectricRadiance),
                     nvrhi::BindingSetItem::Texture_UAV(RefinementUav,dielectricRefinement),
                     nvrhi::BindingSetItem::RawBuffer_UAV(RefinementJobsUav,dielectricRefinementJobs),
@@ -1527,6 +1712,7 @@ public:
                 refineBinding=dielectricRefineBindings.Get(device,refine,dielectricRefineLayout);
             }
             bindings.bindings.push_back(nvrhi::BindingSetItem::Texture_UAV(DielectricUav,dielectricRadiance));
+            bindings.bindings.push_back(nvrhi::BindingSetItem::Texture_UAV(20,dielectricDetailMask?dielectricDetailMask:dummyColor));
             bindings.bindings.push_back(nvrhi::BindingSetItem::Texture_SRV(DielectricSkySrv,mappedSky?dielectricSky.Get():fallbackSky));
             if(probeFrame){
                 auto* trace=dielectricProbe.Allocate(device);
@@ -1538,9 +1724,10 @@ public:
             }else dielectricBinding=dielectricDispatchBindings.Get(device,bindings,dielectricLayout);
             bindings.bindings.pop_back();
             bindings.bindings.pop_back();
+            bindings.bindings.pop_back();
         }
         auto dispatchDielectric=[&]{
-            nvrhi::ComputeState state;state.pipeline=probeFrame?dielectricProbe.pipeline:dielectricPipeline;
+            nvrhi::ComputeState state;state.pipeline=probeFrame?dielectricProbe.pipeline:dielectricPipelines[singleOpticalChannelGroup];
             state.bindings={dielectricBinding,scene->GetDescriptorTable()};
             {
                 RtrDiagnostics::Scope cpu(RtrDiagnostics::LightingDielectricRecord,1,0,2);
@@ -1553,18 +1740,33 @@ public:
             if(refineBinding){
                 RtrDiagnostics::Scope cpu(RtrDiagnostics::LightingRefinementRecord,1,0,2);
                 const auto refineScope=RtrGpuProfile::Begin(command,"DielectricRefinement",-1);
-                constexpr uint32_t emptyQueue=0;
-                constexpr nvrhi::DispatchIndirectArguments emptyDispatch{0,1,1};
-                command->writeBuffer(dielectricRefinementJobs,&emptyQueue,sizeof(emptyQueue));
-                command->writeBuffer(dielectricRefinementDispatch,&emptyDispatch,sizeof(emptyDispatch));
+                // Only issue child timestamps on frames that already own the parent query.
+                auto refinementStage=[&](const char* name){return refineScope.queue<0?RtrGpuProfile::Token{}:
+                    RtrGpuProfile::Begin(command,name,static_cast<int>(refineScope.serial));};
                 const uint32_t headers=(width*height+3)/4;
                 nvrhi::ComputeState classify;classify.pipeline=dielectricClassifyPipeline;classify.bindings={classifyBinding};
+                auto stage=refinementStage("DielectricClassify");
                 command->setComputeState(classify);
                 command->dispatch(std::min((headers+63)/64,1024u),(headers+65535)/65536);
-                state.pipeline=dielectricRefinePipeline;state.bindings={refineBinding,scene->GetDescriptorTable()};
+                RtrGpuProfile::End(command,stage);
+                // Descriptor tables stay bound across the three dispatches. Explicitly order
+                // writes to the tile counts and admission flags even when the backend caches bindings.
+                stage=refinementStage("DielectricQuota");
+                command->setBufferState(dielectricRefinementJobs,nvrhi::ResourceStates::UnorderedAccess);
+                classify.pipeline=dielectricQuotaPipeline;command->setComputeState(classify);command->dispatch(1,1,1);
+                RtrGpuProfile::End(command,stage);
+                stage=refinementStage("DielectricAllocation");
+                command->setBufferState(dielectricRefinementJobs,nvrhi::ResourceStates::UnorderedAccess);
+                command->setTextureState(dielectricRefinement,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
+                classify.pipeline=dielectricAllocationPipeline;command->setComputeState(classify);
+                command->dispatch(std::min((headers+63)/64,1024u),(headers+65535)/65536);
+                RtrGpuProfile::End(command,stage);
+                stage=refinementStage("DielectricTraceJobs");
+                state.pipeline=dielectricRefinePipelines[singleOpticalChannelGroup];state.bindings={refineBinding,scene->GetDescriptorTable()};
                 state.indirectParams=dielectricRefinementDispatch;
                 command->setComputeState(state);
                 command->dispatchIndirect(0);
+                RtrGpuProfile::End(command,stage);
                 RtrGpuProfile::End(command,refineScope);
             }
         };
@@ -1578,45 +1780,22 @@ public:
             cpuPhase.reset();
             dispatchDielectric();rememberSignals();++executedFrames;return;
         }
-        const bool deep=diagnosticDecomposition&&RtrDiagnostics::level.load()==2;
         if(reconstruction.requested)reconstruction.Bind(command,bindings,constants.words.data(),sequence);
-        if(deep){
-            // HLSL structured layout: 32 scalar words in RtrReceiver plus valid.
-            const size_t bytes=size_t(width)*height*132;
-            if(!deepReceivers||deepReceivers->getDesc().byteSize<bytes){
-                nvrhi::BufferDesc desc;desc.byteSize=bytes;desc.structStride=132;desc.canHaveUAVs=true;
-                desc.initialState=nvrhi::ResourceStates::UnorderedAccess;desc.keepInitialState=true;desc.debugName="DEEP receiver storage";
-                auto next=device->createBuffer(desc);if(!next)throw std::runtime_error("Could not allocate DEEP receiver storage");
-                Retire(device,{deepReceivers});deepReceivers=next;
-            }
-            bindings.bindings.push_back(nvrhi::BindingSetItem::StructuredBuffer_UAV(5,deepReceivers));
-        }else if(deepReceivers){Retire(device,{deepReceivers});deepReceivers=nullptr;}
-        auto binding=dispatchBindings.Get(device,bindings,reconstruction.requested?reconstruction.layout:deep?deepLayout:layout);
+        auto binding=dispatchBindings.Get(device,bindings,reconstruction.requested?reconstruction.layout:layout);
         cpuPhase.reset();
         cpuPhase.emplace(RtrDiagnostics::LightingMainRecord,1,0,2);
         if(workStatisticsEnabled)command->clearBufferUInt(work,0);
         nvrhi::ComputeState state;state.pipeline=pipeline;state.bindings={binding,scene->GetDescriptorTable()};
-        const auto dispatchScope=RtrGpuProfile::Begin(command,deep?"DiagnosticDecomposedLighting":"NativeLightingDispatch",-1);
-        if(deep){
-            state.pipeline=deepPipeline;const uint32_t flags=words[75];
-            for(uint32_t phase=1;phase<=3;phase++){
-                if((phase==2&&!(mask&1))||(phase==3&&!(mask&2)))continue;
-                // Each phase keeps a distinct GPU address. Reusing the same CB
-                // within this command list allowed in-flight phases to observe
-                // later phase flags on the D3D12 runtime.
-                auto& parameters=deepConstants[phase-1];
-                if(!parameters){nvrhi::BufferDesc desc;desc.byteSize=sizeof(Constants);desc.isConstantBuffer=true;
-                    desc.initialState=nvrhi::ResourceStates::ConstantBuffer;desc.keepInitialState=true;desc.debugName="DEEP phase parameters";
-                    parameters=device->createBuffer(desc);if(!parameters)throw std::runtime_error("Could not allocate DEEP phase parameters");}
-                words[75]=flags|(phase<<8);command->writeBuffer(parameters,&constants,sizeof(constants));
-                bindings.bindings[0]=nvrhi::BindingSetItem::ConstantBuffer(0,parameters);
-                auto phaseBinding=phaseBindings[phase-1].Get(device,bindings,deepLayout);
-                if(!phaseBinding)throw std::runtime_error("Could not bind DEEP phase parameters");
-                state.bindings={phaseBinding,scene->GetDescriptorTable()};
-                const char* name=phase==1?"DiagnosticReceiverTrace":phase==2?"DiagnosticDirectIncludingSourcesAndShadows":"DiagnosticGiIncludingSourcesAndShadows";
-                const auto scope=RtrGpuProfile::Begin(command,name,-1);command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);RtrGpuProfile::End(command,scope);
-            }
-            words[75]=flags;
+        const char* dispatchName="NativeLightingDispatch";
+        if(selectedSparseDirect){
+            auto& h=visibilityHistory;const auto cb=h.Record(constants.words.data(),words[75],sequence);
+            command->writeBuffer(h.constants,&cb,sizeof(cb));
+            state.pipeline=selectedSparseDirect;state.bindings.push_back(h.bindings[h.readIndex].value);
+            dispatchName=cb.historyAvailable?"SparseDirectHistoryReadable":"SparseDirectHistoryCold";
+        }
+        const auto dispatchScope=RtrGpuProfile::Begin(command,dispatchName,-1,0,selectedSparseDirect?visibilityHistory.generation:0);
+        if(selectedSparseDirect){
+            command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
         }else if(UseReceiverSignalsPipeline()){
             state.pipeline=receiverSignalsPipeline;command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
         }else if(UseDirectionalLightingPipeline(sources,lightCount)){
@@ -1650,7 +1829,9 @@ public:
                 state.pipeline=directOnly?directChannelPipelines[variant]
                     :(reconstruction.requested?reconstruction.channelMaxPipelines:channelMaxPipelines)[(workStatisticsEnabled?8:0)+variant];
             }
-            command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);}
+            if(useApertureField)apertureField.Record(command,state,width,height,constants.words.data(),{0,apertureMaterialRevision,sources.work[1],0,publication,
+                (uint64_t(words[58])<<32)|words[71],uint64_t(words[75]&~16u),inputGeneration});
+            else{command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);}}
         RtrGpuProfile::End(command,dispatchScope);
         cpuPhase.reset();
         bool finestFluxGuideReady=false;
@@ -1664,6 +1845,10 @@ public:
             const auto scope=RtrGpuProfile::Begin(command,"DirectionalEdgePenumbra",-1);
             auto edgeBindings=penumbraDispatchBindings.Get(device,penumbraBindings,penumbraLayout);
             nvrhi::ComputeState edge;edge.pipeline=penumbraPipeline;edge.bindings={edgeBindings,scene->GetDescriptorTable()};
+            if(useApertureField&&apertureField.pending){
+                edge.pipeline=apertureContourPipeline;
+                edge.bindings.push_back(apertureField.contourBindings[apertureField.read].value);
+            }
             command->setComputeState(edge);command->dispatch((width+7)/8,(height+7)/8);
             RtrGpuProfile::End(command,scope);
         }

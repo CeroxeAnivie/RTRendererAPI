@@ -45,9 +45,7 @@ inline std::string ReadPrecompiledText(const std::filesystem::path& path) {
     std::erase(text,'\r');
     return text;
 }
-inline void InstallPrecompiledShaders(const std::filesystem::path& bin) {
-    RequirePrecompiledProcess();
-    const auto root=bin/"PrecompiledShaders";
+inline void VerifyDevelopmentShaderSources(const std::filesystem::path& bin,const std::filesystem::path& root) {
     std::istringstream sources(ReadPrecompiledText(root/"sources.tsv"));
     std::string sourceLine;
     if(!std::getline(sources,sourceLine)||sourceLine!="rtr-precompiled-sources-v1")
@@ -65,6 +63,11 @@ inline void InstallPrecompiledShaders(const std::filesystem::path& bin) {
         ++sourceCount;
     }
     if(!sourceCount)throw std::runtime_error("Empty precompiled source identity catalogue");
+}
+inline void InstallPrecompiledShaders(const std::filesystem::path& bin) {
+    RequirePrecompiledProcess();
+    const auto root=bin/"PrecompiledShaders";
+    if(!std::filesystem::is_regular_file(root/"player-v1")) VerifyDevelopmentShaderSources(bin,root);
     std::istringstream input(ReadPrecompiledText(root/"index.tsv"));
     std::string line;
     if(!std::getline(input,line)||line!="rtr-precompiled-runtime-v1")

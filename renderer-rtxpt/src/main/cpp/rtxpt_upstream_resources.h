@@ -1,6 +1,7 @@
 #pragma once
 #include "rtxpt_authored_texture_pool.h"
 #include "rtxpt_frame_batch.h"
+#include "rtxpt_visibility_bounds.h"
 
 #include <algorithm>
 #include <array>
@@ -934,6 +935,18 @@ private:
 class Resources final {
 public:
     struct Changes {
+        struct MeshVisibilityEdit {
+            std::string mesh,previousMesh;
+            const char* kind;
+            uint32_t channels;
+            bool retainedRows;
+            RtrVisibilityBox nextLocal;
+            std::unordered_map<std::string,std::optional<RtrVisibilityBox>> oldUsers;
+        };
+        std::vector<MeshVisibilityEdit> visibilityEdits;
+        struct PoseEdit {std::string name;std::weak_ptr<AuthoredMeshInstance> owner;RtrVisibilityBox local;std::optional<RtrVisibilityBox> before;};
+        std::vector<PoseEdit> poseEdits;
+        bool coverageOnlyPixels=false;
         bool topology = false;
         bool materials = false;
         bool transforms = false;
@@ -951,6 +964,7 @@ public:
         bool existingMaterialsChanged = false;
         bool materialDomainsChanged = false;
         bool coverageChanged = false;
+        bool visibilityGeometry = false,visibilityMaterial = false,visibilityTexture = false;
         bool requiresCoverageRebuild = false;
         std::unordered_set<std::string> materialPolicyChanges;
         std::unordered_set<std::string> materialOpacityChanges;
@@ -961,6 +975,22 @@ public:
         std::vector<std::string> surfaceGeometries;
         std::vector<ReceiverGeometry> receivers;
     };
+
+    template<class Visit> void VisitVisibilityUsers(const Changes::MeshVisibilityEdit& edit,Visit&& visit)const{
+        const auto users=m_meshNodes.find(edit.mesh);
+        const bool live=users!=m_meshNodes.end();
+        for(const auto& [name,box]:edit.oldUsers)if(!live||!users->second.contains(name))
+            visit(name,true,box,false,std::shared_ptr<AuthoredMeshInstance>{});
+        if(live)for(const auto& name:users->second){
+            const auto old=edit.oldUsers.find(name),end=edit.oldUsers.end();
+            const auto node=m_nodes.find(name);
+            auto owner=node!=m_nodes.end()&&node->second.mesh==edit.mesh
+                ?std::dynamic_pointer_cast<AuthoredMeshInstance>(node->second.node->GetLeaf()):nullptr;
+            visit(name,old!=end,old!=end?old->second:std::nullopt,true,owner);
+        }
+        if(edit.oldUsers.empty()&&(!live||users->second.empty()))
+            visit(std::string("<none>"),false,std::nullopt,false,std::shared_ptr<AuthoredMeshInstance>{});
+    }
 
     void SetTextureResources(nvrhi::IDevice* device,
         std::shared_ptr<donut::engine::DescriptorTableManager> descriptors) {
@@ -1071,6 +1101,20 @@ public:
         const auto separator=geometry.rfind(':');if(separator==std::string::npos)return {};
         auto found=m_meshes.find(geometry.substr(0,separator));
         return found==m_meshes.end()?MeshSurfaceSlots{}:MeshSurfaces(*found->second);
+    }
+    // Vertex RGB modulates shadow rays only for transmissive materials. A
+    // combined mesh can select a different authored material per primitive.
+    bool GeometryTransmits(const std::string& geometry)const{
+        const auto sep=geometry.rfind(':');if(sep==std::string::npos)return true;
+        const auto found=m_meshes.find(geometry.substr(0,sep));if(found==m_meshes.end())return true;
+        const auto& mesh=*found->second;
+        if(auto* authored=dynamic_cast<const AuthoredMeshInfo*>(&mesh);authored&&!authored->surfaceMaterials.empty()){
+            for(const auto& name:authored->surfaceMaterials)if(m_materials.at(name).material->transmissionFactor>0)return true;
+            return false;
+        }
+        size_t index=0;auto end=geometry.data()+geometry.size();auto parsed=std::from_chars(geometry.data()+sep+1,end,index);
+        return parsed.ec!=std::errc()||parsed.ptr!=end||index>=mesh.geometries.size()
+            ||mesh.geometries[index]->material->transmissionFactor>0;
     }
     void SurfaceUpdates(const ManagedScene& scene,std::vector<SurfaceMaterialRow>& rows,std::vector<uint32_t>& dirty){
         rows.resize(m_surfaceNames.size());dirty.clear();
@@ -1280,7 +1324,8 @@ public:
     Changes Apply(const void* bytes, size_t size, donut::engine::Scene& scene,
         const std::function<nvrhi::ICommandList*()>& acquireCommands, uint32_t frameIndex,
         const std::function<void(bool)>& beforeStructural = {},bool deferTopologyRefresh=false,
-        const std::function<void(const MeshInfoEx&)>& beforeDormantMesh={},const MeshInputBlocks* transferred=nullptr) {
+        const std::function<void(const MeshInfoEx&)>& beforeDormantMesh={},const MeshInputBlocks* transferred=nullptr,
+        bool trackVisibility=false,bool captureVisibilityBounds=false,bool textureIndependentEvidence=false,bool capturePoseBounds=false) {
         if (!bytes || !size || !acquireCommands)
             throw std::invalid_argument("A resource packet and command-list provider are required");
         auto graph = scene.GetSceneGraph();
@@ -1303,15 +1348,23 @@ public:
                 if(old==m_nodes.end()||old->second.mesh!=input.mesh)return false;
                 input.resident=&old->second;return true;
             });
+        auto stagePose=[&](Instance& instance,const NodeInput& input,Changes& changes){
+            if(!StagePose(instance,input))return;
+            changes.transforms=true;if(!capturePoseBounds)return;
+            auto owner=std::dynamic_pointer_cast<AuthoredMeshInstance>(instance.node->GetLeaf());
+            const auto& b=m_meshes.at(instance.mesh)->objectSpaceBounds;
+            RtrVisibilityBox local{{b.m_mins.x,b.m_mins.y,b.m_mins.z},{b.m_maxs.x,b.m_maxs.y,b.m_maxs.z}};
+            changes.poseEdits.push_back({input.name,owner,local,owner&&owner->publishedPoseValid?local.World(owner->publishedPose.data()):std::nullopt});
+        };
         if(posesOnly){
-            bool transformsChanged=false;
+            Changes changes;
             for(auto& input:packet.nodes){
-                transformsChanged|=StagePose(*input.resident,input);
+                stagePose(*input.resident,input,changes);
             }
             m_graph=graph;
             if(packet.nodes.empty())++m_poseWork[2];
             else {++m_poseWork[0];m_poseWork[1]+=packet.nodes.size();}
-            Changes changes;changes.transforms=transformsChanged;return changes;
+            return changes;
         }
         const PacketUsers usersAfterEdit(packet);
         ValidateReferences(packet,usersAfterEdit);
@@ -1344,6 +1397,7 @@ public:
         for(const auto& [name,entry]:packet.materials) {
             const auto previous=m_materials.find(name);
             const bool isNew=previous==m_materials.end();
+            if(trackVisibility&&!isNew&&!SameShadowMaterial(previous->second,entry))changes.visibilityMaterial=true;
             const bool domainChanged=!isNew&&previous->second.material->domain!=entry.material->domain;
             requiresMaterialLifecycle|=!m_externalTextureSampling&&(isNew?referencedNewMaterials.contains(name):domainChanged);
             if(domainChanged)domainChangedMaterials.insert(name);
@@ -1381,6 +1435,29 @@ public:
                     return domainChangedMaterials.contains(geometry->material->name);
                 });
             const auto edit=ClassifyMeshEdit(residentName,*mesh,allowDeformation);
+            // Position/index/UV changes affect intersections or cutout tests.
+            // Shading normals and tangents don't change the geometric ray offset.
+            changes.visibilityGeometry|=(edit.channels&(1u|8u|16u))!=0;
+            if(captureVisibilityBounds&&((edit.channels&(1u|8u|16u))||edit.kind==MeshEdit::Reshape||edit.kind==MeshEdit::Deformation)){
+                // Snapshot before container reuse, pose staging, or in-place BLAS
+                // edits. Decode's objectSpaceBounds encloses the actual validated
+                // positions (or the referenced subset for expanded flat geometry).
+                const auto local=[](const Mesh& m){const auto& b=m.objectSpaceBounds;
+                    return RtrVisibilityBox{{b.m_mins.x,b.m_mins.y,b.m_mins.z},{b.m_maxs.x,b.m_maxs.y,b.m_maxs.z}};};
+                const char* kind=edit.kind==MeshEdit::Reshape?"reshape":edit.kind==MeshEdit::Deformation?"deform":edit.kind==MeshEdit::Attributes?"attributes":"replace";
+                auto& delta=changes.visibilityEdits.emplace_back(Changes::MeshVisibilityEdit{name,residentName,kind,edit.channels,
+                    reuse==reusedMeshes.end()&&edit.kind!=MeshEdit::Replace,local(*mesh),{}});
+                const auto oldMesh=m_meshes.find(residentName);
+                if(auto users=m_meshNodes.find(residentName);users!=m_meshNodes.end())for(const auto& id:users->second){
+                    const auto node=m_nodes.find(id);std::optional<RtrVisibilityBox> world;
+                    if(oldMesh!=m_meshes.end()&&node!=m_nodes.end()&&node->second.mesh==residentName){
+                        auto instance=std::dynamic_pointer_cast<AuthoredMeshInstance>(node->second.node->GetLeaf());
+                        if(instance&&instance->GetMesh()==oldMesh->second&&instance->publishedPoseValid)
+                            world=local(*oldMesh->second).World(instance->publishedPose.data());
+                    }
+                    delta.oldUsers.emplace(id,world);
+                }
+            }
             if(edit.kind==MeshEdit::Attributes){
                 attributeMeshes.insert(name);
                 meshDirtyChannels.emplace(name,edit.channels);
@@ -1403,6 +1480,21 @@ public:
         changes.textures = !packet.removeTextures.empty();
         for(const auto& [id,texture]:packet.textures) {
             const auto old=m_textures.find(id);
+            if(trackVisibility&&!changes.visibilityTexture&&old!=m_textures.end()
+                &&!(textureIndependentEvidence&&old->second.SameLayout(texture))
+                &&(!old->second.SameLayout(texture)||!texture.unchangedPixels)){
+                // Normal/ORM/emission animations and identical republications
+                // do not evict static shadow evidence. Coverage mipmaps use RGB
+                // as well as alpha, and transmitted shadow rays use base RGB.
+                if(auto users=m_textureMaterials.find(id);users!=m_textureMaterials.end())for(const auto& name:users->second){
+                    const auto& material=m_materials.at(name);if(material.textures[0]!=id)continue;
+                    const auto domain=material.material->domain;
+                    if(!old->second.SameLayout(texture)||material.material->transmissionFactor>0
+                        ||domain==donut::engine::MaterialDomain::AlphaTested||TextureAlphaChanged(old->second,texture)){
+                        changes.visibilityTexture=true;break;
+                    }
+                }
+            }
             changes.textures |= old==m_textures.end()||!old->second.SameLayout(texture)
                 ||!texture.unchangedPixels;
             if(old!=m_textures.end()&&(old->second.u!=texture.u||old->second.v!=texture.v||old->second.filter!=texture.filter))
@@ -1411,6 +1503,18 @@ public:
         }
         changes.materials = !packet.materials.empty()||!packet.removeMaterials.empty();
         changes.coverageChanged = !packet.coverage.empty();
+        // A coverage notice names a material, not necessarily a pixel-only
+        // edit. Verify its unchanged base binding and sampler/layout, including
+        // mixed geometry+texture packets. The direct pass has no baked OMM.
+        if(changes.coverageChanged&&textureIndependentEvidence&&m_externalTextureSampling){
+            changes.coverageOnlyPixels=std::all_of(packet.coverage.begin(),packet.coverage.end(),[&](const auto& name){
+                auto old=m_materials.find(name);if(old==m_materials.end())return false;
+                auto next=packet.materials.find(name);
+                if(next!=packet.materials.end()&&!SameShadowMaterial(old->second,next->second))return false;
+                const auto id=old->second.textures[0];auto before=m_textures.find(id),after=packet.textures.find(id);
+                return before!=m_textures.end()&&after!=packet.textures.end()&&before->second.SameLayout(after->second);
+            });
+        }
         // The independent pass evaluates opacity itself without OMMs, so pixel/
         // sampler coverage changes do not change its BLAS geometry flags. Native
         // beauty retains the original conservative coverage rebuild lifecycle.
@@ -1605,12 +1709,13 @@ public:
                     if(reshapedMeshes.contains(name))changes.reshapedMeshes.push_back(m_meshes.at(name));
                     else changes.deformedMeshes.push_back(m_meshes.at(name));
                     // BLAS and channel updates above are independent of the scene graph.
-                    // Only a change to the mesh envelope affects its users' world bounds.
-                    if(auto users=m_meshNodes.find(name);boundsChanged&&users!=m_meshNodes.end())
+                    // Interior casters can move with an unchanged outer envelope.
+                    if(auto users=m_meshNodes.find(name);users!=m_meshNodes.end())
                         for(const auto& instance:users->second){
                             const auto& node=m_nodes.at(instance).node;
                             auto& managed=static_cast<ManagedScene&>(scene);
                             managed.RecordMeshBoundsInput(node);
+                            if(!boundsChanged)continue;
                             managed.MarkInstanceInput(node);
                             node->SetTransform(nullptr,nullptr,nullptr);
                         }
@@ -1687,7 +1792,7 @@ public:
             if(created)
                 SetPose(old->second,input.pose);
             else
-                changes.transforms|=StagePose(old->second,input);
+                stagePose(old->second,input,changes);
         }}
         // Definitions outlive their graph users. Versioned packets retire them
         // explicitly; legacy packets preserve their former implicit lifetime.
@@ -1967,6 +2072,26 @@ private:
             if(previous.material->name!=next.material->name||previous.type!=next.type)return false;
         }
         return true;
+    }
+    static bool TextureAlphaChanged(const Texture& old,const Texture& next){
+        if(next.unchangedPixels)return false;
+        // The caller has already checked layout; patches retain a full image
+        // but only the declared rectangle can contain different texels.
+        size_t offset=0,start=0,stride=next.width,width=next.pixels.size()/4,rows=1;
+        if(next.rectangle){
+            for(uint32_t mip=0;mip<next.patchMip;++mip)offset+=size_t(std::max(1u,next.width>>mip))*std::max(1u,next.height>>mip);
+            stride=std::max(1u,next.width>>next.patchMip);start=offset+next.patchY*stride+next.patchX;
+            width=next.patchWidth;rows=next.patchHeight;
+        }
+        for(size_t y=0;y<rows;++y)for(size_t x=0;x<width;++x){size_t i=4*(start+y*stride+x)+3;
+            if(old.pixels[i]!=next.pixels[i])return true;}
+        return false;
+    }
+    static bool SameShadowMaterial(const MaterialEntry& a,const MaterialEntry& b){
+        const auto& x=*a.material;const auto& y=*b.material;
+        return x.domain==y.domain&&x.doubleSided==y.doubleSided&&x.opacity==y.opacity&&x.alphaCutoff==y.alphaCutoff
+            &&a.alphaTestSource==b.alphaTestSource&&a.textures[0]==b.textures[0]&&x.transmissionFactor==y.transmissionFactor
+            &&(x.transmissionFactor==0||(a.ior==b.ior&&std::memcmp(&x.baseOrDiffuseColor,&y.baseOrDiffuseColor,sizeof(x.baseOrDiffuseColor))==0));
     }
     static bool SameMaterial(const MaterialEntry& a,const MaterialEntry& b){
         const auto& x=*a.material;const auto& y=*b.material;

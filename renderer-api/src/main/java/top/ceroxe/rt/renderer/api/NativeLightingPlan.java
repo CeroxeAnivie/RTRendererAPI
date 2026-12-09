@@ -10,13 +10,21 @@ public record NativeLightingPlan(int width,int height,Set<Signal> signals,int gi
         DIRECT_GAIN, INDIRECT_DIFFUSE, NORMAL_DISTANCE, RECEIVER_IDENTITY,
         /** Scene-linear directional highlights and optional wet-surface sky sheen; alpha is receiver opacity. RGBA16_FLOAT. */
         DIRECTIONAL_SPECULAR,
-        /** Dominant directional light: R=-1 blocked/+1 visible/0 unclassified; G=half-width in grid texels, zero without reliable evidence.
+        /** Dominant directional light: R=-1 blocked/+1 visible/0 unclassified. In grid texels, G=positive fitted half-width,
+         * or -(1+halfWidth) for a projected finite opaque edge (including a zero-width hard shadow). Zero denotes no edge.
          * BA is the unit screen-space normal toward light times (signed grid distance + 4*R). RGBA16_FLOAT. */
         SUN_SHADOW_PENUMBRA,
         /** RGBA32_FLOAT: scene-linear radiance in RGB, first dielectric hit distance along the camera ray in A (world units; zero means invalid). */
         DIELECTRIC_RADIANCE,
         /** Sparse exact-pixel supplement to DIELECTRIC_RADIANCE; see {@link LightingFrameLease}. */
-        DIELECTRIC_REFINEMENT
+        DIELECTRIC_REFINEMENT,
+        /** Same directional evidence as SUN_SHADOW_PENUMBRA. Where no directional edge wins, a certified
+         * local-light edge uses floor(-G)=8+pair, BA=litNormal*(3+signedDistance) in grid pixels.
+         * Twice the fractional part of -G is the certified source half-width in grid pixels (zero for a point).
+         * pair = (darkX+1)+3*(darkY+1)+9*step, dark relative to the texel, step = +X,-X,+Y,-Y (0..3).
+         * The two samples straddle this finite projected segment on the same receiver. For R &gt;= 2 read
+         * the display footprint described by {@link LightingFrameLease} instead of interpreting the edge fields. */
+        DIRECT_SHADOW_CONTOURS
     }
     public enum DirectAlphaMode {
         /** Alpha is receiver opacity, zero for a missing receiver. */
@@ -30,7 +38,12 @@ public record NativeLightingPlan(int width,int height,Set<Signal> signals,int gi
          * original alpha in A. G and B must both be one for integrated coverage.
          * Ordinary color mip chains must not opt into this contract.
          */
-        RECONSTRUCTION_COVERAGE_V1
+        RECONSTRUCTION_COVERAGE_V1,
+        /** Same reconstruction alpha. On managed direct-only passes, allows short-lived
+         * binary sun, moon and diffuse-sky visibility evidence on static surfaces explicitly
+         * published with FULL_OPAQUE_COVERAGE. Other receivers and unsupported plans
+         * are evaluated normally; local lights and material response are never retained. */
+        RECONSTRUCTION_COVERAGE_WITH_SPARSE_VISIBILITY
     }
     /** Compact response extends the upper range to 255: neutral is code 128,
      * low codes are 128*gain and high codes are 128+127*log(gain)/log(255).
@@ -86,6 +99,8 @@ public record NativeLightingPlan(int width,int height,Set<Signal> signals,int gi
             throw new IllegalArgumentException("Dielectric refinement supplements DIELECTRIC_RADIANCE");
         if(signals.contains(Signal.DIRECTIONAL_SPECULAR)&&!signals.contains(Signal.DIRECT_GAIN))
             throw new IllegalArgumentException("Directional specular reuses the visibility queries of DIRECT_GAIN");
+        if(signals.contains(Signal.DIRECT_SHADOW_CONTOURS)&&(!signals.contains(Signal.DIRECT_GAIN)||signals.contains(Signal.SUN_SHADOW_PENUMBRA)))
+            throw new IllegalArgumentException("DIRECT_SHADOW_CONTOURS requires DIRECT_GAIN and replaces SUN_SHADOW_PENUMBRA");
         if(signals.contains(Signal.SUN_SHADOW_PENUMBRA)&&!signals.contains(Signal.DIRECT_GAIN))
             throw new IllegalArgumentException("Directional penumbra reuses the visibility queries of DIRECT_GAIN");
         if(skyOcclusion!=null&&!signals.contains(Signal.DIRECT_GAIN))

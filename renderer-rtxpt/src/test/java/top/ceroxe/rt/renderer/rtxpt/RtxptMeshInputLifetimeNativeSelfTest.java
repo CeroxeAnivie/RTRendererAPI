@@ -296,7 +296,7 @@ public final class RtxptMeshInputLifetimeNativeSelfTest {
     private static void render(Renderer renderer,RtxptAccess access,NativeLightingControl lighting,long sequence,long... receivers) {
         var attributes=new ArrayList<NativeLightingPublication.Instance>();
         for(long id:receivers)attributes.add(NativeLightingPublication.Instance.receiver(id));
-        lighting.publishLightingAttributes(new NativeLightingPublication(sequence,attributes,List.of(),null,null));
+        lighting.publishLightingAttributes(new NativeLightingPublication(sequence,attributes,List.of(),null,null, null));
         var receipt=renderer.submit(RenderFrameRequest.builder(sequence,SIZE,SIZE,CAMERA).minimumSceneRevision(sequence).build());
         access.awaitIdle();
         require(receipt.frameSequence()==sequence&&receipt.scheduledSceneRevision()==sequence,"Input lifetime frame receipt changed");

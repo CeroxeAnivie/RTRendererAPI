@@ -173,7 +173,7 @@ public final class RtxptMaterialMutationNativeSelfTest {
         for(int index=1;index<lookup.length;index+=2)lookup[index]=1;
         lighting.publishLightingAttributes(new NativeLightingPublication(generation,
                 List.of(new NativeLightingPublication.Instance(11,1,1,0,0,0,0,1),
-                        NativeLightingPublication.Instance.shadowOnly(22),NativeLightingPublication.Instance.shadowOnly(33)),List.of(),lookup,null));
+                        NativeLightingPublication.Instance.shadowOnly(22),NativeLightingPublication.Instance.shadowOnly(33)),List.of(),lookup,null, null));
     }
     private static void checkFrame(NativeLightingControl lighting,long sequence) {
         try(var lease=lighting.acquireLightingFrame().orElseThrow()) {

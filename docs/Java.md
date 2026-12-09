@@ -6,7 +6,7 @@
 
 依赖 renderer-rtxpt，它会带入同版本 renderer-api；纯契约模块不再反向拉 provider。旧四模块依赖、openForScene 双后端路由、旧 Vulkan presenter 和 RtxptComposedRenderer 已移除。
 
-原版 RTXPT 通过 EXE 目录找 shader 与资产，因此先按[运行时与 JVM 宿主](runtime-distribution.md)从 rtrenderer_jvm_host.exe 启动 Java 应用。不要把宿主 EXE 当作普通 java.exe 追加 -cp/main 参数；Java 配置经 RTR_JVM_* 环境字段传入，真实 argv 留给上游。
+Maven player runtime 可由应用自己的 `java.exe` 启动；API 会在原生会话期间把已校验的运行时目录交给 RTXPT 资源定位入口。仓库内的原生场景示例使用单独准备的开发运行时和 `rtrenderer_jvm_host.exe`，启动契约见[运行时与 JVM 宿主](runtime-distribution.md)。
 
 ## 提供输入，交给上游执行
 

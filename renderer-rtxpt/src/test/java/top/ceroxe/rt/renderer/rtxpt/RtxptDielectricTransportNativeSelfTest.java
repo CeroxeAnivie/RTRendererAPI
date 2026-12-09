@@ -338,7 +338,7 @@ public final class RtxptDielectricTransportNativeSelfTest {
             var skyScene = sky.build();
             require(renderer.apply(skyScene).acceptedSceneRevision() == 6, "Sky scene not accepted");
             lighting.publishLightingAttributes(new NativeLightingPublication(6,
-                    List.of(BridgeFixture.volumeRole(SLAB, BridgeFixture.BOUNDARY_ROLE)), List.of(), null, null));
+                    List.of(BridgeFixture.volumeRole(SLAB, BridgeFixture.BOUNDARY_ROLE)), List.of(), null, null, null));
             fixture.submit(6, 6, List.of(SLAB), EnvironmentState.builder().skyRadiance(.12f, .37f, .81f).build());
             fixture.checkLease(6, Set.of(signal));
             fixture.expectDistance("colored-sky", .5);
@@ -381,11 +381,11 @@ public final class RtxptDielectricTransportNativeSelfTest {
                     .upsert(slabMesh()).upsert(slab(SLAB, 1, 1, ABSORPTION_IOR, Rgb.ZERO, 2)).build();
             require(renderer.apply(scene).acceptedSceneRevision() == 1, "Environment scene not accepted");
             lighting.publishLightingAttributes(new NativeLightingPublication(1,
-                    List.of(BridgeFixture.volumeRole(SLAB, 0)), List.of(), null, null));
+                    List.of(BridgeFixture.volumeRole(SLAB, 0)), List.of(), null, null, null));
             fixture.submit(1, 1, List.of(), mapped);
             fixture.expectDistance("mapped-dry", 0);
             lighting.publishLightingAttributes(new NativeLightingPublication(2,
-                    List.of(BridgeFixture.volumeRole(SLAB, BridgeFixture.BOUNDARY_ROLE)), List.of(), null, null));
+                    List.of(BridgeFixture.volumeRole(SLAB, BridgeFixture.BOUNDARY_ROLE)), List.of(), null, null, null));
             fixture.submit(2, 1, List.of(SLAB), mapped);
             fixture.checkLease(2, Set.of(signal));
             fixture.expectDistance("mapped-green", .5 * Math.sqrt(2));
@@ -455,7 +455,7 @@ public final class RtxptDielectricTransportNativeSelfTest {
                 require(renderer.apply(scene).acceptedSceneRevision() == revision, "Exterior scene revision");
                 var roles = BridgeFixture.targetRoles(false);
                 roles.add(BridgeFixture.volumeRole(SLAB, BridgeFixture.BOUNDARY_ROLE));
-                control.publishLightingAttributes(new NativeLightingPublication(revision, roles, List.of(), null, null));
+                control.publishLightingAttributes(new NativeLightingPublication(revision, roles, List.of(), null, null, null));
                 var media = inside ? List.of(SLAB) : List.<Long>of();
                 fixture.submit(sequence, revision, media, EnvironmentState.neutral());
                 fixture.checkLease(sequence, Set.of(signal));
@@ -519,7 +519,7 @@ public final class RtxptDielectricTransportNativeSelfTest {
                 List<Long> cameraMedia, EnvironmentState environment) throws Exception {
             long revision = transaction.revision();
             require(renderer.apply(transaction).acceptedSceneRevision() == revision, "Wrong accepted revision: " + name);
-            lighting.publishLightingAttributes(new NativeLightingPublication(revision, List.copyOf(attributes), List.of(), null, null));
+            lighting.publishLightingAttributes(new NativeLightingPublication(revision, List.copyOf(attributes), List.of(), null, null, null));
             submit(revision, revision, cameraMedia, environment);
             checkLease(revision, Set.of(NativeLightingPlan.Signal.DIELECTRIC_RADIANCE));
             return read(name, BRIDGE_RADIANCE);

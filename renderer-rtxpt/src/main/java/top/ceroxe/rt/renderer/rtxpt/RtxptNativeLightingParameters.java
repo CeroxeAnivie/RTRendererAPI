@@ -18,7 +18,8 @@ final class RtxptNativeLightingParameters {
         if(separateAlbedo)values[98]=1;
         if(camera.hasExactProjection()) {
             var exact=camera.exactProjection();
-            if(plan.signals().contains(NativeLightingPlan.Signal.DIELECTRIC_REFINEMENT)){
+            if(plan.signals().contains(NativeLightingPlan.Signal.DIELECTRIC_REFINEMENT)
+                    ||plan.signals().contains(NativeLightingPlan.Signal.DIRECT_SHADOW_CONTOURS)){
                 values[96]=exact.viewportWidth();values[97]=exact.viewportHeight();
             }
             if(!exact.hasPerspectiveProjection())
@@ -54,10 +55,14 @@ final class RtxptNativeLightingParameters {
         values[64]=style.moonRed();values[65]=style.moonGreen();values[66]=style.moonBlue();values[67]=style.additionMode().ordinal();
         if(plan.moon()!=null){values[64]=plan.moon().red();values[65]=plan.moon().green();values[66]=plan.moon().blue();}
         values[68]=style.minimumGain();values[69]=style.maximumGain();values[70]=style.maximumGi();
-        values[71]=(plan.opaqueFastPath()?0:1)|(plan.directAlphaMode()==NativeLightingPlan.DirectAlphaMode.RECONSTRUCTION_COVERAGE_V1?2:0);
+        values[71]=(plan.opaqueFastPath()?0:1)|switch(plan.directAlphaMode()){
+            case OPACITY -> 0;
+            case RECONSTRUCTION_COVERAGE_V1 -> 2;
+            case RECONSTRUCTION_COVERAGE_WITH_SPARSE_VISIBILITY -> 2|4;
+        };
         values[80]=fog.sphericalStart();values[81]=fog.sphericalEnd();
         values[82]=fog.cylindricalStart();values[83]=fog.cylindricalEnd();values[84]=fog.opacity();
-        values[85]=plan.signals().contains(NativeLightingPlan.Signal.SUN_SHADOW_PENUMBRA)?(float)Math.tan(plan.sunAngularRadius()):0;
+        values[85]=(plan.signals().contains(NativeLightingPlan.Signal.SUN_SHADOW_PENUMBRA)||plan.signals().contains(NativeLightingPlan.Signal.DIRECT_SHADOW_CONTOURS))?(float)Math.tan(plan.sunAngularRadius()):0;
         if(plan.surfaceWetness()>0&&plan.signals().contains(NativeLightingPlan.Signal.DIRECTIONAL_SPECULAR)){
             values[86]=plan.surfaceWetness();
             // The sky is the incident radiance. Ambient intensity controls a separate diffuse term.

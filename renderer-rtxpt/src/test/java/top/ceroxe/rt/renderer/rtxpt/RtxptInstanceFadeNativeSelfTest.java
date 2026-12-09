@@ -21,7 +21,7 @@ public final class RtxptInstanceFadeNativeSelfTest {
             lighting.nativeLightingPlan(plan);
             lighting.lightingReconstruction(NativeLightingReconstruction.NONE);
             lighting.publishLightingAttributes(new NativeLightingPublication(1,
-                    List.of(new NativeLightingPublication.Instance(1,23,.7f,0,0,0,1,1)),List.of(),null,null));
+                    List.of(new NativeLightingPublication.Instance(1,23,.7f,0,0,0,1,1)),List.of(),null,null, null));
             var field=RtxptRenderer.class.getDeclaredField("handle");field.setAccessible(true);long handle=field.getLong(renderer);
             var camera=CameraState.lookAt(0,0,3,0,0,0).build();
             double[] identity=null;long sequence=0;

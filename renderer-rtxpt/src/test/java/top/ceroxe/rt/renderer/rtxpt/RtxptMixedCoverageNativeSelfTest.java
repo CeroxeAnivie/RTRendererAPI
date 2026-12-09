@@ -25,7 +25,7 @@ public final class RtxptMixedCoverageNativeSelfTest {
                             .baseColorTextureId(7).doubleSided(true).build())
                     .upsert(mesh(0)).upsert(SceneInstance.builder(1, 1).build()).build());
             lighting.publishLightingAttributes(new NativeLightingPublication(1,
-                    List.of(NativeLightingPublication.Instance.receiver(1)), List.of(), null, null));
+                    List.of(NativeLightingPublication.Instance.receiver(1)), List.of(), null, null, null));
             var camera = CameraState.lookAt(0, 0, 3, 0, 0, 0).build();
             var handleField=RtxptRenderer.class.getDeclaredField("handle");
             handleField.setAccessible(true);

@@ -126,18 +126,18 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
         ready();Objects.requireNonNull(frame);
         if(handle!=0&&nativeLightingPlan!=null&&!RtxptNative.nativeLightingCanPublish(handle))
             return new FrameSubmissionDeferred(SubmissionDeferralReason.FRAME_RING_FULL,"Return lighting leases before submitting another frame");
-        return new FrameSubmitted(submit(frame,true,null));
+        return new FrameSubmitted(submit(frame,true,null,ConsumerScheduling.INDEPENDENT));
     }
-    @Override public FrameSubmissionAttempt trySubmitLighting(RenderFrameRequest frame,java.util.function.Consumer<LightingFrameLease> output){
-        nativeLightingPlan();Objects.requireNonNull(frame);Objects.requireNonNull(output);
+    @Override public FrameSubmissionAttempt trySubmitLighting(RenderFrameRequest frame,ConsumerScheduling scheduling,java.util.function.Consumer<LightingFrameLease> output){
+        nativeLightingPlan();Objects.requireNonNull(frame);Objects.requireNonNull(output);Objects.requireNonNull(scheduling);
         if(handle!=0&&!RtxptNative.nativeLightingCanPublish(handle))
             return new FrameSubmissionDeferred(SubmissionDeferralReason.FRAME_RING_FULL,"Return lighting leases before submitting another frame");
-        return new FrameSubmitted(submit(frame,true,output));
+        return new FrameSubmitted(submit(frame,true,output,scheduling));
     }
     @Override public FrameSubmissionResult submit(RenderFrameRequest frame){
-        return submit(frame,false,null);
+        return submit(frame,false,null,ConsumerScheduling.INDEPENDENT);
     }
-    private FrameSubmissionResult submit(RenderFrameRequest frame,boolean admitted,java.util.function.Consumer<LightingFrameLease> output){
+    private FrameSubmissionResult submit(RenderFrameRequest frame,boolean admitted,java.util.function.Consumer<LightingFrameLease> output,ConsumerScheduling scheduling){
         ready();Objects.requireNonNull(frame);long begin=recorder.clock();
         RtxptInputContract.validateFrame(frame,nativeLightingPlan!=null);
         if(frame.sequence()<=submitted||frame.minimumSceneRevision()>revision)throw new IllegalArgumentException("Frame sequence or resident revision mismatch");
@@ -170,9 +170,10 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
         // Offer before queuing any changes for this frame. A rejected reservation can then be retried.
         if(output!=null&&!first&&!extentChanged&&!reset&&lightingReconstruction==NativeLightingReconstruction.NONE){
             var plan=nativeLightingPlan;
-            var packet=RtxptNative.reserveLightingOutput(handle,frame.sequence(),revision,lightingAttributeGeneration,
+            var packet=RtxptNative.reserveLightingPacket(handle,frame.sequence(),revision,lightingAttributeGeneration,
                     frame.clock().timeNanos(),frame.clock().deltaNanos(),plan.width(),plan.height(),plan.signalMask(),
-                    plan.encoding().ordinal(),plan.style().maximumGi(),plan.diffuseOutput()==NativeLightingPlan.DiffuseOutput.MATERIAL_INDEPENDENT);
+                    plan.encoding().ordinal(),plan.style().maximumGi(),plan.diffuseOutput()==NativeLightingPlan.DiffuseOutput.MATERIAL_INDEPENDENT,
+                    scheduling==ConsumerScheduling.ORDERED);
             if(packet.length!=0){
                 try{RtxptLightingFrameLease.fromNative(handle,packet).offerTo(output);}
                 catch(RuntimeException|Error failure){

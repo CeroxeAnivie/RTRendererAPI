@@ -131,6 +131,16 @@ foreach($contract in $contracts){
 }
 if($RequireGenerated){
     $manifests=@(Get-ChildItem -LiteralPath (Join-Path $build 'rtrenderer-patches') -Filter '*manifest.json' -File -Recurse)
+    & python (Join-Path $PSScriptRoot 'PackagedShaderVariants.py') $sdk $build --verify
+    if($LASTEXITCODE -ne 0){throw 'Packaged shader integration differs from the pinned source variants.'}
+    $shaderVariants=@{
+        'DirectoryModifiedMonitor.cpp'='d1b40096e02d94a93b1d113e9cf6b3fa061d2f383cf2eae587e69d3c42b69695'
+        'ShaderCompilerUtils.cpp'='0fd414f3e9b65c2a8d3cc30db2fd92ec43d30a73a47849fb66e6e52de9d02f4c'
+    }
+    foreach($name in $shaderVariants.Keys){
+        $variant=Join-Path $build ('rtrenderer-patches/player-shaders/'+$name)
+        if((Get-FileHash -LiteralPath $variant -Algorithm SHA256).Hash -ne $shaderVariants[$name]){throw "Unauthorized player shader variant: $name"}
+    }
     if($manifests.Count -ne ($contracts.Count+1)){throw 'Unexpected generated upstream integration variant manifests.'}
     $pipelineDirectory=Join-Path $build 'rtrenderer-patches/pipeline-cache'
     $pipelineManifest=Get-Content -LiteralPath (Join-Path $pipelineDirectory 'manifest.json') -Raw -Encoding UTF8|ConvertFrom-Json
@@ -166,4 +176,4 @@ if($RequireGenerated){
     Assert-SamePath $pipelineManifest.files.adapterHeader (Join-Path $repo 'renderer-rtxpt/src/main/cpp/rtxpt_d3d12_pipeline_cache.h')
     Assert-SamePath $pipelineManifest.files.uploadMaintenance (Join-Path $repo 'renderer-rtxpt/src/main/cpp/rtxpt_d3d12_upload_maintenance.inl')
 }
-[pscustomobject]@{AuthorizedExceptions=4;AuthorizedVariants=$results.Count+1;SourceContractsVerified=$true;GeneratedVariantsVerified=[bool]$RequireGenerated;Variants=$results.ToArray();NetworkGuarantee='Disabled sessions bypass Streamline initialization and native entry imports; enabled sessions can retain mandatory Streamline updates.'}
+[pscustomobject]@{AuthorizedExceptions=5;AuthorizedVariants=$results.Count+3;SourceContractsVerified=$true;GeneratedVariantsVerified=[bool]$RequireGenerated;Variants=$results.ToArray();PlayerShaderVariants=$shaderVariants;NetworkGuarantee='Disabled sessions bypass Streamline initialization and native entry imports; enabled sessions can retain mandatory Streamline updates.'}

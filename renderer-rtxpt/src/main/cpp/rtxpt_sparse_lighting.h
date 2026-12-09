@@ -59,6 +59,8 @@ public:
             ||(r.identity[0]!=0&&r.identity[0]!=1)||r.identity[3]<0||r.identity[3]>27||r.identity[3]!=float(uint32_t(r.identity[3])))throw std::invalid_argument("Invalid sparse source record");
         const auto flags=uint32_t(r.identity[3]),visibility=(flags>>2)&3u;const bool radius=(flags&16u)!=0;
         if(visibility>2||(radius&&(visibility!=2||r.cone[0]<0)))throw std::invalid_argument("Invalid independent visibility radius");
+        if(radius && !(r.cone[1]>=-1 && r.cone[1]<=1) && !(r.cone[1]<=-2 && -2-r.cone[1]<=r.cone[0]))
+            throw std::invalid_argument("Emitting radius must fit inside its visibility support");
         if(!radius&&(r.cone[0]<r.cone[1]||r.cone[0]>1||r.cone[1]<-1))throw std::invalid_argument("Invalid sparse source cone");
         if(visibility&&shape==2)throw std::invalid_argument("Center support visibility applies to POINT or BOX");
         if(visibility==2&&!radius&&(r.extent[0]!=r.extent[1]||r.extent[0]!=r.extent[2]))throw std::invalid_argument("Sphere visibility requires equal half extents or an explicit radius");

@@ -7,7 +7,11 @@
 按[源码工具说明](../../tools/README.md)准备 Windows 工具链，再从仓库根目录执行：
 
 ```powershell
-.\gradlew.bat :renderer-rtxpt:buildPrecompiledRuntime :renderer-rtxpt:rtxptReleaseValidationClasspath --no-daemon --no-parallel --max-workers=1
+$pwsh = (Get-Command pwsh -ErrorAction Stop).Source
+.\tools\Invoke-BoundedBuild.ps1 `
+  -FilePath $pwsh `
+  -ArgumentList @('-NoProfile', '-Command', '& .\gradlew.bat :renderer-rtxpt:buildPrecompiledRuntime :renderer-rtxpt:rtxptReleaseValidationClasspath --no-daemon --no-parallel --max-workers=1') `
+  -MemoryLimitGB 10
 .\tools\Invoke-NativeSceneDemo.ps1 -Scene mixed -Transport official
 ```
 

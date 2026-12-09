@@ -36,7 +36,7 @@ public final class RtxptRetainedVisibilityNativeSelfTest {
                     roles.add(new NativeLightingPublication.Instance(i,hide?0:23,hide?0:1,0,1,1,0,0));
                 }
                 var monitor=sequence==1?null:access.nativeDiagnosticMonitor();if(monitor!=null)monitor.poll();
-                lighting.publishLightingAttributes(new NativeLightingPublication(sequence,roles,List.of(),null,null));
+                lighting.publishLightingAttributes(new NativeLightingPublication(sequence,roles,List.of(),null,null, null));
                 renderer.submit(RenderFrameRequest.builder(sequence,64,64,camera).minimumSceneRevision(revision).build());access.awaitIdle();
                 try(var lease=lighting.acquireLightingFrame().orElseThrow()){
                     require(lease.frame().sequence()==sequence&&lease.frame().attributeGeneration()==sequence,"Stale role output");

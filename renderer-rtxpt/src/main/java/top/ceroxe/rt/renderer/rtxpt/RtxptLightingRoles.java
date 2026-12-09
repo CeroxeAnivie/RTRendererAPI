@@ -35,7 +35,9 @@ final class RtxptLightingRoles {
         packed[offset+7]=vertexBaseline?0:(packedLight>>>16)/240f;
     }
     static void pack(float[] packed,int offset,NativeLightingPublication.Instance value,int mask,boolean shadow) {
-        packed[offset]=restrict(value.roles(),mask,shadow);packed[offset+1]=value.visibility();packed[offset+2]=value.fog();
+        int coverageFlag=NativeLightingPublication.Instance.FULL_OPAQUE_COVERAGE;
+        packed[offset]=restrict(value.roles() & ~coverageFlag,mask,shadow);packed[offset+1]=value.visibility();packed[offset+2]=value.fog();
+        packed[offset+23]=(value.roles() & coverageFlag)!=0?1:0;
         packed[offset+4]=value.localScale();packed[offset+5]=value.skyScale();
         packed[offset+6]=value.localBias();packed[offset+7]=value.skyBias();
         packed[offset+21]=value.normalScrollU();packed[offset+22]=value.normalScrollV();

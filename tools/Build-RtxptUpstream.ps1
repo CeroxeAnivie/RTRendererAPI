@@ -33,7 +33,7 @@ function Resolve-RtxptCMake([string]$Override,[string]$Repository){
         $candidates=@([IO.Path]::GetFullPath($Override,$Repository))
     }else{
         $candidates=@(
-            Join-Path $Repository 'build/native-build-tools/cmake-4.1.2-windows-x86_64/bin/cmake.exe'
+            Join-Path $Repository 'build/native-build-tools/cmake-4.5.1-windows-x86_64/bin/cmake.exe'
             Get-Command cmake.exe -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object Source
             foreach($hive in 'HKCU:','HKLM:'){
                 $app=Get-Item -LiteralPath "$hive\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\cmake.exe" -ErrorAction SilentlyContinue
@@ -114,6 +114,8 @@ $cachePath=Join-Path $build 'CMakeCache.txt'
 $configurationReceiptPath=Join-Path $build 'rtrenderer-configuration.json'
 $configurationInputs=@($PSCommandPath,
     (Join-Path $PSScriptRoot 'RtxptBridgeProject.cmake'),
+    (Join-Path $PSScriptRoot 'RtxptPackagedShaders.cmake'),
+    (Join-Path $PSScriptRoot 'PackagedShaderVariants.py'),
     (Join-Path $PSScriptRoot 'RtxptProgressPatch.cmake'),
     (Join-Path $PSScriptRoot 'RtxptOfflinePatch.cmake'),
     (Join-Path $PSScriptRoot 'RtxptPipelineCachePatch.cmake'),

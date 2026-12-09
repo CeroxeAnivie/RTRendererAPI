@@ -109,7 +109,7 @@ public final class RtxptOpticalTriangleEmitterNativeSelfTest {
                     new NativeLightingPublication.Instance(GLASS,
                             NativeLightingPublication.Instance.DIELECTRIC_BOUNDARY, 1, 0, 0, 0, 0, 0)));
             if (blocked) roles.add(NativeLightingPublication.Instance.receiver(BLOCKER));
-            lighting.publishLightingAttributes(new NativeLightingPublication(revision, roles, List.of(), null, null));
+            lighting.publishLightingAttributes(new NativeLightingPublication(revision, roles, List.of(), null, null, null));
         }
 
         Capture capture(String name, List<OpticalTriangleEmitter> emitters) throws Exception {

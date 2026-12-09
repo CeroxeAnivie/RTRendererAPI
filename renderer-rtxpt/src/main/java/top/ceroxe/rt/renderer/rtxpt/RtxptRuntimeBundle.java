@@ -107,17 +107,22 @@ final class RtxptRuntimeBundle {
     }
 
     static void verifyBin(Path bin) throws IOException {
-        for (var file : new String[]{"rtrenderer_rtxpt.dll", "rtrenderer_jvm_host.exe",
+        boolean player = Files.isRegularFile(bin.resolve("PrecompiledShaders/player-v1"));
+        for (var file : new String[]{"rtrenderer_rtxpt.dll",
                 "sl.interposer.dll", "NRD.dll", "omm-lib.dll", "D3D12/D3D12Core.dll",
-                "PrecompiledShaders/index.tsv", "PrecompiledShaders/globals.txt", "PrecompiledShaders/sources.tsv",
+                "PrecompiledShaders/index.tsv", "PrecompiledShaders/globals.txt"})
+            if (!Files.isRegularFile(bin.resolve(file))) throw new IOException("Missing RTXPT runtime file: " + file);
+        if (!player) for (var file : new String[]{"rtrenderer_jvm_host.exe", "PrecompiledShaders/sources.tsv",
                 "ShaderDynamic/Tools/d3d12/x64/dxc.exe",
                 "ShaderDynamic/Source/Rtxpt/PathTracer/PathTracer.hlsli"})
             if (!Files.isRegularFile(bin.resolve(file))) throw new IOException("Missing RTXPT runtime file: " + file);
-        for (var dir : new String[]{"ShaderPrecompiled/Rtxpt", "ShaderDynamic/Source/External"})
+        for (var dir : player ? new String[]{"ShaderPrecompiled/Rtxpt", "PrecompiledShaders/blobs"}
+                : new String[]{"ShaderPrecompiled/Rtxpt", "ShaderDynamic/Source/External"})
             if (!Files.isDirectory(bin.resolve(dir))) throw new IOException("Missing RTXPT shader directory: " + dir);
-        for (var shader : new String[]{"RtrNativeLighting", "RtrNativeDirectLighting", "RtrNativeLightingReconstruct",
+        for (var shader : new String[]{"RtrNativeLighting", "RtrNativeDirectLighting", "RtrApertureLighting", "RtrNativeLightingReconstruct",
+                "RtrNativeSparseDirectLighting", "RtrNativeSparseDirectionalLighting",
                 "RtrNativeDynamicLighting", "RtrNativeDynamicLightingReconstruct",
-                "RtrNativeLightingDeep", "RtrNativeLightingEncode", "RtrNativeLightingResolve", "RtrNativeDielectric",
+                "RtrNativeLightingEncode", "RtrNativeLightingResolve", "RtrNativeDielectric",
                 "RtrNativeGiReduce", "RtrNativeGiUpsample"}) {
             var file = bin.resolve("AdapterShaders/app/ProcessingPasses/" + shader + ".bin");
             if (!Files.isRegularFile(file) || Files.size(file) == 0)

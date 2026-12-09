@@ -12,6 +12,32 @@ import java.util.List;
  * neutral gain or zero indirect. NORMAL_DISTANCE uses RGBA32_FLOAT, with world
  * normal in xyz and ray distance in w. Identity is only valid when its w is 1.
  * Interpret INDIRECT_DIFFUSE using the packet's {@link Frame#diffuseOutput()}.
+ * DIRECT_SHADOW_CONTOURS can carry actual direct gains at display pixel centers on a matching
+ * receiver. Point-read the containing cell; never filter packed channels or use them across a
+ * depth discontinuity. This layout applies for grid = ceil(exact viewport / 3), top-down Y.
+ * For each axis, cell=floor((pixel+0.5)*grid/viewport), first=ceil(cell*viewport/grid-0.5).
+ * Index i=3*(pixelY-firstY)+(pixelX-firstX). For R in [2,512), reinterpret the RGBA channels
+ * as four half-float bit patterns and subtract (0x4000,0x400,0x400,0x400) respectively.
+ * The low nine bits of words 0 and 1 are disjoint pixel masks. Neither bit set selects the
+ * cell's DIRECT_GAIN. For mask j=0 or 1, RGB666 is (word[j+2]*16 + (word[j]&gt;&gt;9)), red
+ * in the least significant bits; divide each component by 63. For R in [512,8192), subtract
+ * (0x6000,0x400,0x400,0x400) instead, concatenate the least significant 12,14,14,14 bits
+ * of the four words in little-endian order, and read the six bits at offset 6*i as one
+ * neutral gain divided by 63. For R in [8192,32768) subtract (0x7000,0x400,0x400,0x400), then
+ * concatenate the low 11,14,14,14 bits in that order. The first 17 bits hold a signed RGB
+ * axis as 6,6,5 unsigned components divided by (31,31,15) minus one. The remaining
+ * 36 bits hold nine nibbles. Add the axis times (nibble[i]-7)/7 to the cell's DIRECT_GAIN,
+ * clamping the result to nonnegative values. For R &gt;= 32768, subtract
+ * (0x7800,0x400,0x400,0x400). Let the four words be A,B,C,D. Number the 3x3 taps in
+ * row-major order, with 4 at the centre. The second receiver tap is A[0:3], skipping 4.
+ * If bit 13 of D is set, bit i of B[5:14] selects the second plane, otherwise the centre.
+ * Validate raster depth on that plane. The three rows are A[3:10]+128*B[0:5], C[0:12],
+ * and D[0:12]; nibble 15 leaves the regular reconstruction intact, other nibbles give a
+ * neutral gain divided by 14. Otherwise bit i of B[1:10] selects its plane rather than the centre plane; validate raster depth
+ * against that chosen plane. Gain endpoints are taps A[3:7] and A[7:10]+8*B[0:1].
+ * Append B[10:14], C[0:14], D[0:9] from least to most significant: the three bits
+ * at offset 3*i divided by seven interpolate their DIRECT_GAIN. Bit ranges here are
+ * half-open. These payloads replace direct gain only, not indirect or specular light.
  * DIELECTRIC_RADIANCE is RGBA32_FLOAT regardless of the frame encoding. Its
  * Positive alpha is the first dielectric interface's camera-ray distance in
  * world units; RGB is then scene-linear radiance. Negative alpha encodes the
@@ -21,14 +47,23 @@ import java.util.List;
  * DIELECTRIC_REFINEMENT, when published, is a row-major RGBA32_FLOAT atlas at the
  * packet extent, keyed by the submitted exact projection's viewport pixels. The
  * first ceil(gridWidth*gridHeight/4) texels store one numeric pointer per grid
- * cell in RGBA order. Zero means no refinement; otherwise subtract one to get
+ * cell in RGBA order. Zero means no refinement; for a positive pointer subtract one to get
  * the payload index. For each axis, the grid cell containing viewport pixel p
  * is floor((p+0.5)*grid/viewport), and its first pixel is
  * ceil(cell*viewport/grid-0.5). Each payload has ceil(viewportWidth/gridWidth)
  * by ceil(viewportHeight/gridHeight) texels, in row-major order, starting after
  * the pointer table. Valid pixels carry the same RGBA as DIELECTRIC_RADIANCE;
  * skip padding outside the cell. Zero alpha is unresolved. Use the coarse
- * signal when no usable refined sample matches the receiver. The adapter may
+ * signal when no usable refined sample matches the receiver. A negative pointer
+ * counts backwards from the end: a compact disocclusion tile is at absolute
+ * texel {@code gridWidth*gridHeight+pointer}.
+ * Its first two channels contain numeric little-endian RGB888 endpoints (subtract
+ * one from the first; zero means invalid). Channels B and A each store eight
+ * consecutive 3-bit row-major selectors, least significant first, using the same
+ * padded stride. Interpolate endpoints in [0,1] by selector/7 and decode each
+ * channel as v²/(1-v²). Validate the coarse entry depth against its own camera
+ * ray before using this tile; all included viewport rays share an entry plane.
+ * Consumers without compact support can ignore negative pointers. The adapter may
  * omit this plane without an exact viewport or outside its supersampling budget.
  */
 public interface LightingFrameLease extends AutoCloseable {

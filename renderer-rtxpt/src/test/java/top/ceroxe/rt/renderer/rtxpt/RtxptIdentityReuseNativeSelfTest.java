@@ -36,7 +36,7 @@ public final class RtxptIdentityReuseNativeSelfTest {
                         .upsert(mesh(id,normal,sequence>=10?.25f:0,sequence>=12,sequence>=14))
                         .upsert(SceneInstance.builder(id,id).build()).build());
                 lighting.publishLightingAttributes(new NativeLightingPublication(sequence,List.of(NativeLightingPublication.Instance.receiver(id)),
-                        List.of(),null,null));
+                        List.of(),null,null, null));
                 renderer.submit(RenderFrameRequest.builder(sequence,64,64,camera).minimumSceneRevision(sequence).build());
                 access.awaitIdle();
                 try(var lease=lighting.acquireLightingFrame().orElseThrow()){
@@ -102,7 +102,7 @@ public final class RtxptIdentityReuseNativeSelfTest {
                         .blendMode(MaterialAsset.BlendMode.MASKED).baseColorRgba8(0x00ffffff).build());
                 if(sequence==18||sequence==21)tx.upsert(MaterialAsset.builder(2).doubleSided(true).build());
                 renderer.apply(tx.build());
-                lighting.publishLightingAttributes(new NativeLightingPublication(sequence,List.of(NativeLightingPublication.Instance.receiver(15)),List.of(),null,null));
+                lighting.publishLightingAttributes(new NativeLightingPublication(sequence,List.of(NativeLightingPublication.Instance.receiver(15)),List.of(),null,null, null));
                 renderer.submit(RenderFrameRequest.builder(sequence,64,64,camera).minimumSceneRevision(sequence).build());access.awaitIdle();
                 try(var lease=lighting.acquireLightingFrame().orElseThrow()){
                     require(lease.frame().sequence()==sequence&&lease.frame().sceneRevision()==sequence,"Stale material-only frame");
@@ -132,7 +132,7 @@ public final class RtxptIdentityReuseNativeSelfTest {
                 renderer.apply(SceneTransaction.builder(sequence).removeInstance(resident).removeMesh(resident)
                         .upsert(mesh(id,.4f,.25f,true,new long[]{1,1}))
                         .upsert(SceneInstance.builder(id,id).transform(pose).build()).build());
-                lighting.publishLightingAttributes(new NativeLightingPublication(sequence,List.of(NativeLightingPublication.Instance.receiver(id)),List.of(),null,null));
+                lighting.publishLightingAttributes(new NativeLightingPublication(sequence,List.of(NativeLightingPublication.Instance.receiver(id)),List.of(),null,null, null));
                 renderer.submit(RenderFrameRequest.builder(sequence,64,64,camera).minimumSceneRevision(sequence).build());access.awaitIdle();
                 try(var lease=lighting.acquireLightingFrame().orElseThrow()){
                     require(lease.frame().sequence()==sequence&&lease.frame().sceneRevision()==sequence,"Stale cross-position frame");
@@ -154,7 +154,7 @@ public final class RtxptIdentityReuseNativeSelfTest {
             renderer.apply(SceneTransaction.builder(26).resetScene().upsert(MaterialAsset.builder(1).doubleSided(true).build())
                     .upsert(mesh(26,.4f,.25f,true,new long[]{1,1}))
                     .upsert(SceneInstance.builder(26,26).transform(new AffineTransform(new float[]{1,0,0,.6f,0,1,0,0,0,0,1,0})).build()).build());
-            lighting.publishLightingAttributes(new NativeLightingPublication(26,List.of(NativeLightingPublication.Instance.receiver(26)),List.of(),null,null));
+            lighting.publishLightingAttributes(new NativeLightingPublication(26,List.of(NativeLightingPublication.Instance.receiver(26)),List.of(),null,null, null));
             renderer.submit(RenderFrameRequest.builder(26,64,64,camera).minimumSceneRevision(26).build());access.awaitIdle();
             try(var lease=lighting.acquireLightingFrame().orElseThrow()){require(lease.frame().sequence()==26,"Stale fresh-node reference");}
             require(Arrays.equals(translatedPose,RtxptNative.instanceTransformState(handle,"i26")),"Cross-position replacement inherited previous motion");
@@ -166,7 +166,7 @@ public final class RtxptIdentityReuseNativeSelfTest {
             putString(invalid,"forged-geometry");invalid.putInt(1);putString(invalid,"missing-resident-input");
             invalid.flip();RtxptNative.resourcesMemory(handle,27,invalid);
             renderer.apply(SceneTransaction.builder(27).build());
-            lighting.publishLightingAttributes(new NativeLightingPublication(27,List.of(NativeLightingPublication.Instance.receiver(26)),List.of(),null,null));
+            lighting.publishLightingAttributes(new NativeLightingPublication(27,List.of(NativeLightingPublication.Instance.receiver(26)),List.of(),null,null, null));
             boolean rejected=false;
             try{renderer.submit(RenderFrameRequest.builder(27,64,64,camera).minimumSceneRevision(27).build());access.awaitIdle();}
             catch(IllegalStateException expected){rejected=String.valueOf(expected.getMessage()).contains("Inherited geometry input is not resident");}

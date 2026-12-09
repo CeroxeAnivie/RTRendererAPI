@@ -67,12 +67,23 @@ subprojects {
 }
 tasks.named("assemble") { dependsOn(publishedModules.map { ":$it:assemble" }) }
 tasks.named("check") { dependsOn(publishedModules.map { ":$it:check" }) }
+val releaseVersion = version.toString()
+val releaseGroup = group.toString()
+val expectedProjectNames = subprojects.map { it.name }.toSet()
+val publicationPomFiles = publishedModules.associateWith { module ->
+    project(":$module").layout.buildDirectory.file("publications/mavenJava/pom-default.xml")
+}
+val packagedModuleJars = publishedModules.associateWith { module ->
+    layout.projectDirectory.file("$module/build/libs/$module-$releaseVersion.jar")
+}
+val projectLicenseFile = layout.projectDirectory.file("LICENSE")
+val stagedRepository = layout.buildDirectory.dir("repository")
 tasks.register("verifyMajorReleaseContract") {
     group = "verification"
     inputs.file("gradle.properties")
     doLast {
-        check(project.version.toString().matches(Regex("(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)")))
-        check(rootProject.subprojects.map { it.name }.toSet() == publishedModules.toSet()) { "Only renderer-api and renderer-rtxpt belong to this runtime" }
+        check(releaseVersion.matches(Regex("(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)")))
+        check(expectedProjectNames == publishedModules.toSet()) { "Only renderer-api and renderer-rtxpt belong to this runtime" }
     }
 }
 tasks.register("publishAllToLocalStagingRepository") {
@@ -90,14 +101,14 @@ tasks.register("verifyPublishedMavenTopology") {
             isExpandEntityReferences = false
         }.newDocumentBuilder()
         publishedModules.forEach { module ->
-            val pom = project(module).file("build/publications/mavenJava/pom-default.xml")
+            val pom = publicationPomFiles.getValue(module).get().asFile
             val dependencies = documents.parse(pom).getElementsByTagName("dependency")
             var rendererEdges = 0
             for (i in 0 until dependencies.length) {
                 val dependency = dependencies.item(i) as org.w3c.dom.Element
                 fun field(name: String) = dependency.getElementsByTagName(name).item(0)?.textContent
-                if (field("groupId") == project.group.toString()) {
-                    check(module == "renderer-rtxpt" && field("artifactId") == "renderer-api" && field("version") == project.version.toString() && field("scope") == "compile") { "Unexpected renderer dependency in $module" }
+                if (field("groupId") == releaseGroup) {
+                    check(module == "renderer-rtxpt" && field("artifactId") == "renderer-api" && field("version") == releaseVersion && field("scope") == "compile") { "Unexpected renderer dependency in $module" }
                     rendererEdges++
                 }
             }
@@ -108,11 +119,11 @@ tasks.register("verifyPublishedMavenTopology") {
 tasks.register("verifyProjectLicenseConsistency") {
     group = "verification"
     dependsOn(publishedModules.map { ":$it:jar" })
-    inputs.file("LICENSE")
+    inputs.file(projectLicenseFile)
     doLast {
-        val expected = file("LICENSE").readBytes()
+        val expected = projectLicenseFile.asFile.readBytes()
         publishedModules.forEach { module ->
-            val jar = project(module).tasks.named<Jar>("jar").get().archiveFile.get().asFile
+            val jar = packagedModuleJars.getValue(module).asFile
             ZipFile(jar).use { zip ->
                 val entry = zip.getEntry("META-INF/LICENSE") ?: error("Missing project license: $module")
                 check(zip.getInputStream(entry).use { it.readBytes() }.contentEquals(expected))
@@ -124,11 +135,13 @@ tasks.register("generateReleaseChecksums") {
     group = "publishing"
     dependsOn("publishAllToLocalStagingRepository")
     val output = layout.buildDirectory.file("release/SHA256SUMS")
+    inputs.property("releaseVersion", releaseVersion)
+    inputs.property("publishedModules", publishedModules)
     outputs.file(output)
     doLast {
-        val repository = layout.buildDirectory.dir("repository").get().asFile
+        val repository = stagedRepository.get().asFile
         val files = publishedModules.flatMap { module ->
-            repository.resolve("top/ceroxe/rt/" + module + "/" + project.version).listFiles().orEmpty().filter { it.extension in setOf("jar", "pom", "module") }
+            repository.resolve("top/ceroxe/rt/" + module + "/" + releaseVersion).listFiles().orEmpty().filter { it.extension in setOf("jar", "pom", "module") }
         }.sortedBy { it.relativeTo(repository).invariantSeparatorsPath }
         check(files.isNotEmpty())
         output.get().asFile.apply {

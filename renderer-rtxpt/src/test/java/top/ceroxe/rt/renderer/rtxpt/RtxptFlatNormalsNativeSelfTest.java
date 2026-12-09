@@ -31,7 +31,7 @@ public final class RtxptFlatNormalsNativeSelfTest {
                     sequence++;
                     renderer.apply(SceneTransaction.builder(sequence).resetScene().upsert(MaterialAsset.builder(1).doubleSided(true).build())
                             .upsert(mesh(input,explicit)).upsert(SceneInstance.builder(11,1).build()).build());
-                    lighting.publishLightingAttributes(new NativeLightingPublication(sequence,List.of(NativeLightingPublication.Instance.receiver(11)),List.of(),null,null));
+                    lighting.publishLightingAttributes(new NativeLightingPublication(sequence,List.of(NativeLightingPublication.Instance.receiver(11)),List.of(),null,null, null));
                     renderer.submit(RenderFrameRequest.builder(sequence,64,64,CameraState.lookAt(0,0,3,0,0,0).build()).minimumSceneRevision(sequence).build());access.awaitIdle();
                     try(var frame=lighting.acquireLightingFrame().orElseThrow()){
                         require(frame.frame().sequence()==sequence&&frame.frame().attributeGeneration()==sequence,"Stale flat normal output");
@@ -55,7 +55,7 @@ public final class RtxptFlatNormalsNativeSelfTest {
             }
             sequence++;
             renderer.apply(SceneTransaction.builder(sequence).resetScene().build());
-            lighting.publishLightingAttributes(new NativeLightingPublication(sequence,List.of(),List.of(),null,null));
+            lighting.publishLightingAttributes(new NativeLightingPublication(sequence,List.of(),List.of(),null,null, null));
             renderer.submit(RenderFrameRequest.builder(sequence,64,64,CameraState.lookAt(0,0,3,0,0,0).build()).minimumSceneRevision(sequence).build());access.awaitIdle();
             require(RtxptNative.meshInputRetentionState(handle)[0]==0,"Reset retained generated normals or positions");
         }

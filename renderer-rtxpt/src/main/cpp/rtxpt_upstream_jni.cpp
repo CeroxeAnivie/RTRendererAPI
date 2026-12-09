@@ -294,7 +294,7 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_createSession(JNIEnv* env, jclass,
                 auto& pass=path->lighting;
                 owner->signals.Record(device,commands,pass.Outputs(),owner->sequence,owner->revision,
                     pass.publication,pass.timeNanos,pass.deltaNanos,
-                    pass.compactEncoding?(pass.compactResponseEncoding?2:1):0,pass.maximumGi(),{},pass.materialIndependentDiffuse);
+                    pass.compactEncoding?(pass.compactResponseEncoding?2:1):0,pass.maximumGi(),pass.materialIndependentDiffuse);
             },[owner,device]{owner->signals.SignalSubmitted(device);});
         });
         std::lock_guard lock(rendererMutex);
@@ -761,7 +761,7 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_frame(JNIEnv* env,jclass,jlong han
             auto& pass = app.Renderer().lighting;
             if (!app.Renderer().FinishLeanSignal()&&pass.active) renderer->signals.Publish(app.DeviceManager().GetDevice(), pass.Outputs(),
                 renderer->sequence, renderer->revision, pass.publication, pass.timeNanos, pass.deltaNanos,
-                pass.compactEncoding ? (pass.compactResponseEncoding ? 2 : 1) : 0, pass.maximumGi(),{},pass.materialIndependentDiffuse);
+                pass.compactEncoding ? (pass.compactResponseEncoding ? 2 : 1) : 0, pass.maximumGi(),pass.materialIndependentDiffuse);
         },[](auto& app){app.Renderer().ArmLeanSignal();},renderer->sequence,renderer->revision);
         return completed ? 1 : 0;
     } catch (const std::exception& error) { Throw(env, error); return 0; }
@@ -786,10 +786,10 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingConsumersRetired(JNI
     } catch (const std::exception& error) { Throw(env, error); return false; }
 }
 extern "C" JNIEXPORT jlongArray JNICALL
-Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_reserveLightingOutput(JNIEnv* env,jclass,jlong handle,jlong sequence,jlong revision,
-    jlong attributes,jlong time,jlong delta,jint width,jint height,jint mask,jint encoding,jfloat maximumGi,jboolean separateDiffuse){
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_reserveLightingPacket(JNIEnv* env,jclass,jlong handle,jlong sequence,jlong revision,
+    jlong attributes,jlong time,jlong delta,jint width,jint height,jint mask,jint encoding,jfloat maximumGi,jboolean separateDiffuse,jboolean orderedConsumer){
     try {auto renderer=Get(handle);renderer->session->RequireRunning();
-        auto packet=renderer->signals.Reserve(sequence,revision,attributes,time,delta,width,height,mask,encoding,maximumGi,separateDiffuse==JNI_TRUE);
+        auto packet=renderer->signals.Reserve(sequence,revision,attributes,time,delta,width,height,mask,encoding,maximumGi,separateDiffuse==JNI_TRUE,orderedConsumer==JNI_TRUE);
         auto result=LongArray(env,packet);
         if((!result||env->ExceptionCheck())&&!packet.empty()){
             renderer->signals.Release(nullptr,int(packet[1]),uint64_t(packet[2]),uint64_t(sequence),false);

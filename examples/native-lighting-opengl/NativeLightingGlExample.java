@@ -63,7 +63,7 @@ public final class NativeLightingGlExample {
                     var nativeControl=renderer.extension(NativeLightingControl.class).orElseThrow();var sparse=renderer.extension(SparseLightingControl.class).orElseThrow();
                     sparse.apply(scene(),List.of(source(0)),LongBuffer.allocate(0));
                     nativeControl.publishLightingAttributes(new NativeLightingPublication(1,List.of(NativeLightingPublication.Instance.receiver(1),
-                        new NativeLightingPublication.Instance(2,6,1,0,1,1,0,0)),List.of(),null,null));
+                        new NativeLightingPublication.Instance(2,6,1,0,1,1,0,0)),List.of(),null,null, null));
                     for(int frame=0;frame<8&&!glfwWindowShouldClose(window);frame++){
                         if(frame>0)sparse.apply(SceneTransaction.builder(frame+1).build(),List.of(source(frame)),LongBuffer.allocate(0));
                         var pending=request(frame);long deadline=System.nanoTime()+10_000_000_000L;

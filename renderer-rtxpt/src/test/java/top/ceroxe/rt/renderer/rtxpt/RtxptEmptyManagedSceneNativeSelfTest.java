@@ -50,7 +50,7 @@ public final class RtxptEmptyManagedSceneNativeSelfTest {
     }
     private static void render(Renderer renderer,RtxptAccess access,NativeLightingControl lighting,long sequence,boolean mesh) {
         lighting.publishLightingAttributes(new NativeLightingPublication(sequence,mesh
-                ?List.of(NativeLightingPublication.Instance.receiver(3)):List.of(),List.of(),null,null));
+                ?List.of(NativeLightingPublication.Instance.receiver(3)):List.of(),List.of(),null,null, null));
         mark("submit-enter-"+sequence);
         renderer.submit(RenderFrameRequest.builder(sequence,SIZE,SIZE,CAMERA).minimumSceneRevision(sequence).build());
         mark("submit-exit-"+sequence);access.awaitIdle();mark("idle-exit-"+sequence);

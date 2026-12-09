@@ -76,7 +76,7 @@ public final class RtxptSignalQueriesNativeSelfTest {
     }
     private static void submit(Renderer renderer,NativeLightingControl lighting,long sequence){
         lighting.publishLightingAttributes(new NativeLightingPublication(sequence,
-                List.of(NativeLightingPublication.Instance.receiver(1)),List.of(),null,null));
+                List.of(NativeLightingPublication.Instance.receiver(1)),List.of(),null,null, null));
         require(renderer.trySubmit(frame(sequence)) instanceof Renderer.FrameSubmitted,"Available ring refused publication");
     }
     private static LightingFrameLease acquire(NativeLightingControl lighting,long sequence){
