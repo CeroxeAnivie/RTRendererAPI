@@ -47,7 +47,7 @@ public final class RtxptDirectGeometryQueueNativeSelfTest {
                         .upsert(SceneInstance.builder(22,2).build());
                 renderer.apply(tx.build());
                 lighting.publishLightingAttributes(new NativeLightingPublication(sequence+1,List.of(
-                        NativeLightingPublication.Instance.receiver(11),NativeLightingPublication.Instance.receiver(22)),List.of(),null,null));
+                        NativeLightingPublication.Instance.receiver(11),NativeLightingPublication.Instance.receiver(22)),List.of(),null,null, null));
                 renderer.submit(RenderFrameRequest.builder(sequence,SIZE,SIZE,CAMERA).minimumSceneRevision(sequence).build());
                 long handle=field.getLong(renderer);
                 // Owner observation waits for CPU recording, never device idle.

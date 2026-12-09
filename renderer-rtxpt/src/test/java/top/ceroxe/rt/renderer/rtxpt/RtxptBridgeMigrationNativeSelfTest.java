@@ -430,7 +430,7 @@ public final class RtxptBridgeMigrationNativeSelfTest {
             long begin=System.nanoTime();renderer.apply(tx.build());
             lighting.publishLightingAttributes(new NativeLightingPublication(sequence,
                     remove?List.of(CENTER):List.of(CENTER,NativeLightingPublication.Instance.receiver(instance)),
-                    List.of(),null,null));
+                    List.of(),null,null, null));
             renderer.submit(RenderFrameRequest.builder(sequence,SIZE,SIZE,camera).minimumSceneRevision(sequence).build());
             access.awaitIdle();
             try(var lease=lighting.acquireLightingFrame().orElseThrow()){checkFrame(lease.frame(),sequence);}
@@ -591,7 +591,7 @@ public final class RtxptBridgeMigrationNativeSelfTest {
                     ?List.of(new NativeLightingPublication.Instance(11,23,1,0,1,1,.1f,.2f)):List.of();
                 List<NativeLightingPublication.MeshBaseline> baselines=sequence==9
                     ?List.of(new NativeLightingPublication.MeshBaseline(1,new float[]{.5f,.25f,.5f,.25f,.5f,.25f,.5f,.25f})):List.of();
-                lighting.publishLightingAttributes(new NativeLightingPublication(sequence,instances,baselines,null,null));
+                lighting.publishLightingAttributes(new NativeLightingPublication(sequence,instances,baselines,null,null, null));
                 var frame=RenderFrameRequest.builder(sequence,SIZE,SIZE,camera).minimumSceneRevision(sequence);
                 if(sequence>=6)frame.primitiveBatch(FramePrimitiveBatch.of(List.of(PrimitiveInstance.builder(1)
                     .packedLight(sequence==6?60|(180<<16):SceneInstance.FULL_BRIGHT_PACKED_LIGHT).build())));
@@ -632,7 +632,7 @@ public final class RtxptBridgeMigrationNativeSelfTest {
     }
 
     private static void publish(NativeLightingControl lighting,long generation) {
-        lighting.publishLightingAttributes(new NativeLightingPublication(generation,List.of(CENTER),List.of(),null,null));
+        lighting.publishLightingAttributes(new NativeLightingPublication(generation,List.of(CENTER),List.of(),null,null, null));
     }
     private static void checkFrame(LightingFrameLease.Frame frame,long sequence) {
         require(frame.sequence()==sequence&&frame.sceneRevision()==sequence&&frame.attributeGeneration()==sequence,

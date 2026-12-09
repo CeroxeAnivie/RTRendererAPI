@@ -111,6 +111,10 @@ float3 RtrHostResponseSampleRgb(float2 levels)
         lerp(RtrHostResponseRgb(uint2(lo.x,hi.y)),RtrHostResponseRgb(hi),f.x),f.y);
 }
 
+static const uint RtrCoverageMoving = 1u;
+static const uint RtrCoverageTexturedMask = 2u;
+static const uint RtrPointEdgeReceiver = 8u;
+#include "RtrPointReceiverCoverage.hlsli"
 struct RtrReceiver
 {
     float3 position,normal,geometricNormal,albedo,specularF0;
@@ -119,7 +123,10 @@ struct RtrReceiver
 #endif
     float2 uv,baseline,barycentrics;
     float opacity,diffuseWeight,distance,visibility,fog,roughness,metalness,transmission;
-    uint instance,geometry,primitive;
+    uint instance,geometry,primitive,coverageTraits;
+#ifdef RTR_POINT_SOURCE_TRACE
+    uint pointEligibility;
+#endif
 };
 float3 RtrNormalize(float3 v){return v*rsqrt(max(dot(v,v),1e-30));}
 float RtrFalloff(float value,float exponent){
@@ -229,20 +236,27 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
         if(dot(n,n)>1e-20)r.normal=RtrNormalize(mul(n,(float3x3)worldToObject));
         if(dot(r.normal,r.geometricNormal)<0)r.normal=-r.normal;
     }
-    r.position=origin+direction*distance;
+    // Start on the intersected surface, not a second reconstruction along the
+    // camera ray. A planar coordinate stays exact on axis-aligned box faces.
+    precise float3 localHit = a + (attributes.x * (b-a) + attributes.y * (c-a));
+    r.position=mul(inst.transform,float4(localHit,1));
     r.uv=RtrUv(vertices,geom,tri.x)*bary.x+RtrUv(vertices,geom,tri.y)*bary.y+RtrUv(vertices,geom,tri.z)*bary.z;
-    MaterialConstants mat=RtrMaterial(geom,primitive,geometryAttributes);
+    float materialIor;uint alphaTestSource;
+    MaterialConstants mat=RtrMaterial(geom,primitive,geometryAttributes,materialIor,alphaTestSource);
     bool masked=mat.domain==MaterialDomain_AlphaTested||mat.domain==MaterialDomain_TransmissiveAlphaTested;
     float4 base=float4(mat.baseOrDiffuseColor,(masked?geometryAttributes.maskedOpacity:mat.opacity)*t_InstanceAttributes[instance].surfaceVisibility.x);
     if((mat.flags&MaterialFlags_UseBaseOrDiffuseTexture)!=0)
         base*=RtrSampleTexture(mat.baseOrDiffuseTextureIndex,r.uv,geometryAttributes.basePolicy);
     if((mat.flags&MaterialFlags_UseOpacityTexture)!=0)
         base.a*=t_Textures[NonUniformResourceIndex(mat.opacityTextureIndex)].SampleLevel(s_Material,r.uv,0).r;
+    float surfaceAlphaBeforeCorners=base.a;
+    uint commonCornerBits=0xffffffffu; // Without published corner colors the multiplier is one.
 #ifdef RTR_DIRECT_ONLY
     float2 coordinates=0;
     if(primitive<geometryAttributes.triangles){
         uint first=geometryAttributes.offset+primitive*3;
         RtrVertexAttributes va=t_Baselines[first],vb=t_Baselines[first+1],vc=t_Baselines[first+2];
+        commonCornerBits=va.color&vb.color&vc.color;
         base*=RtrVertexColor(va.color)*bary.x+RtrVertexColor(vb.color)*bary.y+RtrVertexColor(vc.color)*bary.z;
         coordinates=va.baseline*bary.x+vb.baseline*bary.y+vc.baseline*bary.z;
     }
@@ -253,7 +267,9 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
     r.diffuseWeight=all(mat.baseOrDiffuseColor==0)&&any(mat.emissiveColor>0)?0:1;
 #else
     if(primitive<geometryAttributes.triangles){uint first=geometryAttributes.offset+primitive*3;
-        base*=RtrVertexColor(t_Baselines[first].color)*bary.x+RtrVertexColor(t_Baselines[first+1].color)*bary.y+RtrVertexColor(t_Baselines[first+2].color)*bary.z;}
+        uint ca=t_Baselines[first].color,cb=t_Baselines[first+1].color,cc=t_Baselines[first+2].color;
+        commonCornerBits=ca&cb&cc;
+        base*=RtrVertexColor(ca)*bary.x+RtrVertexColor(cb)*bary.y+RtrVertexColor(cc)*bary.z;}
     r.albedo=max(base.rgb,0);r.opacity=saturate(base.a);
 #endif
 #ifdef RTR_DIRECT_ONLY
@@ -278,6 +294,22 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
         if(dot(r.normal,r.geometricNormal)<0)r.normal=-r.normal;
     }
     RtrInstance data=t_InstanceAttributes[instance];r.visibility=data.rolesVisibility.y;r.fog=data.rolesVisibility.z;
+    r.coverageTraits=(masked||data.rolesVisibility.w!=0?RtrCoverageMoving:0u)
+        |(masked&&(mat.flags&MaterialFlags_UseBaseOrDiffuseTexture)!=0?RtrCoverageTexturedMask:0u);
+    if((g.grid.z&256)!=0&&RtrPointOpaqueReceiver(alphaTestSource==0&&mat.domain==MaterialDomain_Opaque&&mat.transmissionFactor==0&&
+        data.rolesVisibility.w==0&&data.surfaceVisibility.x==1,mat.opacity,(mat.flags&MaterialFlags_UseOpacityTexture)!=0,
+        data.surfaceVisibility.w==1,commonCornerBits,surfaceAlphaBeforeCorners))r.coverageTraits|=RtrPointEdgeReceiver;
+#ifdef RTR_POINT_SOURCE_TRACE
+    r.pointEligibility=uint(alphaTestSource!=0)|(uint(mat.domain!=MaterialDomain_Opaque)<<1)|
+        (uint(mat.transmissionFactor!=0)<<2)|(uint(data.rolesVisibility.w!=0)<<3)|(uint(data.surfaceVisibility.x!=1)<<4)|
+        (uint(r.opacity!=1)<<5)|(uint(dot(r.normal,r.geometricNormal)<=.99999)<<6)|
+        (uint((r.coverageTraits&RtrPointEdgeReceiver)==0)<<7)|(uint(r.opacity>.9999)<<12)|(uint(mat.opacity==1)<<13);
+#endif
+#ifdef RTR_SPARSE_VISIBILITY
+    if(data.surfaceVisibility.w==1 && data.surfaceVisibility.x==1 && data.rolesVisibility.w==0
+        && mat.domain==MaterialDomain_Opaque && mat.transmissionFactor==0 && r.opacity==1)
+        r.coverageTraits|=4u;
+#endif
     if(g.fogControl.x>0){
         float3 delta=r.position-g.cameraNear.xyz;
         float spherical=length(delta),cylindrical=length(delta.xz);
@@ -371,10 +403,15 @@ bool RtrAcceptCandidateSurface(RtrInstance instance,uint primitive,float2 attrib
     }
     return true;
 }
+bool RtrFullOpaqueCoverage(RtrInstance instance)
+{
+    return instance.surfaceVisibility.w==1 && instance.surfaceVisibility.x==1 && instance.rolesVisibility.w==0;
+}
 bool RtrAcceptCandidate(uint instance,uint geometry,uint primitive,float2 attributes,bool frontFace,uint role)
 {
     RtrInstance data=t_InstanceAttributes[instance];uint roles=uint(data.rolesVisibility.x);
     if((roles&role)==0||(role==1&&(roles&8)!=0&&!frontFace))return false;
+    if(RtrFullOpaqueCoverage(data))return true;
     uint index=t_Instances[instance].firstGeometryIndex+geometry;
     GeometryData geom=t_Geometry[index];RtrGeometryAttributes mapping=t_GeometryBaselines[index];
     float ior;uint alphaTestSource;
@@ -383,6 +420,9 @@ bool RtrAcceptCandidate(uint instance,uint geometry,uint primitive,float2 attrib
     return RtrAcceptCandidateSurface(data,primitive,attributes,role,geom,mapping,material,alphaTestSource,1,0,0,transmission,opaque);
 }
 #include "RtrNativeCoverage.hlsli"
+#ifdef RTR_SPARSE_VISIBILITY
+#include "RtrNativeVisibilityHistory.hlsli"
+#endif
 bool RtrTrace(float3 origin,float3 direction,float distance,uint role,out RtrReceiver receiver)
 {
     RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=g.gi.z;ray.TMax=distance;
@@ -397,21 +437,53 @@ bool RtrTrace(float3 origin,float3 direction,float distance,uint role,out RtrRec
     receiver=RtrLoad(query.CommittedInstanceIndex(),query.CommittedGeometryIndex(),query.CommittedPrimitiveIndex(),
         query.CommittedTriangleBarycentrics(),origin,direction,query.CommittedRayT(),query.CommittedWorldToObject3x4());return true;
 }
-float3 RtrShadowRaySample(RayDesc ray,float lightDistance,bool filtering,out uint partialCount)
+#include "RtrLocalShadowEvidence.hlsli"
+#ifdef RTR_OPAQUE_APERTURE
+#include "RtrOpaqueAperture.hlsli"
+#endif
+float3 RtrShadowRaySample(RayDesc ray,float lightDistance,bool filtering,out uint partialCount,bool finiteAperture=false)
 {
     RtrCount(2);
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;query.TraceRayInline(t_Scene,RtrQueryFlags(),RtrQueryMask(2),ray);float3 visibility=1;
+    uint mask=RtrQueryMask(2);
+#if defined(RTR_APERTURE_FIELD) || defined(RTR_OPTICAL_TERMINAL_SHADOWS) || defined(RTR_CONTOUR_GAIN_ONLY)
+    // At an unfiltered sample a certified double-sided opaque hit proves zero,
+    // including on a reflected/refracted light path. A miss still requires the
+    // complementary material set, including tinted and alpha-tested casters.
+    if(!filtering&&(g.publication.w&64u)!=0){
+#ifdef RTR_OPAQUE_APERTURE
+        if(finiteAperture&&RtrApertureProvesOpaque(ray)){partialCount=0;return 0;}
+#endif
+        RayQuery<RAY_FLAG_FORCE_OPAQUE|RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH|RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> solid;
+        solid.TraceRayInline(t_Scene,0,64u,ray);while(solid.Proceed()){}
+        if(solid.CommittedStatus()==COMMITTED_TRIANGLE_HIT){
+#ifdef RTR_OPAQUE_APERTURE
+            if(finiteAperture)RtrRememberOpaqueAperture(solid.CommittedInstanceIndex(),solid.CommittedGeometryIndex(),solid.CommittedPrimitiveIndex());
+#endif
+            partialCount=0;return 0;
+        }
+        mask=128u;
+    }
+#endif
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;query.TraceRayInline(t_Scene,RtrQueryFlags(),mask,ray);float3 visibility=1;
     partialCount=0;float partialCoverage=0;
     while(query.Proceed())if(query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE)
     {
         uint instanceIndex=query.CandidateInstanceIndex(),primitive=query.CandidatePrimitiveIndex();
         RtrInstance data=t_InstanceAttributes[instanceIndex];uint roles=uint(data.rolesVisibility.x);
         if((roles&2)==0||((roles&16)==0&&!query.CandidateTriangleFrontFace()))continue;
+        if(RtrFullOpaqueCoverage(data)){visibility=0;query.Abort();break;}
+#ifdef RTR_SPARSE_VISIBILITY
+        // Even a transparent texel can change without moving this triangle.
+        // Only a miss or an exclusively static, explicitly opaque path is reusable.
+        rtrCacheableShadow=false;
+#endif
         InstanceData instance=t_Instances[instanceIndex];uint index=instance.firstGeometryIndex+query.CandidateGeometryIndex();
         GeometryData geometry=t_Geometry[index];RtrGeometryAttributes mapping=t_GeometryBaselines[index];
         float ior;uint alphaTestSource;
         MaterialConstants material=RtrMaterial(geometry,primitive,mapping,ior,alphaTestSource);
         float2 bary=query.CandidateTriangleBarycentrics();
+        if(rtrWatchLocal&&(alphaTestSource!=0||material.domain!=MaterialDomain_Opaque||material.opacity!=1||
+            (material.flags&MaterialFlags_UseOpacityTexture)!=0||data.surfaceVisibility.x!=1||data.rolesVisibility.w!=0)){RTR_SOURCE_EVENT(32);rtrLocalKey=RTR_AMBIGUOUS_LIGHT;}
         // A visited surface has one resolved material for footprint sampling,
         // center opacity/transmission, and the moving coverage classification.
         if(filtering && alphaTestSource!=2){
@@ -440,7 +512,9 @@ float3 RtrShadowRay(RayDesc ray,float lightDistance=0)
     rtrUnresolvedCoverage=true;
     const float2 offsets[4]={float2(.125,.375),float2(-.125,-.375),float2(.375,-.125),float2(-.375,.125)};
     float3 sum=0;
-#ifdef RTR_NO_LOCAL_LIGHTS
+#if defined(RTR_NO_LOCAL_LIGHTS) || defined(RTR_DIRECT_ONLY) || defined(RTR_CONTOUR_GAIN_ONLY)
+    // Keep a single RayQuery body in the driver compiler for this infrequent
+    // coverage fallback. All four offsets and their order are unchanged.
     [loop]for(uint i=0;i<4;i++){
 #else
     [unroll]for(uint i=0;i<4;i++){
@@ -461,21 +535,84 @@ float3 RtrShadow(RtrReceiver receiver,float3 direction,float distance)
     ray.Direction=direction;ray.TMin=g.gi.z;ray.TMax=max(g.gi.z,distance-g.gi.z*2);
     return RtrShadowRay(ray,distance<1e19?distance:0);
 }
-float3 RtrSupportShadow(RtrReceiver receiver,RtrSource source,float3 direction,float distance,uint visibilityMode)
+#include "RtrSupportRayOrigin.hlsli"
+#include "RtrEmitterVisibility.hlsli"
+#ifdef RTR_APERTURE_FIELD
+#include "RtrApertureField.hlsli"
+#endif
+#if defined(RTR_CONTOUR_GAIN_ONLY) && !defined(RTR_OPAQUE_APERTURE)
+// Private to one display footprint. A centre visibility is never reconstructed:
+// hard edges, cutouts, tinted transmission and attenuation are measured at each tap.
+// Only the finite-source lobe can be shared between close coplanar receivers.
+struct RtrLobeAnchor {uint light;float3 position,normal,hard,soft;};
+static RtrLobeAnchor rtrLobes[8];
+#endif
+float3 RtrSupportShadow(RtrReceiver receiver,RtrSource source,float3 direction,float distance,uint visibilityMode,uint slot)
 {
-    float3 origin=receiver.position+receiver.normal*.003;
+    float minimum;float3 origin=RtrSupportRayOrigin(receiver.position,receiver.geometricNormal,receiver.normal,minimum);
     float3 delta=source.position.xyz-origin;distance=length(delta);direction=delta/distance;
     float end;
     float radius=(uint(source.identity.w)&16)!=0?source.cone.x:source.extent.x;
     if(visibilityMode==2)end=max(.002,distance-radius-.004);
     else {
-        float3 a=abs(direction);
-        float3 slab=float3(a.x>0?source.extent.x/a.x:1e30,a.y>0?source.extent.y/a.y:1e30,a.z>0?source.extent.z/a.z:1e30);
-        end=distance-min(slab.x,min(slab.y,slab.z))-.004;
-        if(end<=.005)return 1;
+        // Stop immediately before the emitter's first box face. A fixed
+        // world-unit gap drops adjacent blockers at grazing angles, creating
+        // a bright projected line even when both faces of a corner are closed.
+        float3 entry=(abs(delta)-source.extent.xyz)/max(abs(direction),1e-30);
+        end=max(entry.x,max(entry.y,entry.z));
+        if(end<=.001)return 1;
+        end=asfloat(asuint(end)-min(asuint(end)-asuint(.001f),8u));
     }
     RayDesc ray;ray.Origin=origin;ray.Direction=direction;
-    ray.TMin=.001;ray.TMax=end;return RtrShadowRay(ray,distance);
+    ray.TMin=minimum;ray.TMax=end;
+    float3 center=1;
+#if RTR_APERTURE_BUILD
+    // All active wave lanes are evaluating the same receiver and emitter.
+    if(WaveIsFirstLane())center=RtrShadowRay(ray,distance);
+    center=WaveReadLaneFirst(center);
+    rtrHardTap=center;
+    rtrComplexCoverage=WaveActiveAnyTrue(rtrComplexCoverage);
+    rtrUnresolvedCoverage=WaveActiveAnyTrue(rtrUnresolvedCoverage);
+    rtrMovingCoverage=WaveActiveAnyTrue(rtrMovingCoverage);
+#else
+    center=RtrShadowRay(ray,distance);
+#endif
+    if(rtrWatchLocal && (g.grid.z&256)!=0){
+#if RTR_APERTURE_BUILD
+        float3 soft=RtrEmitterVisibility(ray,source,visibilityMode,center);
+        if(slot<16777215u&&(all(center==0)||all(center==1))&&!rtrComplexCoverage&&!rtrMovingCoverage)
+            rtrApertureSources[slot%RTR_APERTURE_LIGHT_BUCKETS]=float4(soft,float(slot+1)*(center.x==0?-1:1));
+        return soft;
+#else
+#ifdef RTR_APERTURE_FIELD
+        if(rtrUseMeasuredCenter)return center;
+#endif
+        float resolve=1-smoothstep(.020,.031,receiver.distance/max(float(g.grid.y),1.));
+        [branch]if(resolve>0){
+#if defined(RTR_APERTURE_FIELD) && defined(RTR_CONTOUR_GAIN_ONLY)
+            float3 measured;
+            if(slot<16777215u&&!rtrComplexCoverage&&!rtrMovingCoverage&&RtrReadSourceAperture(receiver,slot,center,measured))
+                return lerp(center,measured,resolve);
+#endif
+#if defined(RTR_CONTOUR_GAIN_ONLY) && !defined(RTR_OPAQUE_APERTURE)
+            uint bucket=slot&7u;
+            RtrLobeAnchor anchor=rtrLobes[bucket];float3 shift=ray.Origin-anchor.position;
+            float radius=visibilityMode==1?min(source.extent.x,min(source.extent.y,source.extent.z)):
+                (((uint(source.identity.w)&16)&&source.cone.y<=-2)?-2-source.cone.y:source.extent.x);
+            if(anchor.light==slot+1&&all(anchor.normal==receiver.geometricNormal)&&all(anchor.hard==center)&&
+               abs(dot(shift,anchor.normal))<.0001&&dot(shift,shift)<radius*radius*.0025)
+                return lerp(center,anchor.soft,resolve);
+            float3 soft=RtrEmitterVisibility(ray,source,visibilityMode,center);
+            anchor.light=slot+1;anchor.position=ray.Origin;anchor.normal=receiver.geometricNormal;
+            anchor.hard=center;anchor.soft=soft;rtrLobes[bucket]=anchor;
+            return lerp(center,soft,resolve);
+#else
+            return lerp(center,RtrEmitterVisibility(ray,source,visibilityMode,center),resolve);
+#endif
+        }
+#endif
+    }
+    return center;
 }
 bool RtrSupport(RtrNode node,float3 position,bool linearL1)
 {
@@ -524,13 +661,32 @@ struct RtrSourceGroups
 #endif
 #if RTR_MAX_COMPOSITION != 1
     float3 channels[RTR_LIGHT_GROUP_CAPACITY];uint channelMask;
+#if defined(RTR_CONTOUR_LIGHT_SET) && RTR_MAX_COMPOSITION == 2 && RTR_LIGHT_GROUP_CAPACITY == 1
+    uint3 channelWinners[RTR_LIGHT_GROUP_CAPACITY];
+#endif
 #if RTR_MAX_COMPOSITION == 0
     float3 sum;
 #endif
 #endif
 };
+#if defined(RTR_CONTOUR_LIGHT_SET) && RTR_MAX_COMPOSITION == 2 && RTR_LIGHT_GROUP_CAPACITY == 1
+// The nine contour samples share one shader invocation. Carry only winner IDs
+// between samples; each ID is re-evaluated at the new receiver before it can
+// prune the conservative light tree.
+static uint3 rtrContourAllSeeds;
+static uint3 rtrContourDynamicSeeds;
+static bool rtrContourSeedsValid;
+void RtrResetContourSeeds(){rtrContourSeedsValid=false;}
+bool RtrContourSeedContains(uint slot){
+    uint encoded=slot+1;
+    return rtrContourSeedsValid&&(any(rtrContourAllSeeds==encoded)||any(rtrContourDynamicSeeds==encoded));
+}
+#endif
 bool RtrCanImprove(RtrSourceGroups groups,RtrSource source,float3 upper)
 {
+#if RTR_APERTURE_BUILD
+    if(any(upper>rtrHardWinner))return true;
+#endif
     uint composition=uint(source.cone.w),group=RtrSourceGroup(source),bit=1u<<group;
 #if RTR_MAX_COMPOSITION != 1
 #if RTR_MAX_COMPOSITION == 0
@@ -553,7 +709,17 @@ void RtrAccumulate(inout RtrSourceGroups groups,RtrSource source,float3 contribu
     if(composition==0){groups.sum+=contribution;return;}
     if(composition==2)
 #endif
-    {groups.channels[group]=(groups.channelMask&bit)==0?contribution:max(groups.channels[group],contribution);groups.channelMask|=bit;return;}
+    {
+#if defined(RTR_CONTOUR_LIGHT_SET) && RTR_MAX_COMPOSITION == 2 && RTR_LIGHT_GROUP_CAPACITY == 1
+        bool first=(groups.channelMask&bit)==0;
+        uint3 winners=groups.channelWinners[group];
+        if((first||contribution.x>groups.channels[group].x)&&contribution.x>0)winners.x=slot+1;
+        if((first||contribution.y>groups.channels[group].y)&&contribution.y>0)winners.y=slot+1;
+        if((first||contribution.z>groups.channels[group].z)&&contribution.z>0)winners.z=slot+1;
+        groups.channelWinners[group]=winners;
+#endif
+        groups.channels[group]=(groups.channelMask&bit)==0?contribution:max(groups.channels[group],contribution);groups.channelMask|=bit;return;
+    }
 #endif
 #if RTR_MAX_COMPOSITION != 2
     uint2 key=asuint(source.identity.zy);bool replace=(groups.mask&bit)==0;float score=dot(contribution,float3(.2126,.7152,.0722));
@@ -613,6 +779,9 @@ bool RtrNodeHasUnseenGroup(uint mask,RtrSourceGroups groups,uint composition)
 }
 bool RtrNodeCanImprove(uint mask,float3 upper,RtrSourceGroups groups,uint composition)
 {
+#if RTR_APERTURE_BUILD
+    if(any(upper>rtrHardWinner))return true;
+#endif
 #if RTR_LIGHT_GROUP_CAPACITY == 1
     mask=mask!=0?1:0;
 #endif
@@ -645,8 +814,9 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
     [branch] if(isLinear){
         attenuation=saturate(1-dot(abs(delta),float3(1,1,1))/source.direction.w);
         float3 upper=source.color.rgb*source.color.w*attenuation;
+        if(any(upper>0))RtrLocalCandidate(RtrSparseEdgeKey(slot));
         if(!needStaticCoverage||staticCovered)
-            if(!RtrCanImprove(allSources,source,upper)&&(!isDynamic||!RtrCanImprove(dynamicSources,source,upper)))return;
+            if(!RtrCanImprove(allSources,source,upper)&&(!isDynamic||!RtrCanImprove(dynamicSources,source,upper))){RTR_SOURCE_EVENT(64);return;}
     }
     float distance=length(delta);if(distance>=source.direction.w)return;
     uint visibilityMode=(uint(source.identity.w)>>2)&3;bool centerSupport=visibilityMode!=0;
@@ -659,6 +829,10 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
     float visibilityDistance=length(visibilityDelta);
     float3 direction=visibilityDistance>1e-5?visibilityDelta/visibilityDistance:receiver.normal;
     bool outsideHemisphere=!insideSupport&&dot(receiver.normal,direction)<=(centerSupport?.0001:0);
+#ifdef RTR_POINT_SOURCE_TRACE
+    if(outsideHemisphere){RTR_SOURCE_EVENT(256);}if(insideSupport){RTR_SOURCE_EVENT(512);}
+    if(source.identity.x<=0){RTR_SOURCE_EVENT(1024);}
+#endif
 #ifdef RTR_TERMINAL_PROBE
     if(rtrProbeSelected&&centerSupport&&all(abs(centerDelta)<=source.extent.xyz+.02))
         RTR_TERMINAL_PROBE(28,slot,float4(abs(centerDelta)-source.extent.xyz,
@@ -669,36 +843,85 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
     if(source.position.w==2){float cosine=dot(source.direction.xyz,-direction);
         attenuation*=source.cone.x==source.cone.y?step(source.cone.y,cosine):smoothstep(source.cone.y,source.cone.x,cosine);}
     float3 contribution=source.color.rgb*source.color.w*attenuation;
+    if(!isLinear&&any(contribution>0))RtrLocalCandidate(RtrSparseEdgeKey(slot));
     // Coverage is a support property before visibility. A fully occluded static
     // source must still replace its baked host contribution, while a missing
     // static capture must leave unrelated host illumination intact.
     if(needStaticCoverage&&(uint(source.identity.w)&1)==0&&any(contribution>0))staticCovered=true;
     if(outsideHemisphere)return;
     if(!isLinear||source.position.w==2)
-        if(!RtrCanImprove(allSources,source,contribution)&&(!isDynamic||!RtrCanImprove(dynamicSources,source,contribution)))return;
+        if(!RtrCanImprove(allSources,source,contribution)&&(!isDynamic||!RtrCanImprove(dynamicSources,source,contribution))){RTR_SOURCE_EVENT(128);return;}
+#if RTR_APERTURE_BUILD
+    float3 potential=contribution;rtrHardTap=1;
+#endif
     if(source.identity.x>0&&!insideSupport&&any(contribution!=0)){
-        if(centerSupport)contribution*=RtrSupportShadow(receiver,source,direction,visibilityDistance,visibilityMode);
-        else if(distance>1e-5)contribution*=RtrShadow(receiver,direction,distance);
+#if RTR_APERTURE_BUILD
+        // Every visibility segment lies inside the convex hull of its origins
+        // and the emitter. Include even occluded/losing sources: a moving
+        // blocker can uncover them on the next frame.
+        float3 extent=abs(source.extent.xyz);
+        if(visibilityMode==2){
+            float supportRadius=(uint(source.identity.w)&16)?source.cone.x:source.extent.x;
+            float emitterRadius=(uint(source.identity.w)&16)&&source.cone.y<=-2?-2-source.cone.y:source.extent.x;
+            extent=max(source.extent.x,max(supportRadius,emitterRadius)).xxx;
+        }
+        pathLo=min(pathLo,source.position.xyz-extent);pathHi=max(pathHi,source.position.xyz+extent);
+#endif
+        float3 visibility=1;
+        if(centerSupport)visibility=RtrSupportShadow(receiver,source,direction,visibilityDistance,visibilityMode,slot);
+        else if(distance>1e-5){visibility=RtrShadow(receiver,direction,distance);
+#if RTR_APERTURE_BUILD
+            rtrHardTap=visibility;
+#endif
+        }
+        if(centerSupport||source.position.w==0)RtrLocalVisibility(RtrSparseEdgeKey(slot),visibility,contribution);
+#ifdef RTR_POINT_SOURCE_TRACE
+        else {RTR_SOURCE_EVENT(2048);}
+#endif
+        contribution*=visibility;
     }
+#if RTR_APERTURE_BUILD
+    rtrHardWinner=max(rtrHardWinner,potential*rtrHardTap);
+#endif
     RtrAccumulate(allSources,source,contribution,slot);if(isDynamic)RtrAccumulate(dynamicSources,source,contribution,slot);
 }
+#ifdef RTR_CONTOUR_LIGHT_SET
+#include "RtrContourLights.hlsli"
+#endif
 void RtrTraverseSparse(RtrReceiver receiver,uint root,uint count,bool separateDynamic,uint bounded,bool linearL1,
-    inout RtrSourceGroups allSources,inout RtrSourceGroups dynamicSources,inout bool staticCovered,bool needStaticCoverage)
+    inout RtrSourceGroups allSources,inout RtrSourceGroups dynamicSources,inout bool staticCovered,bool needStaticCoverage,bool hostChannelMax)
 {
 #if RTR_MAX_COMPOSITION
     // Only the branch choice and pending bits need per-ray storage. Parent
     // indices live in the retained tree, avoiding a dynamically indexed local
     // 32-entry stack across each shadow RayQuery.
     uint next=root,depth=0,pending=0,deferredLeft=0;
+#ifdef RTR_CONTOUR_LIGHT_SET
+    const bool useFootprint = rtrUseContourLights;
+    uint footprintIndex = 0;
+    while(useFootprint ? footprintIndex < rtrContourLights.count : next != 0xffffffffu){
+#else
     while(next!=0xffffffff){
+#endif
+        // A losing shadow can still classify direct alpha. Keep the original visits until
+        // filtering is off or alpha is permanently zero for this receiver.
+        bool trackDynamic=separateDynamic && !(hostChannelMax &&
+            (!rtrCoverageFiltering || (rtrComplexCoverage && rtrUnresolvedCoverage)));
+        uint slot = count;
+#ifdef RTR_CONTOUR_LIGHT_SET
+        if(useFootprint){
+            slot = rtrContourLights.slots[footprintIndex++];
+        }else
+#endif
+        {
         RtrNode node=t_SourceTree[next];RtrCount(4);bool supported=RtrSupport(node,receiver.position,linearL1);
-        bool nodeDynamic=separateDynamic&&(asuint(node.right.z)&0x80000000u)!=0;
+        bool nodeDynamic=trackDynamic&&(asuint(node.right.z)&0x80000000u)!=0;
         if(supported&&bounded&&(!needStaticCoverage||staticCovered)){uint mask=asuint(node.right.w);
             // A missing winner accepts the node regardless of its score. Avoid
             // sqrt/falloff/division until both queried subsets have winners.
             [branch]if(!RtrNodeHasUnseenGroup(mask,allSources,bounded)&&(!nodeDynamic||!RtrNodeHasUnseenGroup(mask,dynamicSources,bounded))){
                 float3 upper=RtrNodeUpperBound(node,receiver.position,linearL1);
-                supported=RtrNodeCanImprove(mask,upper,allSources,bounded)||(nodeDynamic&&RtrNodeCanImprove(mask,upper,dynamicSources,bounded));}}
+                supported=RtrNodeCanImprove(mask,upper,allSources,bounded)||(nodeDynamic&&RtrNodeCanImprove(mask,upper,dynamicSources,bounded));if(!supported)RtrLocalSkipped(node);}}
         if(supported&&node.upper.w<0){
             uint left=uint(node.lower.w),right=uint(node.left.w);bool leftFirst=false;
             if(bounded){RtrNode a=t_SourceTree[left],b=t_SourceTree[right];
@@ -708,12 +931,19 @@ void RtrTraverseSparse(RtrReceiver receiver,uint root,uint count,bool separateDy
             uint bit=1u<<depth;pending|=bit;deferredLeft=(deferredLeft&~bit)|(leftFirst?0:bit);++depth;
             next=leftFirst?left:right;continue;
         }
-        if(supported){uint slot=uint(node.upper.w);if(slot<count){RtrCount(5);RtrEvaluateSource(receiver,slot,separateDynamic,allSources,dynamicSources,staticCovered,needStaticCoverage);}}
+        if(supported)slot=uint(node.upper.w);
         next=0xffffffff;uint parent=asuint(node.right.z)&0x7fffffffu;
         while(depth!=0){
             uint bit=1u<<--depth;RtrNode ancestor=t_SourceTree[parent];
             if((pending&bit)!=0){pending&=~bit;next=(deferredLeft&bit)!=0?uint(ancestor.lower.w):uint(ancestor.left.w);++depth;break;}
             parent=asuint(ancestor.right.z)&0x7fffffffu;
+        }
+        }
+        if(slot<count){
+#if defined(RTR_CONTOUR_LIGHT_SET) && RTR_MAX_COMPOSITION == 2 && RTR_LIGHT_GROUP_CAPACITY == 1
+            if(!RtrContourSeedContains(slot))
+#endif
+            {RtrCount(5);RtrEvaluateSource(receiver,slot,trackDynamic,allSources,dynamicSources,staticCovered,needStaticCoverage);}
         }
     }
 #else
@@ -725,7 +955,7 @@ void RtrTraverseSparse(RtrReceiver receiver,uint root,uint count,bool separateDy
         if(supported&&bounded&&(!needStaticCoverage||staticCovered)){uint mask=asuint(node.right.w);
             [branch]if(!RtrNodeHasUnseenGroup(mask,allSources,bounded)&&(!nodeDynamic||!RtrNodeHasUnseenGroup(mask,dynamicSources,bounded))){
                 float3 upper=RtrNodeUpperBound(node,receiver.position,linearL1);
-                supported=RtrNodeCanImprove(mask,upper,allSources,bounded)||(nodeDynamic&&RtrNodeCanImprove(mask,upper,dynamicSources,bounded));}}
+                supported=RtrNodeCanImprove(mask,upper,allSources,bounded)||(nodeDynamic&&RtrNodeCanImprove(mask,upper,dynamicSources,bounded));if(!supported)RtrLocalSkipped(node);}}
         if(supported&&node.upper.w<0){
             uint deferred=uint(node.lower.w),first=uint(node.left.w);
             if(bounded){RtrNode a=t_SourceTree[deferred],b=t_SourceTree[first];
@@ -759,7 +989,7 @@ bool RtrRegionLookup(float3 position,out uint start,out uint count)
     }
     return false;
 }
-void RtrSparseLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3 dynamic,out bool staticCovered,bool needDynamic=true,bool primary=false,bool needStaticCoverage=false)
+void RtrSparseLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3 dynamic,out bool staticCovered,bool needDynamic=true,bool primary=false,bool needStaticCoverage=false,bool hostTargetOnly=false)
 {
     local=dynamic=0;staticCovered=false;uint count=uint(t_Sources[0].position.x);if(count==0)return;
 #if defined(RTR_ALL_DYNAMIC) && RTR_ALL_DYNAMIC
@@ -768,8 +998,28 @@ void RtrSparseLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3
     bool allDynamic=t_Sources[0].direction.x!=0;
     bool separateDynamic=needDynamic&&!allDynamic&&t_Sources[0].direction.y==0;
 #endif
+    // Host response consumes local when a static source has positive pre-shadow support.
+    // Otherwise every nonzero channel winner is dynamic, in every group.
+#if RTR_MAX_COMPOSITION == 2 && !RTR_WORK_STATISTICS && !defined(RTR_TERMINAL_PROBE)
+    bool hostChannelMax=hostTargetOnly && needStaticCoverage;
+#else
+    const bool hostChannelMax=false;
+#endif
     needStaticCoverage=needStaticCoverage&&!allDynamic;
     RtrSourceGroups allSources=(RtrSourceGroups)0,dynamicSources=(RtrSourceGroups)0;
+#if defined(RTR_CONTOUR_LIGHT_SET) && RTR_MAX_COMPOSITION == 2 && RTR_LIGHT_GROUP_CAPACITY == 1
+    if(primary&&rtrContourSeedsValid){
+        uint seeds[6];
+        seeds[0]=rtrContourAllSeeds.x;seeds[1]=rtrContourAllSeeds.y;seeds[2]=rtrContourAllSeeds.z;
+        seeds[3]=rtrContourDynamicSeeds.x;seeds[4]=rtrContourDynamicSeeds.y;seeds[5]=rtrContourDynamicSeeds.z;
+        [unroll]for(uint i=0;i<6;++i){
+            uint encoded=seeds[i];bool duplicate=false;
+            [unroll]for(uint j=0;j<i;++j)duplicate|=seeds[j]==encoded;
+            if(encoded!=0&&encoded<=count&&!duplicate)
+                RtrEvaluateSource(receiver,encoded-1,separateDynamic,allSources,dynamicSources,staticCovered,needStaticCoverage);
+        }
+    }
+#endif
 #if RTR_SOURCE_HISTORY
     bool history=primary&&(g.publication.w&8)!=0;
     if(history){[unroll]for(uint group=0;group<RTR_LIGHT_GROUP_CAPACITY;group++){
@@ -783,25 +1033,86 @@ void RtrSparseLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3
     // Resolve lookup before evaluating any roots. A fallback therefore cannot
     // accumulate an already visited region a second time.
     bool found=regional&&RtrRegionLookup(receiver.position,start,regionalCount);
+#ifdef RTR_CONTOUR_LIGHT_SET
+    found=found&&!rtrUseContourLights;
+    uint roots=1;
+    const uint globalCount=uint(t_Sources[0].extent.y),base=uint(t_Sources[0].cone.z);
+    if(found){RtrCount(7);if(regionalCount==0)RtrCount(8);roots=globalCount+regionalCount;}
+    else {RtrCount(9);}
+    [loop]for(uint i=0;i<roots;i++){
+        uint root=uint(t_Sources[0].position.y);
+        if(found){bool globalRoot=i<globalCount;root=RtrRegionWord(base,globalRoot?i:start+i-globalCount);
+            RtrCount(10);if(globalRoot)RtrCount(11);}
+        RtrTraverseSparse(receiver,root,count,separateDynamic,bounded,linearL1,allSources,dynamicSources,staticCovered,needStaticCoverage,hostChannelMax);
+    }
+#else
     if(found){
         RtrCount(7);if(regionalCount==0)RtrCount(8);
         uint globalCount=uint(t_Sources[0].extent.y),base=uint(t_Sources[0].cone.z);
         for(uint i=0;i<globalCount+regionalCount;i++){
             bool globalRoot=i<globalCount;uint root=RtrRegionWord(base,globalRoot?i:start+i-globalCount);
             RtrCount(10);if(globalRoot)RtrCount(11);
-            RtrTraverseSparse(receiver,root,count,separateDynamic,bounded,linearL1,allSources,dynamicSources,staticCovered,needStaticCoverage);
+            RtrTraverseSparse(receiver,root,count,separateDynamic,bounded,linearL1,allSources,dynamicSources,staticCovered,needStaticCoverage,hostChannelMax);
         }
     }else{
-        RtrCount(9);RtrTraverseSparse(receiver,uint(t_Sources[0].position.y),count,separateDynamic,bounded,linearL1,allSources,dynamicSources,staticCovered,needStaticCoverage);
+        RtrCount(9);RtrTraverseSparse(receiver,uint(t_Sources[0].position.y),count,separateDynamic,bounded,linearL1,allSources,dynamicSources,staticCovered,needStaticCoverage,hostChannelMax);
     }
+#endif
 #if RTR_SOURCE_HISTORY
     if(history){[unroll]for(uint group=0;group<RTR_LIGHT_GROUP_CAPACITY;group++)u_SourceWinners[uint3(rtrSourcePixel,group)]=allSources.slots[group];}
 #endif
-    local=RtrGroupTotal(allSources);dynamic=needDynamic&&allDynamic?local:RtrGroupTotal(dynamicSources);
+    local=RtrGroupTotal(allSources);
+    dynamic=hostChannelMax || (needDynamic && allDynamic) ? local : RtrGroupTotal(dynamicSources);
+#if defined(RTR_CONTOUR_LIGHT_SET) && RTR_MAX_COMPOSITION == 2 && RTR_LIGHT_GROUP_CAPACITY == 1
+    if(primary){
+        rtrContourAllSeeds=allSources.channelWinners[0];
+        rtrContourDynamicSeeds=dynamicSources.channelWinners[0];
+        rtrContourSeedsValid=true;
+    }
+#endif
 }
-void RtrLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3 dynamic,out bool staticCovered,bool needDynamic=true,bool primary=false,bool needStaticCoverage=false)
+void RtrLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3 dynamic,out bool staticCovered,bool needDynamic=true,bool primary=false,bool needStaticCoverage=false,bool hostTargetOnly=false)
 {
-    RtrSparseLocalWithCoverage(receiver,local,dynamic,staticCovered,needDynamic,primary,needStaticCoverage);
+#if defined(RTR_APERTURE_FIELD) && !RTR_APERTURE_BUILD
+    float3 softField,hardField;bool expectedCoverage,smooth;
+    int edge;float litScore;
+    float fieldWeight=1;
+#ifdef RTR_CONTOUR_GAIN_ONLY
+    fieldWeight=1-smoothstep(.020,.031,receiver.distance/max(float(g.grid.y),1.));
+#endif
+    bool cached=fieldWeight>0&&primary&&hostTargetOnly&&rtrWatchLocal&&RtrReadAperture(receiver,softField,hardField,smooth,expectedCoverage,edge,litScore);
+    if(cached&&fieldWeight<1)smooth=false;
+    if(cached&&smooth){
+        local=dynamic=softField;staticCovered=expectedCoverage;rtrLocalKey=RTR_AMBIGUOUS_LIGHT;
+        if(edge>=int(RTR_LIT_HINT)){rtrLitHint=uint(edge)-RTR_LIT_HINT;rtrLitScore=litScore;}
+        else if(edge!=0){rtrLocalKey=uint(abs(edge));rtrLocalSide=edge<0?-1:1;if(edge>0){rtrLitHint=rtrLocalKey;rtrLitScore=litScore;}}
+    }
+    else{
+        uint key=rtrLocalKey,hint=rtrLitHint;int side=rtrLocalSide;float score=rtrLitScore;
+        bool moved=rtrMovingCoverage,unresolved=rtrUnresolvedCoverage,complex=rtrComplexCoverage;
+        // One compiled traversal. If the centre disagrees with the field,
+        // discard its tags and repeat once without using the field.
+        [loop]for(;;){
+            rtrUseMeasuredCenter=cached;
+            RtrSparseLocalWithCoverage(receiver,local,dynamic,staticCovered,needDynamic,primary,needStaticCoverage,hostTargetOnly);
+            rtrUseMeasuredCenter=false;
+            if(!cached||expectedCoverage==staticCovered)break;
+            rtrLocalKey=key;rtrLocalSide=side;rtrLitHint=hint;rtrLitScore=score;
+            rtrMovingCoverage=moved;rtrUnresolvedCoverage=unresolved;rtrComplexCoverage=complex;cached=false;
+        }
+        if(cached){
+            // Reuse only the aperture correction on a changing plane, not the
+            // interpolated centre shadow. The measured centre owns hard detail.
+            float3 corrected=max(0,local+softField-hardField);
+            float3 resolved=lerp(corrected,softField,smoothstep(.015,.065,abs(local-hardField)));
+            resolved=lerp(local,resolved,fieldWeight);
+            if(any(abs(resolved-local)>.0005)){rtrLocalKey=RTR_AMBIGUOUS_LIGHT;rtrLitHint=0;}
+            local=dynamic=resolved;
+        }
+    }
+#else
+    RtrSparseLocalWithCoverage(receiver,local,dynamic,staticCovered,needDynamic,primary,needStaticCoverage,hostTargetOnly);
+#endif
 #ifndef RTR_ANALYTIC_LIGHTS
 #define RTR_ANALYTIC_LIGHTS 1
 #endif
@@ -823,7 +1134,10 @@ void RtrLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3 dynam
             if(light.position.w==2){float cosine=dot(light.direction.xyz,-direction);attenuation*=light.cone.x==light.cone.y?step(light.cone.y,cosine):smoothstep(light.cone.y,light.cone.x,cosine);}}
         if(dot(receiver.normal,direction)<=0)continue;
         float3 contribution=light.color.rgb*light.color.w*attenuation;
-        if(light.cone.z>0)contribution*=RtrShadow(receiver,direction,distance);
+        if(any(contribution>0))RtrLocalCandidate(RtrAnalyticEdgeKey(index));
+        if(light.cone.z>0){float3 visibility=RtrShadow(receiver,direction,distance);
+            if(light.position.w==1)RtrLocalVisibility(RtrAnalyticEdgeKey(index),visibility,contribution);
+            contribution*=visibility;}
         // SceneLight has no baked-baseline layer; its declared additive sources are dynamic.
         local+=contribution;dynamic+=contribution;
     }
@@ -924,7 +1238,7 @@ bool RtrSunIsPrimary()
 
 void RtrStoreSunEvidence(uint2 pixel,bool valid,RtrReceiver receiver)
 {
-    if((g.grid.z&32)!=0)
+    if((g.grid.z&(32|256))!=0)
         u_SunEvidence[pixel]=valid&&rtrSunClass!=0?float4(receiver.distance*rtrSunClass,receiver.geometricNormal):0;
 }
 
@@ -940,7 +1254,7 @@ float3 RtrDiffuseSkyBlocked(RtrReceiver receiver)
     static const float3 directions[2]={float3(.42,.8,.4289522),float3(-.42,.8,-.4289522)};
     float3 blocked=0;
     float weight=0;
-#ifdef RTR_NO_LOCAL_LIGHTS
+#if defined(RTR_NO_LOCAL_LIGHTS) || defined(RTR_CONTOUR_GAIN_ONLY)
     [loop]for(uint i=0;i<2;i++){
 #else
     [unroll]for(uint i=0;i<2;i++){
@@ -950,7 +1264,17 @@ float3 RtrDiffuseSkyBlocked(RtrReceiver receiver)
             RayDesc ray;ray.Origin=receiver.position+receiver.geometricNormal*g.gi.z;
             ray.Direction=directions[i];ray.TMin=g.gi.z;ray.TMax=max(g.gi.z,g.skyOcclusion.y);
             uint partial;
-            blocked+=cosine*(1-RtrShadowRaySample(ray,0,false,partial));
+            float3 visibility;
+#ifdef RTR_SPARSE_VISIBILITY
+            [branch]if(!RtrReadVisibility(2+i,receiver.position,ray.Direction,ray.TMax,visibility)){
+                rtrCacheableShadow=true;
+#endif
+                visibility=RtrShadowRaySample(ray,0,false,partial);
+#ifdef RTR_SPARSE_VISIBILITY
+                RtrRecordVisibility(2+i,visibility);
+            }
+#endif
+            blocked+=cosine*(1-visibility);
             weight+=cosine;
         }
     }
@@ -991,10 +1315,14 @@ float3 RtrReflectedLight(RtrReceiver hit,bool resolveLighting)
         [branch]if(resolveLighting){
             float3 local,dynamic;
             bool covered;
-            RtrLocalWithCoverage(hit,local,dynamic,covered,true,false,true);
+            RtrLocalWithCoverage(hit,local,dynamic,covered,true,false,true,true);
             float3 sunVisibility=1,moonVisibility=1;
-            if(g.sun.w>0&&dot(hit.normal,g.sun.xyz)>0) sunVisibility=RtrShadow(hit,g.sun.xyz,1e20);
-            if(g.moon.w>0&&dot(hit.normal,g.moon.xyz)>0) moonVisibility=RtrShadow(hit,g.moon.xyz,1e20);
+            bool skyResponds=hit.baseline.y!=0 && (g.style.moonAndMode.w<3 || hit.baseline.x!=1);
+#ifdef RTR_TERMINAL_PROBE
+            skyResponds=skyResponds || rtrProbeSelected;
+#endif
+            if(skyResponds && g.sun.w>0&&dot(hit.normal,g.sun.xyz)>0) sunVisibility=RtrShadow(hit,g.sun.xyz,1e20);
+            if(skyResponds && g.moon.w>0&&dot(hit.normal,g.moon.xyz)>0) moonVisibility=RtrShadow(hit,g.moon.xyz,1e20);
 #ifdef RTR_TERMINAL_PROBE
             RTR_TERMINAL_PROBE(29,covered?1:0,float4(local,hit.baseline.x));
             RTR_TERMINAL_PROBE(30,0,float4(dynamic,hit.baseline.y));
@@ -1053,40 +1381,82 @@ float3 RtrFilmEnvironment(RtrReceiver receiver,float3 view,float film,float film
     return filmWeight*radiance;
 }
 
-float3 RtrDirectGain(RtrReceiver receiver)
+#ifdef RTR_CONTOUR_GAIN_ONLY
+static bool rtrSampleOpaqueFootprint=false;
+static bool rtrSampleChromaticFootprint=false;
+#endif
+float3 RtrDirectVisibility(RtrReceiver receiver,float3 direction,uint light)
+{
+#ifdef RTR_CONTOUR_GAIN_ONLY
+    if((g.fogControl.y>0||rtrSampleOpaqueFootprint||rtrSampleChromaticFootprint)&&((light==0)==RtrSunIsPrimary())){
+        // Four fixed equal-area sectors of the emitter disc. Match its
+        // second moment without reorienting the sample pattern with the eye.
+        float3 u=RtrNormalize(cross(direction,abs(direction.y)<.95?float3(0,1,0):float3(1,0,0)));
+        float3 v=cross(direction,u);float3 sum=0;
+        [loop]for(uint k=0;k<4;++k){
+            float3 offset=(k<2?u:v)*((k&1)?-.70710678:.70710678);
+            RtrReceiver sample=receiver;
+            if(rtrSampleOpaqueFootprint||rtrSampleChromaticFootprint){
+                const float2 rotated[4]={float2(-.375,-.125),float2(.375,.125),float2(-.125,.375),float2(.125,-.375)};
+                const float2 quadrants[4]={float2(-.25,-.25),float2(.25,.25),float2(-.25,.25),float2(.25,-.25)};
+                float2 tap=rtrSampleChromaticFootprint?quadrants[k]:rotated[k];
+                sample.position+=rtrReceiverDx*tap.x+rtrReceiverDy*tap.y;
+            }
+            sum+=RtrShadow(sample,RtrNormalize(direction+g.fogControl.y*offset),1e20);
+        }
+        return sum*.25;
+    }
+#endif
+    float3 visibility;
+#ifdef RTR_SPARSE_VISIBILITY
+    [branch]if(RtrReadVisibility(light,receiver.position,direction,1e20,visibility))return visibility;
+    rtrCacheableShadow=true;
+#endif
+    visibility=RtrShadow(receiver,direction,1e20);
+#ifdef RTR_SPARSE_VISIBILITY
+    RtrRecordVisibility(light,visibility);
+#endif
+    return visibility;
+}
+void RtrResetDirectEvidence()
 {
     rtrDirectionalSpecular=0;
     rtrSunClass=0;
-    if(g.style.moonAndMode.w==4&&receiver.diffuseWeight<=0)return 1;
-    float3 gain=1;
-#ifndef RTR_DIRECT_ONLY
-    if((g.grid.z&1)!=0)
+    rtrLocalKey=0;rtrLocalSide=0;rtrWatchLocal=false;rtrLitHint=0;rtrLitScore=0;
+#ifdef RTR_POINT_SOURCE_TRACE
+    rtrDirectEntered=true;
 #endif
-    {
-        bool response=g.style.moonAndMode.w>=2,staticCovered;
-        float3 local=0,dynamic=0;
-        staticCovered=false;
-#ifndef RTR_NO_LOCAL_LIGHTS
-        RtrLocalWithCoverage(receiver,local,dynamic,staticCovered,true,true,response);
+}
+void RtrBeginLocalLighting(RtrReceiver receiver)
+{
+    rtrWatchLocal=(receiver.coverageTraits&RtrPointEdgeReceiver)!=0&&dot(receiver.normal,receiver.geometricNormal)>.99999;
+#ifdef RTR_POINT_SOURCE_TRACE
+    rtrTagEnabled=rtrWatchLocal;
 #endif
+}
+
+float3 RtrGainFromLocalLight(RtrReceiver receiver,float3 local,float3 dynamic,bool staticCovered)
+{
+        rtrWatchLocal=false;
+        bool response=g.style.moonAndMode.w>=2;
         float3 sunVisibility=1,moonVisibility=1;
-#ifdef RTR_NO_LOCAL_LIGHTS
+#if defined(RTR_NO_LOCAL_LIGHTS) || defined(RTR_CONTOUR_GAIN_ONLY)
         // Keep a single copy of the inline ray traversal in the directional
         // PSO. Unrolling two lights and four coverage taps greatly increases
         // driver compilation time without changing the set of rays.
         [loop]for(uint light=0;light<2;++light){
             const float4 source=light==0?g.sun:g.moon;
             if(source.w<=0||dot(receiver.normal,source.xyz)<=0)continue;
-            const float3 visibility=RtrShadow(receiver,source.xyz,1e20);
+            const float3 visibility=RtrDirectVisibility(receiver,source.xyz,light);
             if(light==0)sunVisibility=visibility;else moonVisibility=visibility;
         }
 #else
         if(g.sun.w>0&&dot(receiver.normal,g.sun.xyz)>0){
-            sunVisibility=RtrShadow(receiver,g.sun.xyz,1e20);
+            sunVisibility=RtrDirectVisibility(receiver,g.sun.xyz,0);
         }
-        if(g.moon.w>0&&dot(receiver.normal,g.moon.xyz)>0)moonVisibility=RtrShadow(receiver,g.moon.xyz,1e20);
+        if(g.moon.w>0&&dot(receiver.normal,g.moon.xyz)>0)moonVisibility=RtrDirectVisibility(receiver,g.moon.xyz,1);
 #endif
-        if((g.grid.z&32)!=0&&receiver.opacity>=.99&&(g.sun.w>0||g.moon.w>0)){
+        if((g.grid.z&(32|256))!=0&&receiver.opacity>=.99&&(g.sun.w>0||g.moon.w>0)){
             bool useSun=RtrSunIsPrimary();
             float3 direction=useSun?g.sun.xyz:g.moon.xyz;
             if(dot(receiver.geometricNormal,direction)>.005&&dot(receiver.normal,direction)>0){
@@ -1095,6 +1465,7 @@ float3 RtrDirectGain(RtrReceiver receiver)
                 else if(all(visibility==1))rtrSunClass=1;
             }
         }
+#ifndef RTR_CONTOUR_GAIN_ONLY
         if((g.grid.z&16)!=0){
             float3 view=RtrNormalize(g.cameraNear.xyz-receiver.position);
             float influence=saturate(receiver.visibility)*(1-saturate(receiver.fog));
@@ -1118,13 +1489,38 @@ float3 RtrDirectGain(RtrReceiver receiver)
             if(g.moon.w>0&&any(moonVisibility>0))rtrDirectionalSpecular+=RtrDirectionalReflection(receiver,view,g.moon.xyz)*g.style.moonAndMode.rgb*moonVisibility*g.moon.w;
             rtrDirectionalSpecular*=influence;
         }
+#endif
         float3 skyBlocked=RtrDiffuseSkyBlocked(receiver);
-        gain=response?RtrHostResponseGain(receiver,local,dynamic,staticCovered,sunVisibility,moonVisibility,skyBlocked)
+        float3 gain=response?RtrHostResponseGain(receiver,local,dynamic,staticCovered,sunVisibility,moonVisibility,skyBlocked)
             :RtrStyleGain(g.style,receiver.baseline,receiver.visibility,receiver.fog,local,dynamic,g.sun.w,sunVisibility,g.moon.w,moonVisibility);
         if(!response)gain=max(g.style.limits.x,gain-skyBlocked*receiver.baseline.y*(1-receiver.baseline.x)*receiver.visibility*(1-receiver.fog));
-    }
-    rtrCoverageFiltering=false;
-    return gain;
+        rtrCoverageFiltering=false;
+        return gain;
+}
+
+float3 RtrDirectGain(RtrReceiver receiver)
+{
+    RtrResetDirectEvidence();
+    if(g.style.moonAndMode.w==4&&receiver.diffuseWeight<=0)return 1;
+#ifndef RTR_DIRECT_ONLY
+    if((g.grid.z&1)==0){rtrCoverageFiltering=false;return 1;}
+#endif
+    float3 local=0,dynamic=0;
+    bool staticCovered=false;
+#ifndef RTR_NO_LOCAL_LIGHTS
+    RtrBeginLocalLighting(receiver);
+    bool response=g.style.moonAndMode.w>=2;
+    RtrLocalWithCoverage(receiver,local,dynamic,staticCovered,true,true,response,response);
+#if defined(RTR_APERTURE_FIELD) && !RTR_APERTURE_BUILD && !defined(RTR_CONTOUR_GAIN_ONLY)
+    // Host response uses exactly one of these two channels. Preserve its
+    // support bit independently of energy (a shadowed static source counts).
+    // This is a current-frame irradiance measurement. A cutout along the
+    // light path affects the integral, not the validity of the measurement.
+    if(dot(receiver.normal,receiver.geometricNormal)>.99999)
+        rtrReceiverLighting=float4(saturate(staticCovered?local:dynamic),staticCovered?1:-1);
+#endif
+#endif
+    return RtrGainFromLocalLight(receiver,local,dynamic,staticCovered);
 }
 void RtrEvaluateReceiver(RtrReceiver receiver,out float3 gain,out float3 indirect)
 {

@@ -10,10 +10,10 @@ The resulting blobs are for a separate Donut ShaderFactory rooted at that path.
 param(
     [string]$SdkRoot='build/upstream-rtxpt/source',
     [string]$ShaderMakeExecutable='build/upstream-rtxpt/source/bin/ShaderMake.exe',
-    [string]$DxcExecutable='build/upstream-rtxpt/source/External/dxc/build/native/bin/x64/dxc.exe',
+    [string]$DxcExecutable='build/toolchain/dxc-1.10.2611/bin/x64/dxc.exe',
     [string]$RuntimeDirectory='build/upstream-rtxpt/runtime/rtxpt_v.1.9.0_binaries/bin',
     [string]$ShaderName='',
-    [ValidateRange(1,16)][int]$Jobs=12,
+    [ValidateRange(1,24)][int]$Jobs=8,
     [ValidateRange(1,10)][double]$MemoryLimitGB=10,
     [switch]$CheckPaths
 )
@@ -22,7 +22,15 @@ $ErrorActionPreference='Stop'
 $repo=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $identity=& (Join-Path $PSScriptRoot 'Assert-RtxptUpstream.ps1') -SdkRoot $SdkRoot
 $sdk=(Resolve-Path -LiteralPath ([IO.Path]::GetFullPath($SdkRoot,$repo))).Path
-$compiler=(Resolve-Path -LiteralPath ([IO.Path]::GetFullPath($DxcExecutable,$repo))).Path
+$compilerPath=[IO.Path]::GetFullPath($DxcExecutable,$repo)
+if(!(Test-Path -LiteralPath $compilerPath -PathType Leaf)){
+    $defaultCompilerPath=[IO.Path]::GetFullPath('build/toolchain/dxc-1.10.2611/bin/x64/dxc.exe',$repo)
+    if($CheckPaths -or ![string]::Equals($compilerPath,$defaultCompilerPath,[StringComparison]::OrdinalIgnoreCase)){
+        throw ('DXC compiler does not exist: '+$compilerPath)
+    }
+    & (Join-Path $PSScriptRoot 'Install-Dxc.ps1') | Out-Null
+}
+$compiler=(Resolve-Path -LiteralPath $compilerPath).Path
 $shaderMake=(Resolve-Path -LiteralPath ([IO.Path]::GetFullPath($ShaderMakeExecutable,$repo))).Path
 $source=(Resolve-Path -LiteralPath (Join-Path $repo 'renderer-rtxpt/src/main/cpp')).Path
 $manifest=(Resolve-Path -LiteralPath (Join-Path $source 'AdapterShaders.cfg')).Path

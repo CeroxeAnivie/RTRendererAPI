@@ -198,7 +198,7 @@ public final class RtxptBentTransmissionNativeSelfTest {
                         : NativeLightingPublication.Instance.receiver(BLOCKER));
             }
             require(renderer.apply(scene.build()).acceptedSceneRevision() == revision, "Scene rejected: " + name);
-            lighting.publishLightingAttributes(new NativeLightingPublication(revision, roles, List.of(), null, null));
+            lighting.publishLightingAttributes(new NativeLightingPublication(revision, roles, List.of(), null, null, null));
             renderer.submit(RenderFrameRequest.builder(revision, SIZE, SIZE, CAMERA).minimumSceneRevision(revision).build());
             access.awaitIdle();
             try (var lease = lighting.acquireLightingFrame().orElseThrow()) {

@@ -1,4 +1,5 @@
 #include "../../main/cpp/rtxpt_directional_medium_bounds.h"
+#include "../../main/cpp/rtxpt_contour_caster_index.h"
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -12,6 +13,26 @@ static void require(bool condition,const char* message){
 }
 
 int main(){
+    // Along +Z, a footprint contains any point in [x0,x1]. A thin pane in
+    // that interval must survive culling even when its centre ray misses.
+    DirectionalMediumBounds casters;
+    rtr::optical::ContourCasterIndex index;
+    const auto intersects=[&](float x0,float x1){
+        auto nodes=index.Build(casters.Rows());bool hit=false;
+        for(uint32_t i=0;i<nodes.front().end;){auto& n=nodes[i];
+            require(n.end>i&&n.end<=nodes.size(),"invalid threaded subtree");
+            if(n.upper.x<x0||n.lower.x>x1||n.upper.z<0){i=n.end;continue;}
+            if(n.leaf){hit=true;break;}++i;
+        }
+        return hit;
+    };
+    require(!intersects(-1,1),"empty caster index is not empty");
+    for(int x=-8;x<=8;++x)casters.Set(std::to_string(x),dm::box3(dm::float3(x+.4f,0,1),dm::float3(x+.45f,1,2)));
+    for(int x=-8;x<=8;++x){
+        require(!intersects(float(x),float(x)),"ray outside thin geometry was not culled");
+        require(intersects(x-.48f,x+.48f),"footprint containing a missed thin caster was dropped");
+    }
+    casters.Erase("0");require(!intersects(-.48f,.48f),"retired caster remains in index");
     const dm::box3 local(dm::float3(-1,-2,-3),dm::float3(1,2,3));
     const float pose[12]={0,-2,0,4, 3,0,0,-10, 0,0,.5f,2};
     const auto transformed=TransformDirectionalMediumBounds(local,pose,.125f);

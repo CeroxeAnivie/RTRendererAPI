@@ -41,7 +41,7 @@ public final class RtxptReceiverTransportNativeSelfTest {
                 renderer.apply(tx.build());
                 var overrides=override(step);
                 lighting.publishLightingAttributes(new NativeLightingPublication(step,List.of(NativeLightingPublication.Instance.receiver(receiverInstance),NativeLightingPublication.Instance.shadowOnly(casterInstance)),
-                    overrides==null?List.of():List.of(new NativeLightingPublication.MeshBaseline(receiver,overrides)),null,null));
+                    overrides==null?List.of():List.of(new NativeLightingPublication.MeshBaseline(receiver,overrides)),null,null, null));
                 renderer.submit(RenderFrameRequest.builder(step,SIZE,SIZE,CameraState.lookAt(0,0,3,0,0,0).build()).minimumSceneRevision(step).build());access.awaitIdle();
                 try(var frame=lighting.acquireLightingFrame().orElseThrow()){require(frame.frame().sequence()==step&&frame.frame().attributeGeneration()==step,"Stale receiver publication");}
                 for(int plane=0;plane<2;plane++){

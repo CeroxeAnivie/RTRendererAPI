@@ -1,6 +1,8 @@
 # External adapter plus independently audited upstream integration variants.
 include("${CMAKE_CURRENT_LIST_DIR}/../../../../tools/RtxptProgressPatch.cmake")
 rtr_apply_authorized_progress_patch()
+include("${CMAKE_CURRENT_LIST_DIR}/../../../../tools/RtxptPackagedShaders.cmake")
+rtr_apply_packaged_shader_variants()
 include("${CMAKE_CURRENT_LIST_DIR}/../../../../tools/RtxptOfflinePatch.cmake")
 rtr_apply_authorized_offline_preferences_patch()
 include("${CMAKE_CURRENT_LIST_DIR}/../../../../tools/RtxptPipelineCachePatch.cmake")
@@ -43,6 +45,13 @@ set_target_properties(rtr_resource_protocol_selftest PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/adapter-tests")
 
 set(rtr_cpu_test_dir "${CMAKE_CURRENT_LIST_DIR}/../../test/cpp")
+add_executable(RtrDirectVisibilitySelfTest EXCLUDE_FROM_ALL "${rtr_cpu_test_dir}/RtrDirectVisibilitySelfTest.cpp")
+target_compile_features(RtrDirectVisibilitySelfTest PRIVATE cxx_std_20)
+target_link_libraries(RtrDirectVisibilitySelfTest PRIVATE donut_core nvrhi)
+set_target_properties(RtrDirectVisibilitySelfTest PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/adapter-tests"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/adapter-tests")
+add_custom_target(RtrDirectVisibilitySelfTest_check COMMAND "$<TARGET_FILE:RtrDirectVisibilitySelfTest>" DEPENDS RtrDirectVisibilitySelfTest VERBATIM)
 add_executable(RtrAuthoredNodeGroupsSelfTest EXCLUDE_FROM_ALL
     "${CMAKE_CURRENT_LIST_DIR}/rtxpt_dense_graph_refresh.cpp"
     "${rtr_cpu_test_dir}/RtrAuthoredNodeGroupsSelfTest.cpp")
@@ -56,7 +65,7 @@ set_target_properties(RtrAuthoredNodeGroupsSelfTest PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/adapter-tests"
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/adapter-tests")
 add_custom_target(rtr_optical_cpu_check)
-foreach(test IN ITEMS RtrDielectricProbeProjectionSelfTest RtrDirectionalFluxGridSelfTest RtrFiniteOpticalEmissionSelfTest)
+foreach(test IN ITEMS RtrDielectricProbeProjectionSelfTest RtrDirectionalFluxGridSelfTest RtrFiniteOpticalEmissionSelfTest RtrPointProjectionSelfTest)
     add_executable(${test} EXCLUDE_FROM_ALL "${rtr_cpu_test_dir}/${test}.cpp")
     target_compile_features(${test} PRIVATE cxx_std_20)
     target_compile_definitions(${test} PRIVATE NOMINMAX)

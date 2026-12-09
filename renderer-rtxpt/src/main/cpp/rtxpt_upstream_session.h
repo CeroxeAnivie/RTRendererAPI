@@ -337,8 +337,15 @@ private:
                 }
             }, [&](auto&, auto) {
                 if (!active || !actionsApplied || !application.Renderer().IsSceneLoaded() ||
-                    application.Renderer().HasAsyncLoadingInProgress()) {RtrGpuProfile::FrameBoundary();return;}
+                    application.Renderer().HasAsyncLoadingInProgress()) {
+                    auto& pass=application.Renderer().lighting;
+                    pass.visibilityHistory.Finish(frameSequence,pass.sequence,RtrVisibilityTrace::NotRendered);
+                    pass.apertureField.Finish(false);
+                    RtrGpuProfile::FrameBoundary();return;
+                }
                 if (m_afterRender) m_afterRender(application);
+                application.Renderer().lighting.visibilityHistory.Finish(frameSequence,application.Renderer().lighting.sequence);
+                application.Renderer().lighting.apertureField.Finish(true);
                 RtrGpuProfile::FrameBoundary();
                 if(frameRequestBegin){
                     const auto ownerEnd=RtrDiagnostics::Now();
@@ -369,6 +376,8 @@ private:
             try {
                 application.RunMainLoop();
             } catch (...) {
+                auto& pass=application.Renderer().lighting;
+                pass.visibilityHistory.Finish(frameSequence,pass.sequence,RtrVisibilityTrace::Failed);
                 RtrGpuProfile::Shutdown();
                 application.End();
                 throw;

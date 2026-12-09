@@ -71,6 +71,30 @@ bool RtrFindOpticalHit(RayDesc ray,uint roles,out RtrOpticalHit hit,
     return true;
 }
 
+// The exterior primary ray has no previous boundary. If the TLAS separates
+// media, every triangle in this mask is a boundary, so hardware can select
+// the nearest one without returning each candidate to the shader.
+bool RtrFirstMedium(RayDesc ray,out RtrOpticalHit hit){
+    if((g.publication.w&64u)==0)return RtrFindOpticalHit(ray,RtrMediumRole,hit);
+    RayQuery<RAY_FLAG_FORCE_OPAQUE|RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(t_Scene,0,RtrMediumRole,ray);while(q.Proceed()){}
+    hit=(RtrOpticalHit)0;if(q.CommittedStatus()!=COMMITTED_TRIANGLE_HIT)return false;
+    hit.instance=q.CommittedInstanceIndex();hit.geometry=q.CommittedGeometryIndex();hit.primitive=q.CommittedPrimitiveIndex();
+    hit.distance=q.CommittedRayT();hit.barycentrics=q.CommittedTriangleBarycentrics();hit.worldToObject=q.CommittedWorldToObject3x4();
+    hit.surface=RtrSurfaceIndex(t_GeometryBaselines[t_Instances[hit.instance].firstGeometryIndex+hit.geometry],hit.primitive);
+    return true;
+}
+
+// Only existence is consumed here. Keep exactly the same facing, opacity and
+// cutout test as the nearest-receiver query, but stop at the first match.
+bool RtrHasOpticalReceiver(RayDesc ray){
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE|RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES|RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(t_Scene,0,RtrQueryMask(RtrReceiverRole),ray);
+    while(q.Proceed())if(RtrAcceptCandidate(q.CandidateInstanceIndex(),q.CandidateGeometryIndex(),q.CandidatePrimitiveIndex(),
+            q.CandidateTriangleBarycentrics(),q.CandidateTriangleFrontFace(),RtrReceiverRole))q.CommitNonOpaqueTriangleHit();
+    return q.CommittedStatus()==COMMITTED_TRIANGLE_HIT;
+}
+
 float3 RtrOpticalOutward(uint instance,uint geometry,uint primitive)
 {
     InstanceData data=t_Instances[instance];
@@ -194,6 +218,17 @@ bool RtrOpticalApply(inout RtrDielectricStack stack,uint2 side,bool entering)
 bool RtrOpticalCross(RtrDielectricStack incident,RtrOpticalEvent event,out RtrDielectricStack transmitted)
 {
     transmitted=incident;
+    // A lone interface has no priority or coincidence to sort. A volume's
+    // canonical surface is a function of its instance, including mixed face materials.
+    if(event.entryCount==0 && event.exitCount==1 && incident.count==1){
+        if(incident.entries[0].volumeId!=event.exits[0].y)return false;
+        transmitted.count=0;return true;
+    }
+    if(event.entryCount==1 && event.exitCount==0 && incident.count==0){
+        uint2 side=event.entries[0];
+        transmitted.entries[0]=RtrOpticalBoundary(side.x,side.y);
+        transmitted.count=1;return true;
+    }
     [loop]for(uint i=0;i<event.exitCount;++i)
         if(!RtrOpticalApply(transmitted,event.exits[i],false))return false;
     [loop]for(uint i=0;i<event.entryCount;++i)

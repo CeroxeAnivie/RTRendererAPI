@@ -21,6 +21,8 @@
 
 NativeLighting、Sparse 和共享同步作为外部桥接能力提供，不等同于 RTXPT 原生光照算法。共享输出须核对 sequence、scene revision、attribute generation、clock、格式与尺寸，并按 GPU completion 归还租约。
 
+`NativeLightingPublication` 统一使用六参数构造器。从五参数调用迁移时，在末尾传入 `null`，继续沿用已发布的宿主光照响应表。
+
 有限光照的 DLSS Ray Reconstruction 通过 `NativeLightingControl.lightingReconstruction(DLSS_RR)` 显式选择；先用 `openNativeLighting(...)` 建立会话，再在首帧前设置。不再提供 `openReconstructedNativeLighting(...)` 快捷入口。
 
 `SparseLightSource` 的自定义构造统一使用完整参数。点光源仍可通过 `SparseLightSource.point(...)` 创建。迁移省略可见性半径的旧调用时，传 `-1` 沿用发光体自身尺寸。省略可见性、衰减和层的旧调用分别补 `NEAREST_POINT`、`INVERSE_SQUARE_FINITE` 和 `STATIC`。

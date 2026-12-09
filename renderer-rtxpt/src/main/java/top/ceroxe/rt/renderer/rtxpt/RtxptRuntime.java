@@ -51,6 +51,11 @@ public final class RtxptRuntime {
     /**
      * Returns the JNI Invocation host executable used as the consumer's process.
      * @return absolute executable path
+     * @throws IllegalStateException if the consumer installed the player-only runtime without development tools
      */
-    public static Path jvmHostExecutable() { return binDirectory().resolve("rtrenderer_jvm_host.exe"); }
+    public static Path jvmHostExecutable() {
+        Path host = binDirectory().resolve("rtrenderer_jvm_host.exe");
+        if (!Files.isRegularFile(host)) throw new IllegalStateException("The player runtime does not include the development JVM host");
+        return host;
+    }
 }

@@ -5,11 +5,9 @@
 #include "rtxpt_fence.h"
 #include "rtxpt_gpu_profile.h"
 
-// HDR/AOV packets have a separate descriptor and ownership protocol from the
-// legacy SDR SharedFrameProducer. All planes in a packet share one fence pair.
-inline constexpr size_t RtrLightingSignalCount=8;
+// Lighting packets share one fence pair across all published signal planes.
+inline constexpr size_t RtrLightingSignalCount=9;
 
-template<size_t PlaneCount,bool LightingPacket>
 class RtrSignalFrameRing {
     struct FrameMetadata {
         uint64_t sequence=0,revision=0,attributes=0;
@@ -18,15 +16,14 @@ class RtrSignalFrameRing {
         bool materialIndependentDiffuse=false;
     };
     struct Slot : FrameMetadata {
-        std::array<nvrhi::TextureHandle,PlaneCount> textures;
-        std::array<uint64_t,PlaneCount> allocation{};
-        std::array<jlong,PlaneCount> handles{};
-        std::array<int,PlaneCount> formats{};
+        std::array<nvrhi::TextureHandle,RtrLightingSignalCount> textures;
+        std::array<uint64_t,RtrLightingSignalCount> allocation{};
+        std::array<jlong,RtrLightingSignalCount> handles{};
+        std::array<int,RtrLightingSignalCount> formats{};
         Microsoft::WRL::ComPtr<ID3D12Fence> fence;
         HANDLE fenceHandle=nullptr;
         uint64_t generation=0,completion=0;
         uint32_t encoding=0;
-        std::array<jlong,4> provenance{};
         uint32_t width=0,height=0,mask=0;
         bool published=false,leased=false,returned=false,consumerImported=false;
         ~Slot(){if(fenceHandle)CloseHandle(fenceHandle);}
@@ -58,8 +55,7 @@ public:
     // Reserve only an existing exact layout. The consumer may queue a GPU wait
     // for this frame; it must check submission success before presenting it.
     std::vector<jlong> Reserve(uint64_t sequence,uint64_t revision,uint64_t attributes,int64_t time,int64_t delta,
-        uint32_t width,uint32_t height,uint32_t mask,uint32_t encoding,float maximumGi,bool separateDiffuse){
-        static_assert(LightingPacket);
+        uint32_t width,uint32_t height,uint32_t mask,uint32_t encoding,float maximumGi,bool separateDiffuse,bool orderedConsumer){
         std::lock_guard lock(mutex);RtrRequireHealthy();
         if(reserved>=0||recording>=0)throw std::logic_error("Another output reservation is active");
         if(!producerQueue)return {};
@@ -70,6 +66,13 @@ public:
             std::memcpy(&next.maximumGiBits,&maximumGi,sizeof(maximumGi));next.materialIndependentDiffuse=separateDiffuse;
             // Describe may allocate. Keep the previous packet acquirable until the new one exists.
             auto packet=Describe(i,s.completion+2,next);
+            // Only wait on an actual imported read whose completion signal the host has already
+            // submitted. Held/unimported leases must not introduce a cross-queue dependency.
+            if(orderedConsumer&&latest>=0){
+                const auto& previous=slots[latest];
+                if(previous.returned&&previous.consumerImported&&RtrCompletedFence(previous.fence.Get())<previous.completion)
+                    Check(producerQueue->Wait(previous.fence.Get(),previous.completion),"Schedule lighting after consumer read");
+            }
             static_cast<FrameMetadata&>(s)=next;
             if(latest==i)latest=-1;
             s.completion+=2;s.published=s.leased=true;s.returned=s.consumerImported=false;reserved=i;
@@ -94,18 +97,18 @@ public:
     bool Outstanding() const {std::lock_guard lock(mutex);for(auto& slot:slots)if(slot.published)return true;return false;}
     bool ConsumersRetired(){std::lock_guard lock(mutex);if(reserved>=0)return false;for(auto& slot:slots)if(slot.leased&&(!slot.returned||(slot.consumerImported&&RtrCompletedFence(slot.fence.Get())<slot.completion)))return false;return true;}
     void Record(nvrhi::IDevice* device,nvrhi::ICommandList* commands,
-        const std::array<nvrhi::TextureHandle,PlaneCount>& sources,uint64_t sequence,uint64_t revision,uint64_t attributes,int64_t time,int64_t delta,uint32_t encoding=0,float maximumGi=1,const std::array<jlong,4>& provenance={},bool materialIndependentDiffuse=false){
+        const std::array<nvrhi::TextureHandle,RtrLightingSignalCount>& sources,uint64_t sequence,uint64_t revision,uint64_t attributes,int64_t time,int64_t delta,uint32_t encoding,float maximumGi,bool materialIndependentDiffuse){
         std::lock_guard lock(mutex);
         RtrRequireHealthy();
         if(recording>=0)throw std::logic_error("A shared signal recording is already pending");
         int index=reserved;if(index<0)for(int i=0;i<3;i++)if(Available(slots[i])){index=i;break;}
         if(index<0)throw std::runtime_error("All native signal slots are awaiting consumer completion");
         auto& slot=slots[index];uint32_t mask=0,width=0,height=0;
-        for(unsigned i=0;i<PlaneCount;i++)if(sources[i]){mask|=1u<<i;width=sources[i]->getDesc().width;height=sources[i]->getDesc().height;}
+        for(unsigned i=0;i<RtrLightingSignalCount;i++)if(sources[i]){mask|=1u<<i;width=sources[i]->getDesc().width;height=sources[i]->getDesc().height;}
         if(mask==0)throw std::logic_error("Cannot publish an empty signal packet");
         auto* native=static_cast<ID3D12Device*>(device->getNativeObject(nvrhi::ObjectTypes::D3D12_Device).pointer);
         bool formatsChanged=false;
-        for(unsigned i=0;i<PlaneCount;i++)if(sources[i]){
+        for(unsigned i=0;i<RtrLightingSignalCount;i++)if(sources[i]){
             if(sources[i]->getDesc().width!=width||sources[i]->getDesc().height!=height)throw std::invalid_argument("All output planes must have one atomic packet extent");
             if(slot.textures[i]&&slot.textures[i]->getDesc().format!=sources[i]->getDesc().format)formatsChanged=true;
         }
@@ -114,16 +117,14 @@ public:
             time!=slot.time||delta!=slot.delta||encoding!=slot.encoding||materialIndependentDiffuse!=slot.materialIndependentDiffuse||
             std::memcmp(&maximumGi,&slot.maximumGiBits,sizeof(maximumGi))!=0))throw std::logic_error("Reserved lighting output differs from submitted frame");
         if(differentLayout){
-            std::array<nvrhi::TextureHandle,PlaneCount> prepared{};std::array<uint64_t,PlaneCount> sizes{};
-            std::array<jlong,PlaneCount> handles{};std::array<int,PlaneCount> formats{};
-            for(unsigned i=0;i<PlaneCount;i++)if(sources[i]){
+            std::array<nvrhi::TextureHandle,RtrLightingSignalCount> prepared{};std::array<uint64_t,RtrLightingSignalCount> sizes{};
+            std::array<jlong,RtrLightingSignalCount> handles{};std::array<int,RtrLightingSignalCount> formats{};
+            for(unsigned i=0;i<RtrLightingSignalCount;i++)if(sources[i]){
                 auto desc=sources[i]->getDesc();desc.isUAV=false;desc.isShaderResource=true;
-                if constexpr(LightingPacket){
-                    // Toggling a signal in an available slot must not reallocate unrelated planes.
-                    if(slot.width==width&&slot.height==height&&slot.textures[i]&&slot.textures[i]->getDesc().format==desc.format){
-                        prepared[i]=slot.textures[i];sizes[i]=slot.allocation[i];handles[i]=slot.handles[i];formats[i]=slot.formats[i];
-                        continue;
-                    }
+                // Toggling a signal in an available slot must not reallocate unrelated planes.
+                if(slot.width==width&&slot.height==height&&slot.textures[i]&&slot.textures[i]->getDesc().format==desc.format){
+                    prepared[i]=slot.textures[i];sizes[i]=slot.allocation[i];handles[i]=slot.handles[i];formats[i]=slot.formats[i];
+                    continue;
                 }
                 desc.sharedResourceFlags=nvrhi::SharedResourceFlags::Shared;desc.initialState=nvrhi::ResourceStates::Common;desc.keepInitialState=true;
                 desc.debugName="Shared HDR lighting signal";prepared[i]=device->createTexture(desc);
@@ -150,7 +151,7 @@ public:
             Check(native->CreateSharedHandle(slot.fence.Get(),nullptr,GENERIC_ALL,nullptr,&slot.fenceHandle),"Export signal packet fence");
         }
         const auto copyScope=RtrGpuProfile::Begin(commands,"SharedSignalCopy",-1);
-        for(unsigned i=0;i<PlaneCount;i++)if(sources[i]){
+        for(unsigned i=0;i<RtrLightingSignalCount;i++)if(sources[i]){
             commands->copyTexture(slot.textures[i],nvrhi::TextureSlice(),sources[i],nvrhi::TextureSlice());
             commands->setTextureState(slot.textures[i],nvrhi::AllSubresources,nvrhi::ResourceStates::Common);
         }
@@ -158,7 +159,6 @@ public:
         slot.sequence=sequence;slot.revision=revision;slot.attributes=attributes;slot.time=time;slot.delta=delta;
         slot.encoding=encoding;std::memcpy(&slot.maximumGiBits,&maximumGi,sizeof(maximumGi));
         slot.materialIndependentDiffuse=materialIndependentDiffuse;
-        slot.provenance=provenance;
         // Until SignalSubmitted, Acquire must not return this generation. The
         // old slot was unleased or its consumer already signalled completion.
         if(reserved<0)slot.published=slot.returned=slot.leased=slot.consumerImported=false;
@@ -166,7 +166,7 @@ public:
         recording=index;
         recordingQueue=commands->getDesc().queueType;
         readyTiming=RtrGpuProfile::RecordReady(device,commands,
-            {LightingPacket?1ull:2ull,adapter,uint64_t(index),slot.generation,sequence,revision,
+            {1ull,adapter,uint64_t(index),slot.generation,sequence,revision,
                 reserved<0?slot.completion+1:slot.completion-1},slot.fence.Get());
     }
     void SignalSubmitted(nvrhi::IDevice* device){
@@ -183,11 +183,11 @@ public:
         slot.completion=completion;slot.published=true;latest=recording;recording=reserved=-1;
         RtrProtocolTrace::Record(2,adapter,0,latest,slot.generation,slot.sequence,slot.revision,completion-1,completion,0,1);
     }
-    void Publish(nvrhi::IDevice* device,const std::array<nvrhi::TextureHandle,PlaneCount>& sources,uint64_t sequence,uint64_t revision,
-        uint64_t attributes,int64_t time,int64_t delta,uint32_t encoding=0,float maximumGi=1,const std::array<jlong,4>& provenance={},bool materialIndependentDiffuse=false){
+    void Publish(nvrhi::IDevice* device,const std::array<nvrhi::TextureHandle,RtrLightingSignalCount>& sources,uint64_t sequence,uint64_t revision,
+        uint64_t attributes,int64_t time,int64_t delta,uint32_t encoding,float maximumGi,bool materialIndependentDiffuse){
         if(!copy)copy=device->createCommandList();
         if(!copy)throw std::runtime_error("Could not allocate shared signal command list");
-        copy->open();Record(device,copy,sources,sequence,revision,attributes,time,delta,encoding,maximumGi,provenance,materialIndependentDiffuse);
+        copy->open();Record(device,copy,sources,sequence,revision,attributes,time,delta,encoding,maximumGi,materialIndependentDiffuse);
         copy->close();const auto submitted=device->executeCommandList(copy);
         // The complete renderer can launch its next compute prefix against
         // these source planes. Its graphics submit did not include this copy.
@@ -201,15 +201,12 @@ private:
         const auto& slot=slots[index];
         std::vector<jlong> result={1,index,jlong(slot.generation),jlong(frame.sequence),jlong(frame.revision),jlong(adapter),slot.width,slot.height,slot.mask,
             jlong(reinterpret_cast<uintptr_t>(slot.fenceHandle)),jlong(completion-1),jlong(completion),jlong(frame.attributes),frame.time,frame.delta,0};
-        for(unsigned i=0;i<PlaneCount;i++)if(slot.textures[i]){
+        for(unsigned i=0;i<RtrLightingSignalCount;i++)if(slot.textures[i]){
             result.insert(result.end(),{jlong(i),slot.formats[i],jlong(slot.allocation[i]),slot.handles[i]});++result[15];
         }
-        if constexpr(LightingPacket){
-            result[0]=frame.materialIndependentDiffuse?3:2;
-            result.push_back(slot.encoding);result.push_back(frame.maximumGiBits);
-            if(frame.materialIndependentDiffuse)result.push_back(1);
-        }
-        else result.insert(result.end(),slot.provenance.begin(),slot.provenance.end());
+        result[0]=frame.materialIndependentDiffuse?3:2;
+        result.push_back(slot.encoding);result.push_back(frame.maximumGiBits);
+        if(frame.materialIndependentDiffuse)result.push_back(1);
         return result;
     }
 public:
@@ -232,5 +229,4 @@ public:
     void Clear(bool deviceRemoved=false){std::lock_guard lock(mutex);if(!deviceRemoved)RequireRetiredLocked();for(auto& slot:slots){slot.textures={};slot.published=slot.leased=slot.returned=false;slot.width=slot.height=slot.mask=0;slot.completion=0;slot.fence.Reset();if(slot.fenceHandle)CloseHandle(slot.fenceHandle);slot.fenceHandle=nullptr;}copy=nullptr;producerQueue.Reset();latest=recording=reserved=-1;}
 };
 
-using RtrSignalFrames=RtrSignalFrameRing<RtrLightingSignalCount,true>;
-using RtrSurfaceSignalFrames=RtrSignalFrameRing<8,false>;
+using RtrSignalFrames=RtrSignalFrameRing;

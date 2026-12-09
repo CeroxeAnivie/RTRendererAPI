@@ -6,13 +6,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import org.lwjgl.opengl.GL;
 import top.ceroxe.rt.renderer.api.*;
+import top.ceroxe.rt.renderer.rtxpt.examples.GlLightingPacketConsumer;
 
 import static org.lwjgl.glfw.GLFW.*;
 import static org.lwjgl.opengl.GL45C.*;
 import static org.lwjgl.opengl.EXTSemaphore.*;
 import static org.lwjgl.opengl.EXTSemaphoreWin32.*;
 
-/** Real producer ring. GL observes the exported D3D12 timeline without importing any output texture. */
+/** Exercises producer-ring ownership and ordered GL reads on real shared fences. */
 public final class RtxptLightingReservationNativeSelfTest {
     private static final CameraState CAMERA=CameraState.lookAt(0,0,3,0,0,0).build();
     private static final int[] NONE={};
@@ -49,10 +50,13 @@ public final class RtxptLightingReservationNativeSelfTest {
         }finally{glDeleteSemaphoresEXT(semaphore);}
     }
     private static LightingFrameLease.Frame offer(Renderer renderer,long seq,int size,boolean early,Consumer<LightingFrameLease> callback){
+        return offer(renderer,seq,size,early,NativeLightingControl.ConsumerScheduling.INDEPENDENT,callback);
+    }
+    private static LightingFrameLease.Frame offer(Renderer renderer,long seq,int size,boolean early,NativeLightingControl.ConsumerScheduling scheduling,Consumer<LightingFrameLease> callback){
         var control=renderer.extension(NativeLightingControl.class).orElseThrow();
         var frames=new LightingFrameLease.Frame[1];
         var request=request(seq,size);
-        var attempt=control.trySubmitLighting(request,lease->{
+        var attempt=control.trySubmitLighting(request,scheduling,lease->{
             var f=lease.frame();
             require(frames[0]==null&&f.sequence()==seq&&f.sceneRevision()==1&&f.clock().equals(request.clock()),"Wrong callback identity");
             require(f.width()==size&&f.height()==size&&f.generation()>0&&f.fenceHandle()!=0&&f.readyValue()+1==f.completionValue(),"Wrong layout or timeline");
@@ -104,7 +108,7 @@ public final class RtxptLightingReservationNativeSelfTest {
             awaitFence(failed[0],failed[0].readyValue());
             consumer.start();release.get(5,TimeUnit.SECONDS);
             awaitFence(failed[0],failed[0].completionValue());
-            var afterTransfer=offer(renderer,4,32,true,LightingFrameLease::close);reused(failed[0],afterTransfer);
+            var afterTransfer=offer(renderer,4,32,true,NativeLightingControl.ConsumerScheduling.ORDERED,LightingFrameLease::close);reused(failed[0],afterTransfer);
 
             control.nativeLightingPlan(plan(48));
             var resized=offer(renderer,5,48,false,LightingFrameLease::close);
@@ -116,7 +120,7 @@ public final class RtxptLightingReservationNativeSelfTest {
                 for(int i=0;i<held.length;i++){
                     renderer.submit(request(7+i,48));held[i]=control.acquireLightingFrame().orElseThrow();
                 }
-                var blocked=control.trySubmitLighting(request(10,48),lease->{throw new AssertionError("Deferred attempt called listener");});
+                var blocked=control.trySubmitLighting(request(10,48),NativeLightingControl.ConsumerScheduling.ORDERED,lease->{throw new AssertionError("Deferred attempt called listener");});
                 require(blocked instanceof Renderer.FrameSubmissionDeferred d&&d.deferralReason()==SubmissionDeferralReason.FRAME_RING_FULL,"Expected ring pressure");
                 var released=held[0].frame();held[0].close();
                 reused(released,offer(renderer,10,48,true,LightingFrameLease::close));
@@ -134,6 +138,27 @@ public final class RtxptLightingReservationNativeSelfTest {
             require(renderer.status()==Renderer.Status.CLOSED,"Failed producer did not retire the reservation and close");
         }
     }
+    private static void orderedReads(){
+        try(var renderer=RtxptRenderers.openNativeLighting(plan(32));var gl=new GlLightingPacketConsumer()){
+            renderer.apply(SceneTransaction.builder(1).resetScene().build());
+            var control=renderer.extension(NativeLightingControl.class).orElseThrow();
+            var last=new LightingFrameLease.Frame[1];
+            int copy=glCreateTextures(GL_TEXTURE_2D);
+            try{
+                glTextureStorage2D(copy,1,GL_RGBA32F,32,32);
+                for(int seq=1;seq<=2;seq++){
+                    var attempt=control.trySubmitLighting(request(seq,32),NativeLightingControl.ConsumerScheduling.ORDERED,
+                            lease->gl.consume(lease,packet->{
+                                last[0]=packet.frame();
+                                glCopyImageSubData(packet.texture(NativeLightingPlan.Signal.NORMAL_DISTANCE),GL_TEXTURE_2D,0,0,0,0,
+                                        copy,GL_TEXTURE_2D,0,0,0,0,32,32,1);
+                            }));
+                    require(attempt instanceof Renderer.FrameSubmitted&&last[0]!=null&&last[0].sequence()==seq,"Missing ordered read "+seq);
+                }
+                awaitFence(last[0],last[0].completionValue());
+            }finally{glDeleteTextures(copy);}
+        }
+    }
     public static void main(String[] args)throws Exception{
         require(glfwInit(),"Initialize fence observer");long window=0;
         try{
@@ -141,8 +166,8 @@ public final class RtxptLightingReservationNativeSelfTest {
             window=glfwCreateWindow(16,16,"Lighting reservation fence observer",0,0);
             require(window!=0,"Create hidden GL context");glfwMakeContextCurrent(window);
             require(GL.createCapabilities().GL_EXT_semaphore_win32,"Need D3D12 shared fence import");
-            exercise();
+            exercise();orderedReads();
         }finally{GL.setCapabilities(null);if(window!=0)glfwDestroyWindow(window);glfwTerminate();}
-        System.out.println("LIGHTING_RESERVATION_NATIVE PASS cold warm early-close abort transfer resize deferred retry producer-failure");
+        System.out.println("LIGHTING_RESERVATION_NATIVE PASS cold warm early-close abort transfer resize deferred retry producer-failure ordered-GL-read");
     }
 }

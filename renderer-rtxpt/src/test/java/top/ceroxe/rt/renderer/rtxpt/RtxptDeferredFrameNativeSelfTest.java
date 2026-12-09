@@ -91,7 +91,7 @@ public final class RtxptDeferredFrameNativeSelfTest {
     }
     private static void render(Renderer renderer,RtxptAccess access,NativeLightingControl lighting,long sequence,int width,int height){
         var clock=FrameClock.of(sequence*1_000_000L,sequence==1?0:1_000_000L);
-        lighting.publishLightingAttributes(new NativeLightingPublication(sequence,List.of(NativeLightingPublication.Instance.receiver(11),NativeLightingPublication.Instance.receiver(22)),List.of(),null,null));
+        lighting.publishLightingAttributes(new NativeLightingPublication(sequence,List.of(NativeLightingPublication.Instance.receiver(11),NativeLightingPublication.Instance.receiver(22)),List.of(),null,null, null));
         var receipt=renderer.submit(RenderFrameRequest.builder(sequence,width,height,CAMERA).minimumSceneRevision(sequence).clock(clock).build());access.awaitIdle();
         require(receipt.frameSequence()==sequence&&receipt.scheduledSceneRevision()==sequence,"Deferred receipt identity changed");
         try(var lease=lighting.acquireLightingFrame().orElseThrow()){

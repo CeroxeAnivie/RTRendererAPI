@@ -75,7 +75,7 @@ public final class RtxptTextureInheritanceNativeSelfTest {
         try(var borrowed=packets.borrow(packet)){RtxptNative.resourcesMemory(handle,revision,borrowed.buffer());}return next;
     }
     private static void render(Renderer renderer,RtxptAccess access,NativeLightingControl lighting,long sequence){
-        lighting.publishLightingAttributes(new NativeLightingPublication(sequence,List.of(NativeLightingPublication.Instance.receiver(1)),List.of(),null,null));
+        lighting.publishLightingAttributes(new NativeLightingPublication(sequence,List.of(NativeLightingPublication.Instance.receiver(1)),List.of(),null,null, null));
         var receipt=renderer.submit(RenderFrameRequest.builder(sequence,SIZE,SIZE,CAMERA).minimumSceneRevision(sequence).build());access.awaitIdle();
         require(receipt.frameSequence()==sequence&&receipt.scheduledSceneRevision()==sequence,"Texture frame receipt changed");
         try(var lease=lighting.acquireLightingFrame().orElseThrow()){

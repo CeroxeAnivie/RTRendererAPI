@@ -136,7 +136,7 @@ public final class RtxptBlasCapacityNativeSelfTest {
             var receivers=new ArrayList<NativeLightingPublication.Instance>();
             receivers.add(NativeLightingPublication.Instance.receiver(1));
             if(target>=0)receivers.add(NativeLightingPublication.Instance.receiver(target));
-            lighting.publishLightingAttributes(new NativeLightingPublication(sequence,receivers,List.of(),null,null));
+            lighting.publishLightingAttributes(new NativeLightingPublication(sequence,receivers,List.of(),null,null, null));
             renderer.submit(RenderFrameRequest.builder(sequence,64,64,CameraState.lookAt(0,0,3,0,0,0).build())
                     .minimumSceneRevision(sequence).build());
             access.awaitIdle();

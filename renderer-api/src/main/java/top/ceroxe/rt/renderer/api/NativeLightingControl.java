@@ -34,6 +34,21 @@ public interface NativeLightingControl {
      * attempt never invokes the listener. Only a successful return commits the frame for display:
      * on failure queued consumers are unblocked, their results must be discarded and their
      * leases must still be returned. Cold or changed layouts deliver the lease after rendering. */
-    Renderer.FrameSubmissionAttempt trySubmitLighting(RenderFrameRequest frame,
+    default Renderer.FrameSubmissionAttempt trySubmitLighting(RenderFrameRequest frame,
+            java.util.function.Consumer<LightingFrameLease> output) {
+        return trySubmitLighting(frame,ConsumerScheduling.INDEPENDENT,output);
+    }
+
+    enum ConsumerScheduling {
+        INDEPENDENT,
+        /** The consumer enqueues each frame's reads and completion without depending on a later frame. */
+        ORDERED
+    }
+
+    /** Same lease and deferral contract as the two-argument overload. With ORDERED the producer
+     * may schedule GPU work behind the previous returned lease's completion instead of competing
+     * with its reader. No CPU completion wait is introduced. Consumers that batch reads across
+     * frames or share packets with independent queues should use INDEPENDENT (the default). */
+    Renderer.FrameSubmissionAttempt trySubmitLighting(RenderFrameRequest frame, ConsumerScheduling scheduling,
             java.util.function.Consumer<LightingFrameLease> output);
 }

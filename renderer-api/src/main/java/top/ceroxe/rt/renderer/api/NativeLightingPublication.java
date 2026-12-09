@@ -8,22 +8,22 @@ import java.util.Objects;
  * Null baseline lookup, application data or host response retains its previous publication. */
 public record NativeLightingPublication(long generation,List<Instance> instances,List<MeshBaseline> baselines,
         float[] baselineLookup,ByteBuffer applicationData,NativeLightingHostResponse hostResponse) {
-    /** Compatibility constructor. Null response retains the previously published table. */
-    public NativeLightingPublication(long generation,List<Instance> instances,List<MeshBaseline> baselines,
-            float[] baselineLookup,ByteBuffer applicationData) {
-        this(generation,instances,baselines,baselineLookup,applicationData,null);
-    }
     /** Roles: receiver=1, shadow=2, bounce=4, cull receiver backfaces=8, double-sided shadow=16, dielectric boundary=32.
      * Dielectric boundary instances participate in optical queries and must carry a closed medium boundary. */
     public record Instance(long id,int roles,float visibility,float fog,float localScale,float skyScale,float localBias,float skyBias,
             float normalScrollU,float normalScrollV) {
         public static final int DIELECTRIC_BOUNDARY=32;
+        /** Every triangle has opaque material, unit opacity and full vertex and texture alpha.
+         * The publisher must clear this flag when a mesh or any of its materials loses that guarantee. */
+        public static final int FULL_OPAQUE_COVERAGE=64;
         /** Static normal coordinates, including for hosts that do not supply a frame timeline. */
         public Instance(long id,int roles,float visibility,float fog,float localScale,float skyScale,float localBias,float skyBias){
             this(id,roles,visibility,fog,localScale,skyScale,localBias,skyBias,0,0);
         }
         public Instance {
-            if(id<0||roles<0||roles>63)throw new IllegalArgumentException("Invalid instance identity or lighting roles");
+            if(id<0||roles<0||roles>127)throw new IllegalArgumentException("Invalid instance identity or lighting roles");
+            if((roles&(DIELECTRIC_BOUNDARY|FULL_OPAQUE_COVERAGE))==(DIELECTRIC_BOUNDARY|FULL_OPAQUE_COVERAGE))
+                throw new IllegalArgumentException("A dielectric boundary cannot guarantee opaque coverage");
             for(float v:new float[]{visibility,fog})if(!Float.isFinite(v)||v<0||v>1)throw new IllegalArgumentException("Visibility and fog must be in [0,1]");
             for(float v:new float[]{localScale,skyScale,localBias,skyBias})if(!Float.isFinite(v))throw new IllegalArgumentException("Nonfinite baseline transform");
             normalScrollU=repeatRate(normalScrollU);

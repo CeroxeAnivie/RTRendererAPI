@@ -22,6 +22,14 @@ public final class RtxptNativeLightingDiffuseContractSelfTest {
         require(separate.withDiffuseOutput(DEFAULT).equals(plan), "Returning to the default must restore the original contract");
         var request = RenderFrameRequest.builder(1,48,32,CameraState.lookAt(0,1,2,0,0,0).build()).build();
         var defaultWords = RtxptNativeLightingParameters.pack(plan,request);
+        var coverage=plan.withDirectAlphaMode(NativeLightingPlan.DirectAlphaMode.RECONSTRUCTION_COVERAGE_V1);
+        var sparse=coverage.withDirectAlphaMode(NativeLightingPlan.DirectAlphaMode.RECONSTRUCTION_COVERAGE_WITH_SPARSE_VISIBILITY);
+        var coverageWords=RtxptNativeLightingParameters.pack(coverage,request);
+        var sparseWords=RtxptNativeLightingParameters.pack(sparse,request);
+        require(((int)defaultWords[71]&6)==0 && ((int)coverageWords[71]&6)==2
+            && (int)sparseWords[71]==((int)coverageWords[71]|4), "Sparse direct visibility must be an explicit coverage opt-in");
+        sparseWords[71]=coverageWords[71];
+        require(Arrays.equals(sparseWords,coverageWords), "Visibility reuse must not alter optical or source parameters");
         var optInWords = RtxptNativeLightingParameters.pack(separate,request);
         require(defaultWords.length == 98 && optInWords.length == 99 && optInWords[98] == 1
             && Arrays.equals(defaultWords,Arrays.copyOf(optInWords,98)), "Opt-in must leave the legacy parameter words intact");

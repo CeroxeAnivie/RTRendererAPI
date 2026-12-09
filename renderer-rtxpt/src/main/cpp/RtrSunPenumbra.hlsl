@@ -95,11 +95,16 @@ void main(uint2 pixel:SV_DispatchThreadID,uint2 local:SV_GroupThreadID,uint lane
     // Halo lets an edge just outside the output tile influence both sides.
     // Four coalesced evidence loads/lane, no intermediate texture or extra pass.
     int2 tileOrigin=int2(group)*8-4;
+    bool taggedEvidence=(g.grid.z&256)!=0;
     [unroll]for(uint row=0;row<4;row++){
         uint index=lane+row*64;
         int2 q=tileOrigin+int2(index&15,index>>4);
         float4 value=0;
         if(all(q>=0)&&all(q<int2(g.grid.xy)))value=t_SunEvidence.Load(int3(q,0));
+        if(taggedEvidence&&value.x>0){
+            int tag=int(value.w),sunSide=(tag&3)-1;
+            value=float4(value.x*sunSide,RtrEdgeNormalDecode(value.yz));
+        }
         evidence[index]=value;
     }
     if(lane==0)selected=0xffffffff;

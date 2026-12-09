@@ -190,7 +190,7 @@ public final class RtxptDirectMaterialLifecycleNativeSelfTest {
         var instances=new ArrayList<NativeLightingPublication.Instance>();
         instances.add(new NativeLightingPublication.Instance(11,1,1,0,0,0,0,1));
         if(caster)instances.add(NativeLightingPublication.Instance.shadowOnly(22));
-        lighting.publishLightingAttributes(new NativeLightingPublication(sequence,instances,List.of(),lookup,null));
+        lighting.publishLightingAttributes(new NativeLightingPublication(sequence,instances,List.of(),lookup,null, null));
         renderer.submit(RenderFrameRequest.builder(sequence,SIZE,SIZE,CAMERA).minimumSceneRevision(sequence).build());access.awaitIdle();
         try(var lease=lighting.acquireLightingFrame().orElseThrow()){
             var frame=lease.frame();require(frame.sequence()==sequence&&frame.sceneRevision()==sequence&&frame.attributeGeneration()==sequence,

@@ -15,7 +15,7 @@ public final class RtxptOwnedMeshInputsNativeSelfTest {
     private static MeshAsset mesh(long id,float z){var positions=POSITIONS.clone();for(int i=2;i<positions.length;i+=3)positions[i]=z;
         return MeshAsset.builder(id,positions,INDICES,new long[]{1,1}).lightmapCoordinates(new float[]{.1f,.9f,.3f,.7f,.5f,.5f,.7f,.3f}).build();}
     private static void submit(Renderer renderer,NativeLightingControl lighting,RtxptAccess access,long sequence,long... ids){
-        lighting.publishLightingAttributes(new NativeLightingPublication(sequence,Arrays.stream(ids).mapToObj(NativeLightingPublication.Instance::receiver).toList(),List.of(),null,null));
+        lighting.publishLightingAttributes(new NativeLightingPublication(sequence,Arrays.stream(ids).mapToObj(NativeLightingPublication.Instance::receiver).toList(),List.of(),null,null, null));
         renderer.submit(RenderFrameRequest.builder(sequence,64,64,CameraState.lookAt(0,0,3,0,0,0).build()).minimumSceneRevision(sequence).build());access.awaitIdle();
         try(var frame=lighting.acquireLightingFrame().orElseThrow()){require(frame.frame().sequence()==sequence,"Transferred geometry returned stale output");}
     }

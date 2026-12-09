@@ -192,7 +192,7 @@ public:
         if(m_ui.NRDMethod==method)return;
         m_ui.NRDMethod=method;m_ui.NRDModeChanged=true;ResetHistory();
     }
-    void ResetHistory(){m_ui.ResetAccumulation=true;m_ui.ResetRealtimeCaches=true;lighting.reconstruction.reset=true;++lighting.reconstruction.resets;}
+    void ResetHistory(){m_ui.ResetAccumulation=true;m_ui.ResetRealtimeCaches=true;lighting.reconstruction.reset=true;++lighting.reconstruction.resets;lighting.visibilityHistory.Invalidate(RtrVisibilityTrace::Reset);}
     void ConfigurePresentation(int maxBounces,int diffuseBounces,bool reflex,int generatedFrames) {
         if(maxBounces<1||maxBounces>64||diffuseBounces<0||diffuseBounces>maxBounces
                 ||generatedFrames<0||generatedFrames>3)throw std::invalid_argument("Invalid presentation configuration");
@@ -211,6 +211,7 @@ public:
         m_exposure=compensation;m_exposureConfigured=true;ApplyExposure();
     }
     void SceneUnloading() override {
+        lighting.visibilityHistory.Invalidate(RtrVisibilityTrace::Unload);
         m_pendingDirectPreparation.clear();m_pendingDirectGraphRefresh=false;
         if(m_managedScene&&m_scene)static_cast<ManagedScene&>(*m_scene).ResetRowChanges();
         m_unmanagedRowChanges.Clear();m_unmanagedRowsDirty=true;
@@ -410,6 +411,7 @@ public:
     void ArmLeanSignal(){m_leanSignalArmed=true;m_leanSignalPublished=false;}
     bool FinishLeanSignal(){m_leanSignalArmed=false;return m_leanSignalPublished;}
     void Render(nvrhi::IFramebuffer* framebuffer) override {
+        lighting.visibilityHistory.BeginFrame();
         m_leanSignalPublished=false;
         lighting.roleMaskTraversal=false;
         RtrDiagnostics::Scope renderScope(RtrDiagnostics::Preparation,1,0,1,0,HostDiagnosticIdentity("native-render"));
@@ -475,6 +477,7 @@ public:
 
     void ClearResources() {
         if (!m_managedScene || !m_scene) throw std::logic_error("No managed scene");
+        lighting.visibilityHistory.Invalidate(RtrVisibilityTrace::ClearScene);
         DrainResourceRetirement("scene-clear-idle",RtrDiagnostics::Removal);
         m_pendingDirectPreparation.clear();m_pendingDirectGraphRefresh=false;
         m_directFrameInputs.Reset();
@@ -497,7 +500,7 @@ public:
         m_ui.AccelerationStructRebuildRequested=true;
         lighting.metadataDirty = true;
         lighting.metadataInitialized = false;
-        ++lighting.geometryGeneration;
+        ++lighting.geometryGeneration;lighting.apertureField.Invalidate();
     }
 
     void PrepareDLSSRRGuides(nvrhi::ICommandList* commands) override {
@@ -543,6 +546,7 @@ public:
             return m_resources.TextureSamplingPolicies(name);
         };
         if(!lighting.surfaceSlots)lighting.surfaceSlots=[this](const std::string& name){return m_resources.SurfaceSlots(name);};
+        if(!lighting.geometryTransmits)lighting.geometryTransmits=[this](const std::string& name){return m_resources.GeometryTransmits(name);};
         if(!lighting.surfaceUpdates)lighting.surfaceUpdates=[this](auto& rows,auto& dirty){
             if(m_managedScene)m_resources.SurfaceUpdates(static_cast<const rtr::upstream::ManagedScene&>(*m_scene),rows,dirty);
         };
@@ -562,7 +566,9 @@ public:
             RtrDiagnostics::Scope prepare(RtrDiagnostics::LightingPrepare,1,0,2);
             sparse.Ensure(GetDevice());
             if(sparse.regions.buckets)sparse.regionScatter.Prepare(GetDevice(),*m_adapterShaders);
-            lighting.Prepare(GetDevice(), *m_adapterShaders, m_bindlessLayout, &sparse, uint32_t(analytic.records.size()));
+            const bool hasGeometry=m_scene&&!m_scene->GetSceneGraph()->GetMeshInstances().empty();
+            const bool authoritative=HasAuthoritativeVisibility()&&commands->getDesc().queueType==nvrhi::CommandQueue::Graphics;
+            lighting.Prepare(GetDevice(), *m_adapterShaders, m_bindlessLayout, &sparse, uint32_t(analytic.records.size()),authoritative,hasGeometry);
             analytic.Upload(GetDevice(),commands);
         }
         if (!m_scene || m_scene->GetSceneGraph()->GetMeshInstances().empty()) {
@@ -639,6 +645,11 @@ public:
         nvrhi::CommandListHandle commands;
         bool retainRemoved=false;
         bool dormantOmmInvalidated=false;
+        auto& vis=lighting.visibilityHistory;
+        auto& aperture=lighting.apertureField;
+        const bool trackAperture=aperture.available&&!aperture.pending;
+        const bool wantScoped=vis.TracksScopedEdits();
+        const bool traceMeshes=vis.trace.enabled&&lighting.SparseVisibilityOpted();
         auto changed = m_resources.Apply(packet.data(), packet.size(),
             *m_scene, [&]()->nvrhi::ICommandList*{if(!commands)commands=OpenResourceCommands();return commands;},
             GetFrameIndex(),[&](bool geometryOnly){
@@ -656,7 +667,52 @@ public:
                     m_ommBaker->UIData().TriggerRebuild=true;
                     dormantOmmInvalidated=true;
                 }
-            },transferred.get());
+            },transferred.get(),vis.previous.has_value()||traceMeshes||trackAperture,wantScoped||traceMeshes||trackAperture,vis.TextureIndependent(),trackAperture);
+        using Why=RtrVisibilityTrace;
+        uint32_t reasons=0;
+        if(changed.topology)reasons|=Why::Topology;
+        if(changed.transforms)reasons|=Why::Transform;
+        if(changed.visibilityGeometry||!changed.deformedMeshes.empty()||!changed.reshapedMeshes.empty())reasons|=Why::Geometry;
+        if(changed.visibilityMaterial)reasons|=Why::Material;
+        if(changed.visibilityTexture)reasons|=Why::Texture;
+        if(changed.coverageChanged&&!changed.coverageOnlyPixels)reasons|=Why::Coverage;
+        if(!changed.surfaceGeometries.empty())reasons|=Why::Mapping;
+        if(!changed.renamedGeometries.empty()||!changed.reboundMeshes.empty()||!changed.retiredInstances.empty())reasons|=Why::Identity;
+        if(trackAperture){
+            if((reasons&~uint32_t(Why::Transform|Why::Geometry))||((reasons&Why::Geometry)&&changed.visibilityEdits.empty())||
+                (changed.transforms&&changed.poseEdits.empty()))aperture.Invalidate();
+            for(const auto& p:changed.poseEdits){
+                if(!(lighting.TraversalRoles(p.name)&2u)||!aperture.available)continue;
+                aperture.Track(p.before,p.owner,p.local);
+            }
+        }
+        bool bounded=wantScoped&&reasons==Why::Geometry&&!changed.visibilityEdits.empty();
+        for(const auto& edit:changed.visibilityEdits){
+            if(!edit.retainedRows)bounded=false;
+            m_resources.VisitVisibilityUsers(edit,[&](const std::string& name,bool was,std::optional<RtrVisibilityBox> before,
+                    bool live,const std::shared_ptr<AuthoredMeshInstance>& owner){
+                // Never drop an unregistered or newly rebound row by mistaking a
+                // missing previous user for a non-occluding traversal role.
+                if(!was||!live||!owner)bounded=false;
+                if(trackAperture&&aperture.available){
+                    if(!edit.retainedRows||!was||!live||!owner)aperture.Invalidate();
+                    else if(lighting.TraversalRoles(name)&2u)aperture.Track(before,std::weak_ptr<AuthoredMeshInstance>(owner),edit.nextLocal);
+                }
+                if(!bounded&&!traceMeshes)return;
+                const auto attr=lighting.instanceAttributes.find(name);
+                const uint32_t roles=attr==lighting.instanceAttributes.end()?23u:uint32_t(attr->second.rolesVisibility.x);
+                const uint32_t mask=lighting.TraversalRoles(name);
+                // The old envelope uses the previously published TLAS pose; get
+                // the new envelope only after this render has published its rows.
+                vis.edits.push_back({edit.mesh,edit.previousMesh,name,edit.kind,edit.channels,roles,mask,reasons,
+                    bounded,was,live,before,[weak=std::weak_ptr<AuthoredMeshInstance>(owner),local=edit.nextLocal]()->std::optional<RtrVisibilityBox>{
+                        auto instance=weak.lock();if(!instance||!instance->publishedPoseValid)return {};
+                        return local.World(instance->publishedPose.data());
+                    }});
+            });
+        }
+        if(bounded)reasons&=~uint32_t(Why::Geometry);
+        if(reasons)vis.Invalidate(reasons);
         if(changed.topology||changed.transforms||changed.materialDomainsChanged||changed.requiresCoverageRebuild
             ||!changed.deformedMeshes.empty()||!changed.reshapedMeshes.empty())m_directTlasDirty=true;
         if(lighting.active)m_resources.ConfigureMaterials(m_importedMaterials,false,true);
@@ -766,6 +822,7 @@ public:
             }
             if (changed.topology || !changed.reshapedMeshes.empty()) lighting.metadataDirty = true;
             lighting.InvalidateMaterialMetadata(changed.materialPolicyChanges,changed.materialOpacityChanges);
+            if(changed.materials||changed.textures)++lighting.apertureMaterialRevision;
             if (changed.topology || changed.transforms || changed.attributes) ++lighting.geometryGeneration;
             if(changed.topology||changed.materials||changed.textures||changed.transforms||changed.attributes)
                 m_ui.ResetAccumulation = true;
@@ -837,10 +894,13 @@ public:
     void PrewarmDirectChannelMaximum() {
         if (!m_adapterShaders || !lighting.layout)
             throw std::logic_error("Submit a native lighting frame before prewarming variants");
-        lighting.PrewarmDirectChannelMaximum(GetDevice(), *m_adapterShaders, m_bindlessLayout);
+        lighting.PrewarmDirectChannelMaximum(GetDevice(), *m_adapterShaders, m_bindlessLayout,HasAuthoritativeVisibility());
     }
 
 private:
+    bool HasAuthoritativeVisibility()const{
+        return m_managedScene&&m_scene&&m_scene->GetSceneGraph()->GetSkinnedMeshInstances().empty();
+    }
     void RenderNativeLightingLean(nvrhi::IFramebuffer* framebuffer){
         // Compose only exposed original lifecycle methods: no copied scene/AS,
         // camera, material, shader or post-processing implementation lives here.
@@ -935,7 +995,7 @@ private:
                     static_cast<ManagedScene&>(*m_scene).RowChanges(),m_directBlasRevision,
                     [](const auto& instance,float* transform){ManagedScene::CopyPublishedCurrentPose(instance,transform);},
                     [&](const auto& name){return m_resources.FindMeshInstance(name);},
-                    [&](const auto& instance){return lighting.TraversalRoles(instance->GetNode()->GetName());},
+                    [&](const auto& instance){return lighting.DirectInstanceMask(instance->GetNode()->GetName());},
                     lighting.traversalMaskChanges);
                 else {UpdateTLAS(m_commandList);m_directFrameInputs.Reset();}
             }

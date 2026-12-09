@@ -36,7 +36,7 @@ public final class RtxptMeshInputBatchingNativeSelfTest {
                     .upsert(MaterialAsset.builder(1).doubleSided(true).build()).upsert(mesh(0,tilt(0)))
                     .upsert(SceneInstance.builder(id(0),id(0)).build()).build());
             lighting.publishLightingAttributes(new NativeLightingPublication(1,
-                    List.of(NativeLightingPublication.Instance.receiver(id(0))),List.of(),null,null));
+                    List.of(NativeLightingPublication.Instance.receiver(id(0))),List.of(),null,null, null));
             renderer.submit(RenderFrameRequest.builder(0,SIZE,SIZE,CAMERA).minimumSceneRevision(0).build());access.awaitIdle();
             try(var bootstrap=lighting.acquireLightingFrame().orElseThrow()){
                     require(bootstrap.frame().sequence()==0&&bootstrap.frame().sceneRevision()==0,"Stale batching bootstrap");
@@ -117,7 +117,7 @@ public final class RtxptMeshInputBatchingNativeSelfTest {
     private static void render(Renderer renderer,RtxptAccess access,NativeLightingControl lighting,long sequence,boolean oddOnly){
         var receivers=new ArrayList<NativeLightingPublication.Instance>();
         if(sequence!=5)for(int index=0;index<COUNT;index++)if(!oddOnly||index%2!=0)receivers.add(NativeLightingPublication.Instance.receiver(id(index)));
-        lighting.publishLightingAttributes(new NativeLightingPublication(sequence+1,receivers,List.of(),null,null));
+        lighting.publishLightingAttributes(new NativeLightingPublication(sequence+1,receivers,List.of(),null,null, null));
         renderer.submit(RenderFrameRequest.builder(sequence,SIZE,SIZE,CAMERA).minimumSceneRevision(sequence).build());access.awaitIdle();
         try(var lease=lighting.acquireLightingFrame().orElseThrow()){var frame=lease.frame();
             require(frame.sequence()==sequence&&frame.sceneRevision()==sequence&&frame.attributeGeneration()==sequence+1,"Stale batching output");}
