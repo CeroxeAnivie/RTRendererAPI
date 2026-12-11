@@ -6,11 +6,7 @@
 ownership boundary 内；不得通过更新 ABI baseline 掩盖尚未解释的二进制差异。
 
 ```powershell
-$pwsh = (Get-Command pwsh -ErrorAction Stop).Source
-.\tools\Invoke-BoundedBuild.ps1 `
-  -FilePath $pwsh `
-  -ArgumentList @('-NoProfile', '-Command', '& .\gradlew.bat clean check assemble --dependency-verification=strict --no-daemon --no-parallel --max-workers=1 --console=plain') `
-  -MemoryLimitGB 10
+python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list clean check assemble --dependency-verification=strict --no-daemon --no-parallel --max-workers=1 --console=plain
 ```
 
 native RTX 验收需要文档规定的 SDK 根目录和可信 Windows RTX runner。来自 fork 的 Pull Request 不得在
@@ -29,16 +25,9 @@ self-hosted GPU runner 上执行；该门禁仅由 merge queue 或维护者拥�
 该检查从独立 Gradle 工程解析两个已发布模块，验证 Maven POM 拓扑、服务提供者和运行时归档，并在不初始化 GPU 的情况下解包 JVM 宿主。先准备好锁定的 RTXPT 运行时，再从仓库根目录运行：
 
 ```powershell
-$pwsh = (Get-Command pwsh -ErrorAction Stop).Source
-.\tools\Invoke-BoundedBuild.ps1 `
-  -FilePath $pwsh `
-  -ArgumentList @('-NoProfile', '-Command', '& .\gradlew.bat publishAllToLocalStagingRepository --no-daemon --no-parallel --max-workers=1') `
-  -MemoryLimitGB 10
+python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list publishAllToLocalStagingRepository --no-daemon --no-parallel --max-workers=1
 $staging = ([Uri](Resolve-Path .\build\repository).Path).AbsoluteUri
-.\tools\Invoke-BoundedBuild.ps1 `
-  -FilePath $pwsh `
-  -ArgumentList @('-NoProfile', '-Command', '& .\gradlew.bat -p gradle/published-consumer-smoke check -PrendererVersion=8.0.0 "-PstagingRepository=' + $staging + '" --no-daemon --no-parallel --max-workers=1') `
-  -MemoryLimitGB 10
+python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list -p gradle/published-consumer-smoke check -PrendererVersion=8.0.0 "-PstagingRepository=$staging" --no-daemon --no-parallel --max-workers=1
 ```
 
 通过时，消费者输出 `PUBLISHED_RUNTIME PASS`。该检查不替代 RTX 硬件验收。

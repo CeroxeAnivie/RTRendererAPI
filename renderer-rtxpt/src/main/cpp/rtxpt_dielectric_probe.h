@@ -9,6 +9,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -23,6 +24,7 @@ class RtrDielectricProbe {
         std::array<double,3> coordinates{};
         uint64_t firstSequence=0;
         int64_t firstTimeNanos=INT64_MIN;
+        std::filesystem::path readyFile;
         uint32_t count=1;
         bool motion=false,viewport=false;
     };
@@ -85,6 +87,11 @@ public:
         if(!Pending(sequence))return false;
         const auto& target=*Target();
         if(timeNanos<target.firstTimeNanos)return false;
+        if(!scheduled&&!target.readyFile.empty()){
+            if(emptyScene)return false;
+            std::error_code error;
+            if(!std::filesystem::is_regular_file(target.readyFile,error))return false;
+        }
         if(!target.motion&&(emptyScene||claimed.exchange(true)))return false;
         auto& frame=frames[scheduled++];
         frame.sequence=sequence;frame.revision=revision;frame.width=width;frame.height=height;
@@ -167,6 +174,8 @@ private:
                 selected.motion=true;
                 const char* viewport=std::getenv("RTR_DIELECTRIC_PROBE_VIEWPORT");
                 selected.viewport=viewport&&std::string_view(viewport)=="1";
+                if(const char* readyFile=std::getenv("RTR_DIELECTRIC_PROBE_READY_FILE"))
+                    selected.readyFile=std::filesystem::u8path(readyFile);
                 if(const char* time=std::getenv("RTR_DIELECTRIC_PROBE_FIRST_TIME_NS")){
                     const std::string_view text(time);
                     const auto result=std::from_chars(text.data(),text.data()+text.size(),selected.firstTimeNanos);
@@ -220,7 +229,7 @@ private:
             "contact-receiver","terminal-position","terminal-uv","terminal-albedo","terminal-incident",
             "segment-transmittance","segment-power","terminal-texture-nearest","terminal-texture-linear",
             "terminal-emitter-support","terminal-local-light","terminal-dynamic-light","terminal-sun-visibility","terminal-moon-visibility",
-            "medium-continuation"};
+            "medium-continuation","ray-work"};
         const auto* records=words+HeaderWords;
         const char* tag=viewport?"RTXPT_DIELECTRIC_VIEWPORT_PROBE":"RTXPT_DIELECTRIC_PROBE";
         uint32_t width=viewport&&count>1?records[RecordWords+1]:frame.width;

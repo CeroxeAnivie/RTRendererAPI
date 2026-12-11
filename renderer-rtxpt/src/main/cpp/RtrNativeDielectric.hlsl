@@ -20,21 +20,47 @@ static uint rtrProbeCount;
 static const uint RtrProbeLaneBytes=16u+32u*256u;
 static uint rtrProbeBase;
 static uint2 rtrTerminalProbePath;
+static uint rtrProbePathSteps, rtrProbeContacts, rtrProbeTerminals, rtrProbeResumedBranches;
+static uint rtrProbeShadowSamples, rtrProbeLightNodes, rtrProbeLightCandidates;
+static const uint RtrProbeSignal = 16u;
+static const uint RtrProbeRayWork = 34u;
 
 void RtrWriteProbe(uint kind,uint3 detail,float4 value){
     if(!rtrProbeSelected)return;
-    // Reserve the final record for the signal even if the detailed path overflows.
+    // Reserve two records for the work totals and signal even if the path overflows.
     uint countOffset=rtrProbeBase+8u;
-    if(rtrProbeCount==255u&&kind!=16u){u_OpticalProbe.Store(countOffset+4u,1);return;}
+    if(rtrProbeCount>=254u&&kind!=RtrProbeRayWork&&kind!=RtrProbeSignal){
+        u_OpticalProbe.Store(countOffset+4u,1);
+        return;
+    }
     uint offset=rtrProbeBase+16u+32u*rtrProbeCount++;
     u_OpticalProbe.Store4(offset,uint4(kind,detail));
     u_OpticalProbe.Store4(offset+16,asuint(value));
     u_OpticalProbe.Store(countOffset,rtrProbeCount);
 }
+void RtrResetProbeRay(){
+    rtrProbeCount=0;
+    rtrProbePathSteps=rtrProbeContacts=rtrProbeTerminals=rtrProbeResumedBranches=0;
+    rtrProbeShadowSamples=rtrProbeLightNodes=rtrProbeLightCandidates=0;
+}
+void RtrCountOpticalProbeLighting(uint index){
+    if(!rtrProbeSelected)return;
+    if(index==2)++rtrProbeShadowSamples;
+    else if(index==4)++rtrProbeLightNodes;
+    else if(index==5)++rtrProbeLightCandidates;
+}
+void RtrWriteProbeResult(uint2 pixel,float4 signal){
+    RtrWriteProbe(RtrProbeRayWork,uint3(rtrProbePathSteps,rtrProbeContacts,rtrProbeTerminals),
+        float4(rtrProbeResumedBranches,rtrProbeShadowSamples,rtrProbeLightNodes,rtrProbeLightCandidates));
+    RtrWriteProbe(RtrProbeSignal,uint3(pixel,0),signal);
+}
 #define RTR_PROBE(kind,detail,value) RtrWriteProbe(kind,detail,value)
 #define RTR_TERMINAL_PROBE(kind,detail,value) RtrWriteProbe(kind,uint3(rtrTerminalProbePath,detail),value)
+#define RTR_COUNT_OPTICAL_PROBE_LIGHTING(index) RtrCountOpticalProbeLighting(index)
+#define RTR_PROBE_INCREMENT(counter) if(rtrProbeSelected)++counter
 #else
 #define RTR_PROBE(kind,detail,value)
+#define RTR_PROBE_INCREMENT(counter)
 #endif
 
 #include "RtrNativeLighting.hlsl"
@@ -51,7 +77,9 @@ static const uint RtrDeferredLimit = 2u;
 static const float RtrMinSecondaryPower = 1.f / 128.f;
 
 void RtrWriteOpticalSignal(uint2 pixel,float4 signal){
-    RTR_PROBE(16,uint3(pixel,0),signal);
+#if RTR_DIELECTRIC_PROBE
+    RtrWriteProbeResult(pixel,signal);
+#endif
     u_Dielectric[pixel]=signal;
 }
 
@@ -275,6 +303,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
     [loop]while(true){
         [loop]while(work<RtrWorkLimit&&depth<RtrPathLimit){
             ++work;
+            RTR_PROBE_INCREMENT(rtrProbePathSteps);
             RtrDielectricMedium incident=RtrDielectricActiveMedium(stack);
             // The eta factors telescope; keep branch power in a common measure for pruning.
             float eta=cameraIor/incident.ior;
@@ -300,6 +329,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
                 // An outside primary ray already checked the contact in its front-receiver query.
                 // Match the ray used to identify the boundary. Rebasing the
                 // short contact interval can round past an opaque face at a seam.
+                RTR_PROBE_INCREMENT(rtrProbeContacts);
                 if(!RtrOpticalGather(ray,hit,(immersed||depth>0)?RtrReceiverRole:0,event,contact,true)){
                     RTR_PROBE(14,uint3(path,depth,5),float4(power,stack.count));
                     break;
@@ -316,6 +346,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
                 if(firstDistance==0){
                     return float4(power,-(straightDistance+hit.distance));
                 }
+                RTR_PROBE_INCREMENT(rtrProbeTerminals);
                 float3 contribution=power*(eta*eta)*RtrOpticalTerminal(ray,hit,path,depth);
                 if(ballistic&&depth>=2&&stack.count==0)rtrTransmittedFlight=hit.distance;
                 RTR_PROBE(12,uint3(path,depth,0),float4(contribution,eta));
@@ -414,6 +445,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
             hasHit=RtrFindOpticalHit(ray,RtrReceiverRole|RtrMediumRole,hit,previousBoundary);
         }
         if(deferredCount==0||work>=RtrWorkLimit)break;
+        RTR_PROBE_INCREMENT(rtrProbeResumedBranches);
         RtrDeferredOpticalRay next=deferred[--deferredCount];
         ballistic=false;
         ray.Origin=next.origin;ray.Direction=next.direction;
@@ -441,7 +473,7 @@ void main(uint2 pixel:SV_DispatchThreadID)
     if(any(pixel>=g.grid.xy))return;
 #if RTR_DIELECTRIC_PROBE
     rtrProbeSelected=all(pixel==u_OpticalProbe.Load2(0));
-    rtrProbeCount=0;
+    RtrResetProbeRay();
     rtrProbeBase=0;
 #endif
     float4 signal=RtrTraceDielectric(pixel,g.grid.xy);RtrWriteOpticalSignal(pixel,signal);
@@ -463,12 +495,12 @@ void main(uint2 pixel:SV_DispatchThreadID)
         if(bytes>=2*RtrProbeLaneBytes){
             rtrProbeBase=RtrProbeLaneBytes;
             float2 uv=asfloat(u_OpticalProbe.Load2(rtrProbeBase));
-            rtrProbeCount=0;
+            RtrResetProbeRay();
             uint2 viewportPixel=min(uint2(uv*g.opticalViewport.xy),g.opticalViewport.xy-1);
             // Run the refinement ray even when this cell was not admitted. The
             // probe never writes the atlas or changes the production job list.
             float4 signal=RtrTraceViewportPixel(viewportPixel);
-            RTR_PROBE(16,uint3(viewportPixel,0),signal);
+            RtrWriteProbeResult(viewportPixel,signal);
         }
     }
 #endif

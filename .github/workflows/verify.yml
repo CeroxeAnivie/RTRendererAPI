@@ -37,6 +37,6 @@ jobs:
         with:
           validate-wrappers: true
       - name: Verify deterministic contracts and Java artifacts
-        shell: pwsh
-        run: .\gradlew.bat clean :check :renderer-api:assemble :renderer-rtxpt:javadoc :renderer-rtxpt:sourcesJar -Pjava_toolchain_version=${{ matrix.java }} --dependency-verification=strict --no-daemon --no-parallel --max-workers=1 --console=plain --stacktrace
+        shell: cmd
+        run: python -X utf8 tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list clean :check :renderer-api:assemble :renderer-rtxpt:javadoc :renderer-rtxpt:sourcesJar -Pjava_toolchain_version=${{ matrix.java }} --dependency-verification=strict --no-daemon --no-parallel --max-workers=1 --console=plain --stacktrace
 
