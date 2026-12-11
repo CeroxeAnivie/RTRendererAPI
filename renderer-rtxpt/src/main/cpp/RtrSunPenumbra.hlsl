@@ -1,4 +1,5 @@
 #define RTR_NATIVE_LIGHTING_LIBRARY
+#define RTR_SECONDARY_GRASS_GAIN 1
 #define RTR_WORK_STATISTICS 0
 #include "RtrNativeLighting.hlsl"
 
@@ -87,11 +88,12 @@ bool FitEdge(int2 cell,int2 tileOrigin,out float2 axis,out float offset,out floa
     return true;
 }
 
-[numthreads(8,8,1)]
-void main(uint2 pixel:SV_DispatchThreadID,uint2 local:SV_GroupThreadID,uint lane:SV_GroupIndex,uint2 group:SV_GroupID)
+#include "RtrSecondaryGrass.hlsli"
+
+float4 RtrSunContour(uint2 pixel,uint2 local,uint lane,uint2 group)
 {
     bool inside=all(pixel<g.grid.xy);
-    if(g.fogControl.y<=0||(g.sun.w<=0&&g.moon.w<=0)){if(inside)u_SunPenumbra[pixel]=0;return;}
+    if(g.fogControl.y<=0||(g.sun.w<=0&&g.moon.w<=0))return 0;
     // Halo lets an edge just outside the output tile influence both sides.
     // Four coalesced evidence loads/lane, no intermediate texture or extra pass.
     int2 tileOrigin=int2(group)*8-4;
@@ -124,7 +126,7 @@ void main(uint2 pixel:SV_DispatchThreadID,uint2 local:SV_GroupThreadID,uint lane
     int2 cell=int2(local)+4;
     float4 center=Evidence(cell);
     float state=sign(center.x);
-    if(selected==0xffffffff){if(inside)u_SunPenumbra[pixel]=float4(state,0,0,0);return;}
+    if(selected==0xffffffff)return float4(state,0,0,0);
     if(lane==0){
         int2 owner=int2(selected&15,(selected>>4)&15);
         float2 axis;float offset;float3 worldStep;
@@ -155,7 +157,7 @@ void main(uint2 pixel:SV_DispatchThreadID,uint2 local:SV_GroupThreadID,uint lane
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if(!inside)return;
+    if(!inside)return 0;
     float4 output=float4(state,0,0,0);
     float2 axis=selectedEdge.zw;
     float distance=dot(float2(cell)-selectedEdge.xy,axis);
@@ -179,5 +181,14 @@ void main(uint2 pixel:SV_DispatchThreadID,uint2 local:SV_GroupThreadID,uint lane
             }
         }
     }
-    u_SunPenumbra[pixel]=output;
+    return output;
+}
+
+[numthreads(8,8,1)]
+void main(uint2 pixel:SV_DispatchThreadID,uint2 local:SV_GroupThreadID,uint lane:SV_GroupIndex,uint2 group:SV_GroupID)
+{
+    float4 contour=RtrSunContour(pixel,local,lane,group);
+    if(any(pixel>=g.grid.xy))return;
+    [branch]if(all(contour==0))contour=RtrSecondaryGrass(pixel);
+    u_SunPenumbra[pixel]=contour;
 }

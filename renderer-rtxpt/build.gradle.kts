@@ -62,8 +62,8 @@ tasks.register<Exec>("rtxptOfficialSessionNativeSelfTest") {
     description = "Verify original RTXPT execution and unavailable adapter capabilities in a real official session"
     dependsOn("rtxptReleaseValidationClasspath", "buildPrecompiledRuntime")
     workingDir(rootProject.projectDir)
-    commandLine("pwsh", "-NoProfile", "-File", "tools/Invoke-RtxptHost.ps1",
-        "-MainClass", "top.ceroxe.rt.renderer.rtxpt.RtxptOfficialSessionNativeSelfTest")
+    commandLine("python", "-X", "utf8", "tools/invoke_rtxpt_host.py",
+        "--main-class", "top.ceroxe.rt.renderer.rtxpt.RtxptOfficialSessionNativeSelfTest")
 }
 listOf("RtxptLightingResetNativeSelfTest", "RtxptLightingReentryNativeSelfTest", "RtxptLightingReservationNativeSelfTest").forEach { name ->
     tasks.register<Exec>(name.replaceFirstChar { it.lowercase() }) {
@@ -71,8 +71,8 @@ listOf("RtxptLightingResetNativeSelfTest", "RtxptLightingReentryNativeSelfTest",
         description = "Verify the lighting lifecycle on the GPU: $name"
         dependsOn("rtxptReleaseValidationClasspath", "buildPrecompiledRuntime")
         workingDir(rootProject.projectDir)
-        commandLine("pwsh", "-NoProfile", "-File", "tools/Invoke-RtxptHost.ps1",
-            "-MainClass", "top.ceroxe.rt.renderer.rtxpt.$name")
+        commandLine("python", "-X", "utf8", "tools/invoke_rtxpt_host.py",
+            "--main-class", "top.ceroxe.rt.renderer.rtxpt.$name")
     }
 }
 tasks.register<Exec>("rtxptOpticalTriangleEmitterNativeSelfTest") {
@@ -82,9 +82,9 @@ tasks.register<Exec>("rtxptOpticalTriangleEmitterNativeSelfTest") {
     workingDir(rootProject.projectDir)
     environment("RTR_RTXPT_BACKGROUND_WINDOW", "1")
     environment("RTR_RTXPT_REQUIRE_PRECOMPILED", "1")
-    commandLine("pwsh", "-NoProfile", "-File", "tools/Invoke-RtxptHost.ps1",
-        "-MainClass", "top.ceroxe.rt.renderer.rtxpt.RtxptOpticalTriangleEmitterNativeSelfTest",
-        "-ApplicationArguments", layout.buildDirectory.dir("reports/optical-triangle-emitter").get().asFile.absolutePath)
+    commandLine("python", "-X", "utf8", "tools/invoke_rtxpt_host.py",
+        "--main-class", "top.ceroxe.rt.renderer.rtxpt.RtxptOpticalTriangleEmitterNativeSelfTest",
+        "--application-arguments", layout.buildDirectory.dir("reports/optical-triangle-emitter").get().asFile.absolutePath)
 }
 tasks.register<Exec>("rtxptDirectionalThinReceiverNativeSelfTest") {
     group = "verification"
@@ -93,9 +93,9 @@ tasks.register<Exec>("rtxptDirectionalThinReceiverNativeSelfTest") {
     workingDir(rootProject.projectDir)
     environment("RTR_RTXPT_BACKGROUND_WINDOW", "1")
     environment("RTR_RTXPT_REQUIRE_PRECOMPILED", "1")
-    commandLine("pwsh", "-NoProfile", "-CommandWithArgs",
-        "& ./tools/Invoke-RtxptHost.ps1 -MainClass top.ceroxe.rt.renderer.rtxpt.RtxptOpticalTriangleEmitterNativeSelfTest -ApplicationArguments @(\$args[0], '--directional-thin')",
-        layout.buildDirectory.dir("reports/optical-directional-thin").get().asFile.absolutePath)
+    commandLine("python", "-X", "utf8", "tools/invoke_rtxpt_host.py",
+        "--main-class", "top.ceroxe.rt.renderer.rtxpt.RtxptOpticalTriangleEmitterNativeSelfTest",
+        "--application-arguments", layout.buildDirectory.dir("reports/optical-directional-thin").get().asFile.absolutePath, "--directional-thin")
 }
 tasks.register<Exec>("rtxptDielectricEnvironmentNativeSelfTest") {
     group = "verification"
@@ -104,9 +104,9 @@ tasks.register<Exec>("rtxptDielectricEnvironmentNativeSelfTest") {
     workingDir(rootProject.projectDir)
     environment("RTR_RTXPT_BACKGROUND_WINDOW", "1")
     environment("RTR_RTXPT_REQUIRE_PRECOMPILED", "1")
-    commandLine("pwsh", "-NoProfile", "-CommandWithArgs",
-        "& ./tools/Invoke-RtxptHost.ps1 -MainClass top.ceroxe.rt.renderer.rtxpt.RtxptDielectricTransportNativeSelfTest -ApplicationArguments @('bridge-environment', \$args[0])",
-        layout.buildDirectory.dir("reports/dielectric-environment").get().asFile.absolutePath)
+    commandLine("python", "-X", "utf8", "tools/invoke_rtxpt_host.py",
+        "--main-class", "top.ceroxe.rt.renderer.rtxpt.RtxptDielectricTransportNativeSelfTest",
+        "--application-arguments", "bridge-environment", layout.buildDirectory.dir("reports/dielectric-environment").get().asFile.absolutePath)
 }
 val runtimeRoot = rootProject.layout.buildDirectory.dir("upstream-rtxpt/runtime/rtxpt_v.1.9.0_binaries")
 val buildBridge = tasks.register<Exec>("buildRtxptBridge") {
@@ -117,11 +117,12 @@ val buildBridge = tasks.register<Exec>("buildRtxptBridge") {
             include("**/*.cpp", "**/*.h", "**/*.inl", "**/*.manifest", "CMakeLists.txt")
         },
         rootProject.file("build/upstream-rtxpt/source-manifest.json"),
-        rootProject.file("tools/Build-RtxptBridge.ps1"),
-        rootProject.file("tools/Build-RtxptUpstream.ps1"),
-        rootProject.file("tools/Assert-RtxptUpstream.ps1"),
-        rootProject.file("tools/Assert-RtxptAuthorizedPatches.ps1"),
-        rootProject.file("tools/Invoke-BoundedBuild.ps1"),
+        rootProject.file("tools/build_rtxpt_bridge.py"),
+        rootProject.file("tools/build_rtxpt_upstream.py"),
+        rootProject.file("tools/assert_rtxpt_upstream.py"),
+        rootProject.file("tools/assert_rtxpt_authorized_patches.py"),
+        rootProject.file("tools/invoke_bounded_build.py"),
+        rootProject.file("tools/windows_job.py"),
         rootProject.file("tools/RtxptBridgeProject.cmake"),
         rootProject.file("tools/RtxptProgressPatch.cmake"),
         rootProject.file("tools/patches/progress-noninteractive.patch"),
@@ -140,8 +141,8 @@ val buildBridge = tasks.register<Exec>("buildRtxptBridge") {
     outputs.files(runtimeRoot.map { it.file("bin/rtrenderer_rtxpt.dll") }, runtimeRoot.map { it.file("bin/rtrenderer_jvm_host.exe") })
     inputs.file(rootProject.file("tools/patches/streamline-offline-preferences.json"))
     inputs.files(rootProject.file("tools/patches/streamline-offline-device.patch"), rootProject.file("tools/patches/streamline-offline-device.json"))
-    val arguments = mutableListOf("pwsh", "-NoProfile", "-File", "tools/Build-RtxptBridge.ps1")
-    providers.gradleProperty("cmakeExecutable").orNull?.let { arguments += listOf("-CMakeExecutable", it) }
+    val arguments = mutableListOf("python", "-X", "utf8", "tools/build_rtxpt_bridge.py")
+    providers.gradleProperty("cmakeExecutable").orNull?.let { arguments += listOf("--cmake-executable", it) }
     commandLine(arguments)
 }
 val buildAdapterShaders = tasks.register<Exec>("buildAdapterShaders") {
@@ -151,7 +152,7 @@ val buildAdapterShaders = tasks.register<Exec>("buildAdapterShaders") {
     // Standalone and composite builds share this directory. Gradle can delete an
     // output created under another root's history before ShaderMake sees it.
     doNotTrackState("ShaderMake owns the shared adapter blobs and incremental signatures")
-    commandLine("pwsh", "-NoProfile", "-File", "tools/Build-AdapterShaders.ps1")
+    commandLine("python", "-X", "utf8", "tools/build_adapter_shaders.py")
 }
 val dxcCompiler = rootProject.file("build/toolchain/dxc-1.10.2611/bin/x64/dxc.exe")
 val dxcLibraries = listOf("dxcompiler.dll", "dxil.dll").map {
@@ -270,7 +271,7 @@ val runtimeArchive = tasks.register<Zip>("packageRtxptRuntime") {
             }
             check(entries.none { entry ->
                 val name = entry.name.lowercase()
-                name.endsWith(".exe") || name.endsWith(".bat") || name.endsWith(".cmd") || name.endsWith(".ps1")
+                name.endsWith(".exe") || name.endsWith(".bat") || name.endsWith(".cmd")
                     || name.endsWith(".hlsl") || name.endsWith(".hlsli") || name.endsWith(".glsl")
                     || name.endsWith(".fsh") || name.endsWith(".vsh") || name.endsWith(".comp")
                     || name.endsWith(".vert") || name.endsWith(".frag") || name.endsWith(".slang")

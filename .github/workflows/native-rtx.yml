@@ -39,33 +39,46 @@ jobs:
         with:
           validate-wrappers: true
       - name: Verify native bridge, runtime and contracts
-        shell: pwsh
+        shell: python -X utf8 {0}
         run: |
-          if (-not (Test-Path -LiteralPath $env:RTRENDERER_CMAKE_EXECUTABLE -PathType Leaf)) { throw "Missing CMake executable" }
-          ./tools/Invoke-BoundedBuild.ps1 -FilePath "$env:JAVA_HOME/bin/java.exe" -ArgumentList @(
-            '-cp','gradle/wrapper/gradle-wrapper.jar','org.gradle.wrapper.GradleWrapperMain',
-            'assemble','check',':renderer-rtxpt:rtxptReleaseValidationClasspath',
-            "-PcmakeExecutable=$env:RTRENDERER_CMAKE_EXECUTABLE",
-            '--dependency-verification=strict','--no-daemon','--no-parallel','--max-workers=1','--console=plain'
-          ) -TimeoutSeconds 5400
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          cmake = os.environ['RTRENDERER_CMAKE_EXECUTABLE']
+          if not Path(cmake).is_file():
+              sys.exit('Missing CMake executable')
+          sys.exit(subprocess.call([sys.executable, '-X', 'utf8', 'tools/invoke_bounded_build.py',
+              '--file-path', './gradlew.bat', '--timeout-seconds', '5400', '--argument-list',
+              'assemble', 'check', ':renderer-rtxpt:rtxptReleaseValidationClasspath',
+              '-PcmakeExecutable=' + cmake, '--dependency-verification=strict', '--no-daemon',
+              '--no-parallel', '--max-workers=1', '--console=plain']))
       - name: Verify optical math contracts
-        shell: pwsh
+        shell: python -X utf8 {0}
         run: |
-          ./tools/Invoke-BoundedBuild.ps1 -FilePath $env:RTRENDERER_CMAKE_EXECUTABLE -ArgumentList @(
-            '--build','build/upstream-rtxpt/native','--config','Release','--parallel','1','--target','rtr_optical_cpu_check'
-          ) -TimeoutSeconds 120
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          import os
+          import subprocess
+          import sys
+          sys.exit(subprocess.call([sys.executable, '-X', 'utf8', 'tools/invoke_bounded_build.py',
+              '--file-path', os.environ['RTRENDERER_CMAKE_EXECUTABLE'], '--timeout-seconds', '120',
+              '--argument-list', '--build', 'build/upstream-rtxpt/native', '--config', 'Release',
+              '--parallel', '1', '--target', 'rtr_optical_cpu_check']))
       - name: Verify native rendering contracts serially
-        shell: pwsh
+        shell: python {0}
         run: |
-          $tests=@('RtxptBridgeMigrationNativeSelfTest','RtxptMeshInputBatchingNativeSelfTest',
-            'RtxptMeshInputLifetimeNativeSelfTest','RtxptBlasCapacityNativeSelfTest',
-            'RtxptBeautyMaskedEntryNativeSelfTest','RtxptSignalQueriesNativeSelfTest',
-            'RtxptMaterialMutationNativeSelfTest','RtxptEnvironmentMapNativeSelfTest',
-            'RtxptAnalyticLightsNativeSelfTest','RtxptBridgeTopologyNativeSelfTest',
-            'RtxptDirectMaterialLifecycleNativeSelfTest')
-          foreach ($name in $tests) {
-            ./tools/Invoke-RtxptHost.ps1 -MainClass ("top.ceroxe.rt.renderer.rtxpt."+$name) -ApplicationArguments ("build/reports/native-contracts/"+$name)
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
+          import subprocess
+          import sys
+          tests = (
+              'RtxptBridgeMigrationNativeSelfTest', 'RtxptMeshInputBatchingNativeSelfTest',
+              'RtxptMeshInputLifetimeNativeSelfTest', 'RtxptBlasCapacityNativeSelfTest',
+              'RtxptBeautyMaskedEntryNativeSelfTest', 'RtxptSignalQueriesNativeSelfTest',
+              'RtxptMaterialMutationNativeSelfTest', 'RtxptEnvironmentMapNativeSelfTest',
+              'RtxptAnalyticLightsNativeSelfTest', 'RtxptBridgeTopologyNativeSelfTest',
+              'RtxptDirectMaterialLifecycleNativeSelfTest',
+          )
+          for name in tests:
+              code = subprocess.call([sys.executable, '-X', 'utf8', 'tools/invoke_rtxpt_host.py',
+                  '--main-class', 'top.ceroxe.rt.renderer.rtxpt.' + name,
+                  '--application-arguments', 'build/reports/native-contracts/' + name])
+              if code:
+                  sys.exit(code)

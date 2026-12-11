@@ -144,6 +144,8 @@ static uint rtrWorkCounts[12]={0,0,0,0,0,0,0,0,0,0,0,0};
 void RtrCount(uint index){
 #if RTR_WORK_STATISTICS
     if((g.publication.w&1)!=0)++rtrWorkCounts[index];
+#elif defined(RTR_COUNT_OPTICAL_PROBE_LIGHTING)
+    RTR_COUNT_OPTICAL_PROBE_LIGHTING(index);
 #endif
 }
 // Count the same events locally, then publish once per active wave and counter.
@@ -512,7 +514,7 @@ float3 RtrShadowRay(RayDesc ray,float lightDistance=0)
     rtrUnresolvedCoverage=true;
     const float2 offsets[4]={float2(.125,.375),float2(-.125,-.375),float2(.375,-.125),float2(-.375,.125)};
     float3 sum=0;
-#if defined(RTR_NO_LOCAL_LIGHTS) || defined(RTR_DIRECT_ONLY) || defined(RTR_CONTOUR_GAIN_ONLY)
+#if defined(RTR_NO_LOCAL_LIGHTS) || defined(RTR_DIRECT_ONLY) || defined(RTR_CONTOUR_GAIN_ONLY) || defined(RTR_SECONDARY_GRASS_GAIN)
     // Keep a single RayQuery body in the driver compiler for this infrequent
     // coverage fallback. All four offsets and their order are unchanged.
     [loop]for(uint i=0;i<4;i++){
@@ -1254,7 +1256,7 @@ float3 RtrDiffuseSkyBlocked(RtrReceiver receiver)
     static const float3 directions[2]={float3(.42,.8,.4289522),float3(-.42,.8,-.4289522)};
     float3 blocked=0;
     float weight=0;
-#if defined(RTR_NO_LOCAL_LIGHTS) || defined(RTR_CONTOUR_GAIN_ONLY)
+#if defined(RTR_NO_LOCAL_LIGHTS) || defined(RTR_CONTOUR_GAIN_ONLY) || defined(RTR_SECONDARY_GRASS_GAIN)
     [loop]for(uint i=0;i<2;i++){
 #else
     [unroll]for(uint i=0;i<2;i++){
@@ -1440,7 +1442,7 @@ float3 RtrGainFromLocalLight(RtrReceiver receiver,float3 local,float3 dynamic,bo
         rtrWatchLocal=false;
         bool response=g.style.moonAndMode.w>=2;
         float3 sunVisibility=1,moonVisibility=1;
-#if defined(RTR_NO_LOCAL_LIGHTS) || defined(RTR_CONTOUR_GAIN_ONLY)
+#if defined(RTR_NO_LOCAL_LIGHTS) || defined(RTR_CONTOUR_GAIN_ONLY) || defined(RTR_SECONDARY_GRASS_GAIN)
         // Keep a single copy of the inline ray traversal in the directional
         // PSO. Unrolling two lights and four coverage taps greatly increases
         // driver compilation time without changing the set of rays.
@@ -1465,7 +1467,7 @@ float3 RtrGainFromLocalLight(RtrReceiver receiver,float3 local,float3 dynamic,bo
                 else if(all(visibility==1))rtrSunClass=1;
             }
         }
-#ifndef RTR_CONTOUR_GAIN_ONLY
+#if !defined(RTR_CONTOUR_GAIN_ONLY) && !defined(RTR_SECONDARY_GRASS_GAIN)
         if((g.grid.z&16)!=0){
             float3 view=RtrNormalize(g.cameraNear.xyz-receiver.position);
             float influence=saturate(receiver.visibility)*(1-saturate(receiver.fog));
@@ -1508,7 +1510,13 @@ float3 RtrDirectGain(RtrReceiver receiver)
     float3 local=0,dynamic=0;
     bool staticCovered=false;
 #ifndef RTR_NO_LOCAL_LIGHTS
+#ifdef RTR_SECONDARY_GRASS_GAIN
+    // The packet producer already rejected unmasked geometry. A masked
+    // receiver cannot carry the opaque local-edge bit; no aperture lookup applies.
+    rtrWatchLocal=false;
+#else
     RtrBeginLocalLighting(receiver);
+#endif
     bool response=g.style.moonAndMode.w>=2;
     RtrLocalWithCoverage(receiver,local,dynamic,staticCovered,true,true,response,response);
 #if defined(RTR_APERTURE_FIELD) && !RTR_APERTURE_BUILD && !defined(RTR_CONTOUR_GAIN_ONLY)

@@ -67,21 +67,13 @@ dependencies {
 在 Java 25 下运行 CPU 检查。构建通过仓库工具限制进程树内存为 10 GiB：
 
 ```powershell
-$pwsh = (Get-Command pwsh -ErrorAction Stop).Source
-.\tools\Invoke-BoundedBuild.ps1 `
-  -FilePath $pwsh `
-  -ArgumentList @('-NoProfile', '-Command', '& .\gradlew.bat check --no-daemon --no-parallel --max-workers=1') `
-  -MemoryLimitGB 10
+python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list check --no-daemon --no-parallel --max-workers=1
 ```
 
 仓库开发和发布前的本地验证可将两个模块安装到 Maven Local。先按[源码构建说明](tools/README.md)准备锁定的 RTXPT 源码和 Windows 工具链，再运行：
 
 ```powershell
-$pwsh = (Get-Command pwsh -ErrorAction Stop).Source
-.\tools\Invoke-BoundedBuild.ps1 `
-  -FilePath $pwsh `
-  -ArgumentList @('-NoProfile', '-Command', '& .\gradlew.bat publishToMavenLocal --no-daemon --no-parallel --max-workers=1') `
-  -MemoryLimitGB 10
+python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list publishToMavenLocal --no-daemon --no-parallel --max-workers=1
 ```
 
 该命令把 `8.0.0` 安装到本机 Maven 仓库，不会发布到 Maven Central。消费者发布后使用上面的 Maven Central 配置即可。
