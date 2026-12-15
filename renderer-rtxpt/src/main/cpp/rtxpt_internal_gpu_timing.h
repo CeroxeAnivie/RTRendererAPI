@@ -1,7 +1,6 @@
 #pragma once
 #include <nvrhi/nvrhi.h>
 #include "rtxpt_async_output.h"
-#include "RtrReplayLayout.h"
 #include <array>
 #include <memory>
 #include <cstdlib>
@@ -25,7 +24,7 @@ class RtrInternalGpuTiming {
     Frame* current=nullptr;
 public:
     static constexpr uint32_t ExtensionSlot=127;
-    static_assert(Bytes<=RTR_REPLAY_TOTALS);
+    static_assert(Bytes<=4032u);
     nvrhi::BindingLayoutHandle lightingLayout,edgeLayout;
     nvrhi::ComputePipelineHandle lighting,edge;
     static const char* Path(){return std::getenv("RTR_RTXPT_INTERNAL_GPU_PROFILE");}

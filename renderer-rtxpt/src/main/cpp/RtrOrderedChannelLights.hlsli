@@ -97,9 +97,6 @@ void RtrOrderedChannels(RtrReceiver receiver,uint count,bool regional,uint start
                 next=uint(t_Sources[0].position.y);
                 if(regional)next=RtrRegionRoot(base,globals,start,i);
             }
-            #ifdef RTR_DIAGNOSTIC_LOCAL_REPLAY
-            RTR_CHAIN_COUNT(0)
-            #endif
             RtrNode node=t_SourceTree[next];
             // Both checks use the same AABB gap. Keep the L1 support test
             // and RGB bound on that value rather than rebuilding the gap.
