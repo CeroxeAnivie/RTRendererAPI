@@ -5,7 +5,7 @@
 使用 JDK 25、仓库内 Gradle Wrapper 构建 Java 25 公共 ABI。一次改动应保持在一个明确的
 ownership boundary 内；不得通过更新 ABI baseline 掩盖尚未解释的二进制差异。
 
-```powershell
+```console
 python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list clean check assemble --dependency-verification=strict --no-daemon --no-parallel --max-workers=1 --console=plain
 ```
 
@@ -22,13 +22,15 @@ self-hosted GPU runner 上执行；该门禁仅由 merge queue 或维护者拥�
 
 ## 验证发布消费者
 
-该检查从独立 Gradle 工程解析两个已发布模块，验证 Maven POM 拓扑、服务提供者和运行时归档，并在不初始化 GPU 的情况下解包 JVM 宿主。先准备好锁定的 RTXPT 运行时，再从仓库根目录运行：
+独立 Gradle 工程只通过 Maven POM 解析两个模块，检查 RTXPT 服务提供者、运行时 SHA-256 和预编译布局。它使用应用自己的 JVM 调用 `RtxptRuntime.binDirectory()`，不初始化 GPU。发行包不应包含开发宿主、编译工具或着色器源码。
 
-```powershell
-python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list publishAllToLocalStagingRepository --no-daemon --no-parallel --max-workers=1
-$staging = ([Uri](Resolve-Path .\build\repository).Path).AbsoluteUri
-python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list -p gradle/published-consumer-smoke check -PrendererVersion=8.0.0 "-PstagingRepository=$staging" --no-daemon --no-parallel --max-workers=1
+先按[源码构建说明](tools/README.md)准备锁定的 RTXPT 运行时，再从仓库根目录发布到隔离的暂存仓库：
+
+```console
+python tools/verify_published_consumer.py
 ```
+
+脚本读取 `gradle.properties` 中的 `project_version`，暂存成功后才运行消费检查。如只复核已有制品，追加 `--repository "<Maven 仓库目录>"` 跳过暂存；依赖已缓存时可加 `--offline`。发布验收仍使用本次构建的暂存仓库。
 
 通过时，消费者输出 `PUBLISHED_RUNTIME PASS`。该检查不替代 RTX 硬件验收。
 

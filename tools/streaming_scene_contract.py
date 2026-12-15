@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import time
 
+from privacy import redact
+
 MAIN_CLASS = 'top.ceroxe.rt.renderer.rtxpt.RtxptStreamingWorkload'
 PACKAGE = 'top/ceroxe/rt/renderer/rtxpt'
 CLASS_PATTERN = 'RtxptStreamingWorkload*.class'
@@ -109,6 +111,9 @@ def json_text(value):
 
 
 def save_json(path, value):
+    # Launch arguments are executable input; public reports must not expose local paths.
+    if path.name != 'host-arguments.json':
+        value = redact(value)
     path.write_text(json_text(value) + '\n', encoding='utf-8')
 
 
@@ -146,14 +151,14 @@ def read_gpu_baseline(power_field):
         return reading
     for index in range(GPU_SAMPLE_COUNT):
         try:
-            process = subprocess.run([smi, '--query-gpu=uuid,name,driver_version,pstate,utilization.gpu,clocks.gr,clocks.mem,power.draw',
+            process = subprocess.run([smi, '--query-gpu=name,driver_version,pstate,utilization.gpu,clocks.gr,clocks.mem,power.draw',
                                       '--format=csv,noheader,nounits'], capture_output=True, text=True,
                                      encoding='utf-8', errors='replace', timeout=5)
             rows = process.stdout.splitlines()
             if process.returncode == 0 and len(rows) == 1:
-                uuid, name, driver, pstate, utilization, graphics, memory, power = map(str.strip, rows[0].split(','))
+                name, driver, pstate, utilization, graphics, memory, power = map(str.strip, rows[0].split(','))
                 reading.percent.append(float(utilization))
-                reading.hardware.append(dict(uuid=uuid, name=name, driver=driver, pstate=pstate,
+                reading.hardware.append(dict(name=name, driver=driver, pstate=pstate,
                                              graphicsClockMHz=graphics, memoryClockMHz=memory, **{power_field: power}))
         except (OSError, subprocess.TimeoutExpired, ValueError):
             pass  # Missing/unsupported readings cannot certify an idle GPU.

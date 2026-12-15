@@ -16,7 +16,7 @@ dependencyResolutionManagement {
                         // Forcing POM metadata prevents Gradle module metadata from hiding a broken
                         // Maven publication from downstream Maven-compatible consumers.
                         mavenPom()
-                        artifact()
+                        ignoreGradleMetadataRedirection()
                     }
                 }
             }

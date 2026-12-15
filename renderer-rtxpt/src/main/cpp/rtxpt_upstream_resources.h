@@ -1012,6 +1012,11 @@ public:
         }
     }
     bool HasInstance(const std::string& name) const { return m_nodes.contains(name); }
+    MeshInputSource SurfaceBakeInputs(const donut::engine::MeshInfo& mesh)const{
+        auto m=m_meshes.find(mesh.name);auto s=m_meshSources.find(mesh.name);
+        if(m==m_meshes.end()||m->second.get()!=&mesh||s==m_meshSources.end())return {};
+        return s->second;
+    }
     std::shared_ptr<donut::engine::MeshInstance> FindMeshInstance(const std::string& name)const{
         const auto found=m_nodes.find(name);
         return found==m_nodes.end()?nullptr:std::dynamic_pointer_cast<donut::engine::MeshInstance>(found->second.node->GetLeaf());

@@ -2,6 +2,8 @@
 
 import csv
 
+from privacy import redact, redact_text
+
 PHASES = ('initial', 'warmup', 'stationary', 'movement')
 PRIMARY_METRICS = ('preparation_outside_timing', 'apply_wall', 'attributes_wall', 'submit_wall',
                    'apply_to_fresh_wall', 'diagnostic_poll_outside_timing', 'simulation_frame_wall')
@@ -18,7 +20,7 @@ def write_csv(path, rows, columns):
         if rows:
             writer = csv.DictWriter(stream, (*columns, *WORKLOAD_COLUMNS), quoting=csv.QUOTE_ALL)
             writer.writeheader()
-            writer.writerows(rows)
+            writer.writerows(redact(row) for row in rows)
 
 
 def partial_component_rate(phase):
@@ -149,4 +151,4 @@ class PerformanceReport:
             'legacy-compatible derived sum of preparation/fresh/poll means, excludes other bookkeeping and cannot replace '
             'measured complete simulation throughput or supply a frame P95.',
         ])
-        (self.output / 'summary.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        (self.output / 'summary.md').write_text(redact_text('\n'.join(lines)) + '\n', encoding='utf-8')

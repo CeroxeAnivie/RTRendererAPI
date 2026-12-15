@@ -16,6 +16,9 @@
 #include "rtxpt_allocation_failure.h"
 #include "rtxpt_host_response_lookup.h"
 #include "rtxpt_gpu_profile.h"
+#include "rtxpt_internal_gpu_timing.h"
+#include "rtxpt_replay_check.h"
+#include "rtxpt_surface_cache.h"
 #include "rtxpt_native_rr.h"
 #include "rtxpt_visibility_history.h"
 #include "rtxpt_resource_reclaimer.h"
@@ -85,6 +88,239 @@ public:
     uint64_t geometryGeneration=0,lastGeometryGeneration=0;
     uint64_t analyticGeneration=0,retainedAnalyticGeneration=0;
     Constants retainedConstants;
+    // Same-frame diagnostic only. Each dispatch owns immutable mode bits.
+    nvrhi::BufferHandle localReplaySamples;
+    std::array<nvrhi::BufferHandle,2> replayConstants;
+    std::array<RtrCachedBindings,4> replayBindings;
+    RtrReplayCheck replayCheck;
+    RtrSurfaceCache surfaceCache;
+    static uint32_t TraceBits(float x){return RtrSurfaceTrace::F(x);}
+    std::array<float,19> surfaceView{};
+    uint64_t localReplayBytes=0;
+    uint32_t localReplayLastGate=~0u;
+    using BakeSource=rtr::upstream::MeshInputSource;
+    std::function<BakeSource(const donut::engine::MeshInfo&)> bakeInputs;
+    struct BakeMesh {
+        std::weak_ptr<const void> owner;
+        std::array<float,12> pose{};
+        RtrVisibilityBox bounds;
+        uint32_t seen=0;
+        bool terrain=false,opaque=false,casts=false;
+        uint32_t traceId=0;
+        uint64_t traceRevision=0;
+    };
+    std::unordered_map<const donut::engine::MeshInstance*,BakeMesh> bakeMeshes;
+    void BakeSurfaces(const std::shared_ptr<donut::engine::Scene>& scene,const RtrSparseLighting& sources,bool check){
+        using Cache=RtrSurfaceCache;
+        auto& cache=surfaceCache;
+        if(cache.diagnostics!=check)cache.Invalidate();
+        cache.diagnostics=check;
+        cache.Begin(sources.records.size());
+        auto* trace=cache.trace;
+        if(trace)trace->Begin(sequence,cache.phase,unsigned(constants.words.size()),unsigned(sources.records.size()));
+        if(cache.phase==1)bakeMeshes.clear();
+        const auto& live=scene->GetSceneGraph()->GetMeshInstances();
+        std::vector<Cache::Box> moving;
+        unsigned meshSerial=0;
+        for(const auto& instance:live){
+            const auto& mesh=*instance->GetMesh();auto src=bakeInputs(mesh);
+            ++meshSerial;
+            std::shared_ptr<const void> owner=src.hot?std::shared_ptr<const void>(src.hot):std::shared_ptr<const void>(src.archive);
+            auto& prior=bakeMeshes[instance.get()];std::array<float,12> pose;
+            rtr::upstream::ManagedScene::CopyPublishedCurrentPose(instance,pose.data());
+            const auto row=instanceAttributes.find(instance->GetNode()->GetName());
+            const auto& attrs=row==instanceAttributes.end()?InstanceAttributes{}:row->second;
+            const bool casts=(uint32_t(attrs.rolesVisibility.x)&2u)!=0;
+            const bool opaque=CertifiedShadowCaster(attrs);
+            const auto& b=mesh.objectSpaceBounds;
+            bool terrain=casts&&owner&&attrs.rolesVisibility.w==0&&pose[0]==1&&pose[5]==1&&pose[10]==1&&!pose[1]&&!pose[2]&&!pose[4]&&!pose[6]&&!pose[8]&&!pose[9];
+            for(int a=0;a<3&&terrain;++a)terrain=std::fmod(pose[4*a+3],16.f)==0&&b.m_mins[a]>=-2&&b.m_maxs[a]<=18;
+            const bool changed=!prior.seen||!owner||prior.owner.lock()!=owner||prior.pose!=pose||prior.opaque!=opaque||prior.terrain!=terrain||prior.casts!=casts;
+            if(changed){
+                if(trace)trace->Add({15,meshSerial,unsigned(prior.seen),unsigned(prior.terrain),unsigned(terrain),unsigned(opaque),unsigned(casts),unsigned(!owner),unsigned(prior.owner.lock()!=owner),unsigned(prior.pose!=pose),unsigned(prior.opaque!=opaque),unsigned(prior.casts!=casts),unsigned(prior.terrain!=terrain),TraceBits(pose[3]),TraceBits(pose[7]),TraceBits(pose[11])});
+                if(prior.seen&&prior.terrain)cache.Dirty(prior.bounds);
+                Cache::Box local{{b.m_mins.x,b.m_mins.y,b.m_mins.z},{b.m_maxs.x,b.m_maxs.y,b.m_maxs.z}};
+                auto world=local.World(pose.data());
+                if(!world){cache.Invalidate();cache.Begin(sources.records.size());bakeMeshes.clear();return;}
+                if(check&&cache.phase==9&&(terrain||prior.terrain)&&Cache::Overlap(*world,cache.tiles[0].lamp.Domain()))
+                    std::fprintf(stderr,"RTXPT dirty mesh: name=%s role=%u vertices=%u translation=%.0f,%.0f,%.0f\n",instance->GetNode()->GetName().c_str(),unsigned(attrs.rolesVisibility.x),mesh.totalVertices,pose[3],pose[7],pose[11]);
+                prior={owner,pose,*world,cache.phase,terrain,opaque,casts};if(terrain)cache.Dirty(*world);
+            }
+            prior.traceId=meshSerial;
+            if(trace){
+                const auto& name=instance->GetNode()->GetName();
+                const auto& box=prior.bounds;
+                trace->Add({19,meshSerial,unsigned(terrain),unsigned(casts),unsigned(opaque),TraceBits(box.lo[0]),TraceBits(box.lo[1]),TraceBits(box.lo[2]),TraceBits(box.hi[0]),TraceBits(box.hi[1]),TraceBits(box.hi[2]),unsigned(attrs.rolesVisibility.x),TraceBits(attrs.rolesVisibility.w),TraceBits(attrs.surfaceVisibility.x),TraceBits(attrs.surfaceVisibility.w),unsigned(name.size())});
+                if(terrain&&(!prior.seen||cache.phase==1||prior.seen==cache.phase)){
+                    for(size_t offset=0;offset<name.size();offset+=52){
+                        RtrSurfaceTrace::Row text{20,meshSerial,unsigned(offset)};
+                        std::memcpy(text.data()+3,name.data()+offset,std::min<size_t>(52,name.size()-offset));trace->Add(text);
+                    }
+                }
+                // Store the terrain input once per changed mesh, even when
+                // none of its lights have a page or have reached the bake budget.
+                if(terrain&&(!prior.traceRevision||changed)){
+                    prior.traceRevision=sequence;
+                    const auto input=src.Read();
+                    const bool valid=input&&input->canonicalIndices.count&&input->canonicalIndices.count%3==0;
+                    trace->Add({24,meshSerial,valid?unsigned(input->canonicalIndices.count/3):0u,unsigned(valid),unsigned(opaque)});
+                    if(valid)for(unsigned k=0;k<input->canonicalIndices.count;k+=3){
+                        RtrSurfaceTrace::Row row{25,meshSerial,k/3};
+                        for(unsigned c=0;c<3;++c){uint32_t vertex;
+                            std::memcpy(&vertex,input->canonicalIndices.data+size_t(k+c)*4,4);
+                            for(unsigned a=0;a<3;++a)row[3+c*3+a]=TraceBits(input->positions[size_t(vertex)*3+a]+pose[4*a+3]);
+                        }
+                        trace->Add(row);
+                    }
+                }
+                if(terrain)trace->Add({26,meshSerial,unsigned(prior.traceRevision),unsigned(prior.traceRevision>>32),unsigned(instance->GetInstanceIndex())});
+            }
+            if(casts&&!prior.terrain){
+                const auto startBox=moving.size();
+                bool split=false;
+                if(prior.bounds.SpanCost()>64&&moving.size()<8192&&owner){
+                    auto input=src.Read();
+                    if(input&&input->canonicalIndices.count&&input->canonicalIndices.count%3==0&&input->canonicalIndices.count<=12288){
+                        const auto start=moving.size();split=true;
+                        for(unsigned i=0;i<input->canonicalIndices.count;i+=3){
+                            Cache::Box tri;
+                            for(unsigned c=0;c<3;++c){
+                                uint32_t v;std::memcpy(&v,input->canonicalIndices.data+(i+c)*4,4);
+                                for(int a=0;a<3;++a){float x=input->positions[size_t(v)*3+a];
+                                    tri.lo[a]=c?std::min(tri.lo[a],x):x;tri.hi[a]=c?std::max(tri.hi[a],x):x;}
+                            }
+                            const auto world=tri.World(pose.data());
+                            if(!world){moving.resize(start);split=false;break;}
+                            moving.push_back(*world);
+                        }
+                    }
+                    if(check&&cache.phase==15&&Cache::Overlap(cache.tiles[3].lamp.Domain(),prior.bounds))
+                        std::fprintf(stderr,"RTXPT wide mesh: name=%s vertices=%u split=%u span=%.1f\n",instance->GetNode()->GetName().c_str(),mesh.totalVertices,unsigned(split),prior.bounds.SpanCost());
+                }
+                if(!split)moving.push_back(prior.bounds);
+                if(trace)for(size_t at=startBox;at<moving.size();++at){const auto& b=moving[at];
+                    trace->Add({27,unsigned(at),meshSerial,split?unsigned(at-startBox):~0u,
+                        TraceBits(b.lo[0]),TraceBits(b.lo[1]),TraceBits(b.lo[2]),TraceBits(b.hi[0]),TraceBits(b.hi[1]),TraceBits(b.hi[2])});}
+            }
+            prior.seen=cache.phase;
+        }
+        std::erase_if(bakeMeshes,[&](const auto& pair){
+            if(pair.second.seen==cache.phase)return false;
+            if(trace){const auto& b=pair.second.bounds;trace->Add({21,pair.second.traceId,pair.second.seen,unsigned(pair.second.terrain),TraceBits(b.lo[0]),TraceBits(b.lo[1]),TraceBits(b.lo[2]),TraceBits(b.hi[0]),TraceBits(b.hi[1]),TraceBits(b.hi[2])});}
+            if(pair.second.terrain)cache.Dirty(pair.second.bounds);return true;
+        });
+        if(trace){trace->meshEnd=RtrSurfaceTrace::Now();cache.traceMoving=unsigned(moving.size());}
+        const Cache::Point camera{constants.words[32],constants.words[33],constants.words[34]};
+        const auto atlasRegion=Cache::AtlasRegion(camera);
+        std::vector<std::pair<float,uint32_t>> order;
+        for(uint32_t slot=0;slot<sources.records.size();++slot){
+            const auto& s=sources.records[slot];const unsigned flags=unsigned(s.identity[3]);
+            if(!Cache::Overlap(atlasRegion,Cache::SourceReach(s)))continue;
+            bool grid=true;
+            for(int i=0;i<3;++i)grid&=s.extent[i]==.5f&&std::abs(s.position[i])<1024&&s.position[i]-std::floor(s.position[i])==.5f;
+            const auto mode=(flags>>2)&3;
+            const unsigned reason=(flags&3)!=2?1:s.position[3]!=1?2:s.identity[0]!=1?3:
+                s.direction[3]>15||s.direction[3]<=1?4:!grid?5:mode!=1&&mode!=2?6:0;
+            if(trace)trace->Add({30,slot,reason,flags,TraceBits(s.position[3]),TraceBits(s.identity[0]),TraceBits(s.direction[3])});
+            if(reason)continue;
+            float d=0;
+            for(int i=0;i<3;++i){float x=s.position[i]-(atlasRegion.lo[i]+atlasRegion.hi[i])*.5f;d+=x*x;}
+            order.emplace_back(d,slot);
+        }
+        auto count=std::min<size_t>(order.size(),RTR_SURFACE_LIGHTS);
+        std::partial_sort(order.begin(),order.begin()+count,order.end());
+        if(trace)for(unsigned rank=0;rank<order.size();++rank){
+            const auto slot=order[rank].second;const auto id=uint64_t(sources.ids[slot]);
+            if(rank<count)trace->Add({16,slot,rank,TraceBits(order[rank].first),unsigned(id),unsigned(id>>32)});
+            else trace->Add({28,slot,rank,3});
+        }
+        std::array<bool,RTR_SURFACE_LIGHTS> used{};
+        auto& blockers=cache.geometry;
+        for(size_t visit=0;visit<count;++visit){
+            size_t rank=(visit+2*(cache.phase-1))%count;
+            auto slot=order[rank].second;const auto& s=sources.records[slot];Cache::Lamp lamp{};
+            for(int a=0;a<3;++a){lamp.p[a]=s.position[a];lamp.extent[a]=s.extent[a];}
+            lamp.range=s.direction[3];unsigned flags=unsigned(s.identity[3]);
+            if(((flags>>2)&3)==2){
+                lamp.guard=flags&16?s.cone[0]:s.extent[0];
+                lamp.aperture=(flags&16)&&s.cone[1]<=-2?-2-s.cone[1]:s.extent[0];
+                if(lamp.guard<=0||lamp.aperture>lamp.guard){
+                    if(trace)trace->Add({28,slot,unsigned(rank),4,0,0,0,TraceBits(lamp.guard),TraceBits(lamp.aperture)});
+                    continue;
+                }
+            }
+            size_t j=0;
+            for(;j<used.size();++j)if(!used[j]&&cache.tiles[j].baked&&cache.tiles[j].lamp==lamp)break;
+            if(j==used.size()){
+                if(cache.built>=2){if(trace)trace->Add({28,slot,unsigned(rank),1});continue;}
+                for(j=0;j<used.size();++j)if(!used[j]&&!cache.tiles[j].baked)break;
+                if(j==used.size())j=std::find(used.begin(),used.end(),false)-used.begin();
+                if(j==used.size())break;
+                auto domain=lamp.Domain();blockers.clear();bool safe=true;
+                for(auto& [instance,m]:bakeMeshes){
+                    if(!m.terrain||!Cache::Overlap(domain,m.bounds))continue;
+                    const auto& t=m.pose;
+                    auto input=bakeInputs(*instance->GetMesh()).Read();
+                    if(!input||!input->canonicalIndices.count||input->canonicalIndices.count%3){blockers.push_back({m.bounds,-1,false,m.traceId});continue;}
+                    for(unsigned k=0;k<input->canonicalIndices.count;k+=3){
+                        Cache::Box b;Cache::Point pts[6];
+                        for(int corner=0;corner<3;++corner){
+                            uint32_t v;std::memcpy(&v,input->canonicalIndices.data+(k+corner)*4,4);
+                            for(int a=0;a<3;++a){float p=pts[corner][a]=input->positions[size_t(v)*3+a]+t[4*a+3];
+                                b.lo[a]=corner?std::min(b.lo[a],p):p;b.hi[a]=corner?std::max(b.hi[a],p):p;}
+                        }
+                        if(!Cache::Overlap(domain,b))continue;
+                        int axis=-1;
+                        if(k+6<=input->canonicalIndices.count&&k%6==0){
+                            for(int c=3;c<6;++c){uint32_t v;std::memcpy(&v,input->canonicalIndices.data+(k+c)*4,4);
+                                for(int a=0;a<3;++a)pts[c][a]=input->positions[size_t(v)*3+a]+t[4*a+3];}
+                            axis=Cache::UnitFace(b,pts);if(axis>=0)k+=3;
+                        }
+                        if(!Cache::EmitterBody(lamp,b)){
+                            const auto triangle=unsigned(k/3)-(axis>=0?1u:0u);
+                            blockers.push_back({b,axis,axis>=0&&m.opaque,m.traceId,triangle});
+                            if(axis<0)std::copy_n(pts,3,blockers.back().vertices.begin());
+                            if(trace)for(unsigned part=0;part<(axis>=0?2u:1u);++part){
+                                const auto* v=pts+part*3;
+                                trace->Add({22,unsigned(j+1),m.traceId,triangle,part,TraceBits(v[0][0]),TraceBits(v[0][1]),TraceBits(v[0][2]),TraceBits(v[1][0]),TraceBits(v[1][1]),TraceBits(v[1][2]),TraceBits(v[2][0]),TraceBits(v[2][1]),TraceBits(v[2][2]),unsigned(m.opaque)});
+                            }
+                        }
+                        if(blockers.size()>65536){safe=false;break;}
+                    }
+                    if(!safe)break;
+                }
+                if(trace){cache.tracePage=unsigned(j+1);cache.traceSlot=slot;trace->Add({17,slot,unsigned(j+1),unsigned(blockers.size()),unsigned(safe),unsigned(cache.tiles[j].baked)});}
+                if(!safe)blockers.clear();
+                cache.Bake(cache.tiles[j],lamp);++cache.built;
+                if(check&&(rank<12||cache.phase<12))std::fprintf(stderr,"RTXPT surface page: seq=%llu slot=%u blockers=%zu bright=%u dark=%u moving=%zu\n",
+                    (unsigned long long)sequence,slot,blockers.size(),cache.tiles[j].bright,cache.tiles[j].dark,moving.size());
+            }else ++cache.reused;
+            used[j]=true;auto& tile=cache.tiles[j];
+            if(trace)trace->Add({28,slot,unsigned(rank),tile.faces.empty()?2u:0u,unsigned(j+1),tile.generation,unsigned(tile.faces.size())});
+            if(tile.faces.empty())continue;
+            cache.index[slot]=uint32_t(j+1);++cache.valid;
+        }
+        if(trace){
+            trace->pageEnd=RtrSurfaceTrace::Now();
+            for(unsigned slot=0;slot<sources.records.size();++slot){
+                const auto& src=sources.records[slot];
+                if(!Cache::Overlap(atlasRegion,Cache::SourceReach(src)))continue;
+                const auto id=uint64_t(sources.ids[slot]);const auto page=cache.index[slot];
+                trace->Add({23,slot,unsigned(id),unsigned(id>>32),page,page?cache.tiles[page-1].generation:0u,TraceBits(src.identity[0]),TraceBits(src.position[3]),TraceBits(src.cone[0]),TraceBits(src.cone[1]),TraceBits(src.cone[2]),TraceBits(src.cone[3]),unsigned(src.identity[3])});
+            }
+        }
+        const auto* disabledBounds=std::getenv("RTR_RTXPT_DISABLE_SPARSE_NODE_BOUNDS");
+        const bool ordered=!disabledBounds||std::string_view(disabledBounds)!="1";
+        cache.ComposeChecked(sources.records,camera,moving,
+            [&](const Cache::Sample& sample){return ordered?cache.EdgeOrder(sources,sample):0u;});
+        if(check){
+            const auto& r=cache.rejected;
+            std::fprintf(stderr,"RTXPT surface dominance: sequence=%llu orderBlocked=%u dominant=%u\n",
+                (unsigned long long)sequence,cache.orderBlocked,cache.dominant);
+            std::fprintf(stderr,"RTXPT merged faces: sequence=%llu cells=%zu active=%u upload=%u generation=%u base=%.0f,%.0f,%.0f eligible=%zu selected=%zu nearby=%zu unsupportedSlotPlusOne=%u movingBoxes=%zu attempted=%u boundary=%u powerless=%u noPage=%u contact=%u unknown=%u noSupport=%u ambiguous=%u slotLimit=%u rival=%u dynamicBlocked=%u movingBlocked=%u\n",
+                (unsigned long long)sequence,cache.samples.size(),cache.active,unsigned(cache.upload),cache.generation,cache.base[0],cache.base[1],cache.base[2],order.size(),count,cache.nearby.size(),cache.unsupported,moving.size(),cache.attempted,r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9],cache.dynamicBlocked,cache.movingBlocked);
+        }
+    }
     int64_t timeNanos=0,deltaNanos=0;
     bool workStatisticsEnabled=false;
     size_t specialRoleCount=0;
@@ -92,7 +328,7 @@ public:
     nvrhi::TextureHandle direct,indirect,geometry,identity,directionalSpecular,dummyColor,dummyIdentity;
     nvrhi::TextureHandle sunPenumbra,sunEvidence;
     nvrhi::BindingLayoutHandle penumbraLayout;
-    nvrhi::ComputePipelineHandle penumbraPipeline,apertureContourPipeline;
+    nvrhi::ComputePipelineHandle penumbraPipeline,singleGroupPenumbraPipeline,apertureContourPipeline;
     nvrhi::TextureHandle dielectricRadiance;
     nvrhi::TextureHandle dielectricRefinement,dielectricDetailMask;
     nvrhi::BufferHandle dielectricRefinementJobs,dielectricRefinementDispatch;
@@ -105,6 +341,26 @@ public:
     nvrhi::BindingLayoutHandle dielectricClassifyLayout,dielectricRefineLayout;
     nvrhi::ComputePipelineHandle dielectricClassifyPipeline,dielectricQuotaPipeline,dielectricAllocationPipeline;
     RtrDielectricProbe dielectricProbe;
+    RtrInternalGpuTiming internalTiming;
+    RtrCachedBindings timedLightingBindings,timedEdgeBindings;
+    static bool GrassQueueRequested(){const char* value=std::getenv("RTR_RTXPT_GRASS_QUEUE");return value&&std::string_view(value)=="1";}
+    nvrhi::BindingLayoutHandle grassClassifyLayout,grassArgsLayout,grassShadeLayout;
+    nvrhi::ComputePipelineHandle grassClassify,grassArgsPipeline,grassShade,timedGrassShade;
+    nvrhi::BufferHandle grassOwners,grassCount,grassDispatch;
+    uint64_t grassOwnerCapacity=0;
+    RtrCachedBindings grassClassifyBindings,grassArgsBindings,grassShadeBindings,timedGrassShadeBindings;
+    nvrhi::BindingLayoutHandle timedGrassShadeLayout;
+    static bool LightingQueueRequested(){const char* value=std::getenv("RTR_RTXPT_LIGHTING_QUEUE");return value&&std::string_view(value)=="1";}
+    static constexpr uint32_t LightingBins=4,LightingReceiverStride=144; // RtrReceiver with RTR_DIRECT_ONLY
+    struct LightingQueuePass {
+        nvrhi::BindingLayoutHandle layout;
+        nvrhi::ComputePipelineHandle pipeline;
+        RtrCachedBindings bindings;
+    };
+    std::array<LightingQueuePass,2> lightClassify,lightShade;
+    LightingQueuePass lightArgs;
+    nvrhi::BufferHandle lightReceivers,lightPixels,lightCounts,lightDispatch;
+    uint64_t lightQueueCapacity=0;
     RtrDirectionalFlux directionalFlux;
     rtr::optical::DirectionalMediumBounds directionalMedia;
     rtr::optical::DirectionalMediumBounds contourCasters;
@@ -690,8 +946,10 @@ public:
             {"RTR_WORK_STATISTICS", instrumented ? "1" : "0"}, {"RTR_MAX_COMPOSITION", "2"}};
         nvrhi::ComputePipelineDesc desc;
         desc.bindingLayouts = {layout, bindless};
-        desc.CS = factory.CreateShader(direct ? "app/ProcessingPasses/RtrNativeDirectLighting.hlsl"
-            : "app/ProcessingPasses/RtrNativeLighting.hlsl", "main", &macros, nvrhi::ShaderType::Compute);
+        desc.CS = factory.CreateShader(direct && (variant == 1 || variant == 3)
+            ? "app/ProcessingPasses/RtrSingleGroupLighting.hlsl"
+            : direct ? "app/ProcessingPasses/RtrNativeDirectLighting.hlsl" : "app/ProcessingPasses/RtrNativeLighting.hlsl",
+            "main", &macros, nvrhi::ShaderType::Compute);
         pipeline = CreateLightingPipeline(device, desc, direct ? "direct-channel-maximum" : "channel-maximum",
             instrumented * 8 + variant);
         if (!pipeline) throw std::runtime_error("Channel-maximum lighting pipeline unavailable");
@@ -745,9 +1003,105 @@ public:
         return target;
     }
 
+    void PrepareLightingQueue(nvrhi::IDevice* device,donut::engine::ShaderFactory& factory,
+            nvrhi::IBindingLayout* bindless,bool timed){
+        using Item=nvrhi::BindingLayoutItem;
+        auto prepare=[&](LightingQueuePass& pass,nvrhi::BindingLayoutDesc desc,const char* shader,
+                const char* name,bool withBindless,bool diagnostic){
+            if(pass.pipeline)return;
+            nvrhi::ShaderDesc compute;compute.setShaderType(nvrhi::ShaderType::Compute);
+            if(diagnostic){
+                desc.bindings.push_back(Item::TypedBuffer_UAV(RtrInternalGpuTiming::ExtensionSlot));
+                compute.setHlslExtensionsUAV(RtrInternalGpuTiming::ExtensionSlot);
+            }
+            pass.layout=device->createBindingLayout(desc);
+            nvrhi::ComputePipelineDesc pso;pso.bindingLayouts={pass.layout};
+            if(withBindless)pso.bindingLayouts.push_back(bindless);
+            pso.CS=factory.CreateShader(shader,"main",nullptr,compute);
+            if(!pass.layout||!pso.CS)throw std::runtime_error("Lighting queue shader or layout unavailable");
+            pass.pipeline=CreateLightingPipeline(device,pso,name);
+            if(!pass.pipeline)throw std::runtime_error("Lighting queue pipeline unavailable");
+        };
+        auto classify=*layout->getDesc(),shade=classify;
+        classify.bindings.push_back(Item::StructuredBuffer_UAV(21));
+        classify.bindings.push_back(Item::RawBuffer_UAV(22));
+        classify.bindings.push_back(Item::StructuredBuffer_UAV(23));
+        shade.bindings.push_back(Item::StructuredBuffer_SRV(21));
+        shade.bindings.push_back(Item::RawBuffer_SRV(22));
+        shade.bindings.push_back(Item::StructuredBuffer_SRV(23));
+        shade.bindings.push_back(Item::PushConstants(1,4));
+        nvrhi::BindingLayoutDesc args;args.visibility=nvrhi::ShaderType::Compute;
+        args.bindings={Item::RawBuffer_SRV(22),Item::RawBuffer_UAV(23)};
+        prepare(lightClassify[0],classify,"app/ProcessingPasses/RtrLightingQueueClassify.hlsl","lighting-queue-classify",true,false);
+        prepare(lightArgs,args,"app/ProcessingPasses/RtrLightingQueueArgs.hlsl","lighting-queue-args",false,false);
+        prepare(lightShade[0],shade,"app/ProcessingPasses/RtrLightingQueueShade.hlsl","lighting-queue-shade",true,false);
+        if(timed){
+            prepare(lightClassify[1],classify,"app/ProcessingPasses/RtrTimedLightingQueueClassify.hlsl","timed-lighting-queue-classify",true,true);
+            prepare(lightShade[1],shade,"app/ProcessingPasses/RtrTimedLightingQueueShade.hlsl","timed-lighting-queue-shade",true,true);
+        }
+        if(!lightCounts){
+            lightCounts=device->createBuffer(nvrhi::BufferDesc().setByteSize(LightingBins*sizeof(uint32_t)).setCanHaveRawViews(true)
+                .setCanHaveUAVs(true).setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true));
+            nvrhi::BufferDesc indirect;indirect.byteSize=LightingBins*sizeof(nvrhi::DispatchIndirectArguments);indirect.isDrawIndirectArgs=true;
+            indirect.canHaveRawViews=indirect.canHaveUAVs=true;indirect.initialState=nvrhi::ResourceStates::IndirectArgument;indirect.keepInitialState=true;
+            lightDispatch=device->createBuffer(indirect);
+            if(!lightCounts||!lightDispatch)throw std::runtime_error("Lighting queue resources unavailable");
+        }
+        const uint64_t pixels=uint64_t(width)*height;
+        if(pixels>lightQueueCapacity){
+            auto make=[&](uint32_t stride,uint64_t count){
+                return device->createBuffer(nvrhi::BufferDesc().setByteSize(stride*count).setStructStride(stride)
+                    .setCanHaveUAVs(true).setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true));
+            };
+            auto receivers=make(LightingReceiverStride,pixels),indices=make(sizeof(uint32_t),pixels*LightingBins);
+            if(!receivers||!indices)throw std::runtime_error("Lighting queue pixel allocation failed");
+            if(lightReceivers)Retire(device,{lightReceivers,lightPixels});
+            lightReceivers=std::move(receivers);lightPixels=std::move(indices);lightQueueCapacity=pixels;
+        }
+    }
+
+    void RecordLightingQueue(nvrhi::IDevice* device,nvrhi::ICommandList* command,nvrhi::IBindingSet* bindless,
+            const nvrhi::BindingSetDesc& bindings,bool timed,int parent){
+        using Item=nvrhi::BindingSetItem;
+        // RtrReceiverLattice.hlsli classifies one 22x22 tile per group.
+        constexpr uint32_t latticeTile=22;
+        auto classifyScope=RtrGpuProfile::Begin(command,"NativeLightingQueueClassify",parent);
+        command->clearBufferUInt(lightCounts,0);
+        auto classify=bindings;
+        classify.bindings.push_back(Item::StructuredBuffer_UAV(21,lightReceivers));
+        classify.bindings.push_back(Item::RawBuffer_UAV(22,lightCounts));
+        classify.bindings.push_back(Item::StructuredBuffer_UAV(23,lightPixels));
+        auto& c=lightClassify[timed];
+        nvrhi::ComputeState stage;stage.pipeline=c.pipeline;
+        stage.bindings={c.bindings.Get(device,timed?internalTiming.Bindings(classify):classify,c.layout),bindless};
+        command->setComputeState(stage);command->dispatch((width+latticeTile-1)/latticeTile,(height+latticeTile-1)/latticeTile);
+        RtrGpuProfile::End(command,classifyScope);
+        auto argsScope=RtrGpuProfile::Begin(command,"NativeLightingQueueArgs",parent);
+        nvrhi::BindingSetDesc args;args.bindings={Item::RawBuffer_SRV(22,lightCounts),Item::RawBuffer_UAV(23,lightDispatch)};
+        stage.pipeline=lightArgs.pipeline;stage.bindings={lightArgs.bindings.Get(device,args,lightArgs.layout)};
+        command->setComputeState(stage);command->dispatch(1);
+        RtrGpuProfile::End(command,argsScope);
+        auto shadeScope=RtrGpuProfile::Begin(command,"NativeLightingQueueShade",parent);
+        auto shade=bindings;
+        shade.bindings.push_back(Item::StructuredBuffer_SRV(21,lightReceivers));
+        shade.bindings.push_back(Item::RawBuffer_SRV(22,lightCounts));
+        shade.bindings.push_back(Item::StructuredBuffer_SRV(23,lightPixels));
+        shade.bindings.push_back(Item::PushConstants(1,4));
+        auto& s=lightShade[timed];stage.pipeline=s.pipeline;stage.indirectParams=lightDispatch;
+        stage.bindings={s.bindings.Get(device,timed?internalTiming.Bindings(shade):shade,s.layout),bindless};
+        command->setComputeState(stage);
+        for(uint32_t bin=0;bin<LightingBins;++bin){
+            command->setPushConstants(&bin,sizeof(bin));
+            command->dispatchIndirect(bin*sizeof(nvrhi::DispatchIndirectArguments));
+        }
+        RtrGpuProfile::End(command,shadeScope);
+    }
+
     void Prepare(nvrhi::IDevice* device,donut::engine::ShaderFactory& factory,nvrhi::IBindingLayout* bindlessLayout,
             const RtrSparseLighting* sources,uint32_t analyticCount,bool authoritativeVisibility,bool hasGeometry){
         dielectricProbe.Poll();
+        internalTiming.Poll();
+        if(localReplaySamples)replayCheck.Poll(device);
         // Retirement must advance on stable and empty frames too. Polling only
         // from Retire keeps the final replaced buffers alive indefinitely once
         // growth stops; the same two-queue completion checks remain mandatory.
@@ -938,9 +1292,80 @@ public:
             penumbraPipeline=CreateLightingPipeline(device,pso,"sun-penumbra",0);
             if(!penumbraPipeline)throw std::runtime_error("Could not prepare directional shadow penumbra");
         }
+        if(sunPenumbra&&sources&&sources->SingleGroup()&&sources->ChannelExecutor()&&!singleGroupPenumbraPipeline){
+            nvrhi::ComputePipelineDesc pso;
+            pso.bindingLayouts={penumbraLayout,bindlessLayout};
+            pso.CS=factory.CreateShader("app/ProcessingPasses/RtrSingleGroupPenumbra.hlsl","main",nullptr,nvrhi::ShaderType::Compute);
+            if(!pso.CS)throw std::runtime_error("Missing single-group penumbra shader");
+            singleGroupPenumbraPipeline=CreateLightingPipeline(device,pso,"sun-penumbra-single-group",0);
+            if(!singleGroupPenumbraPipeline)throw std::runtime_error("Could not prepare single-group penumbra");
+        }
+        if(GrassQueueRequested()&&sunPenumbra&&singleGroupPenumbraPipeline){
+            if(!grassClassify){
+                auto classify=*penumbraLayout->getDesc(),shade=classify;
+                classify.bindings.push_back(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(21));
+                classify.bindings.push_back(nvrhi::BindingLayoutItem::RawBuffer_UAV(22));
+                shade.bindings.push_back(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(21));
+                shade.bindings.push_back(nvrhi::BindingLayoutItem::RawBuffer_SRV(22));
+                nvrhi::BindingLayoutDesc args;args.visibility=nvrhi::ShaderType::Compute;
+                args.bindings={nvrhi::BindingLayoutItem::RawBuffer_SRV(22),nvrhi::BindingLayoutItem::RawBuffer_UAV(23)};
+                grassClassifyLayout=device->createBindingLayout(classify);
+                grassShadeLayout=device->createBindingLayout(shade);
+                grassArgsLayout=device->createBindingLayout(args);
+                if(!grassClassifyLayout||!grassShadeLayout||!grassArgsLayout)throw std::runtime_error("Grass queue layout unavailable");
+                auto prepare=[&](nvrhi::IBindingLayout* layout,const char* file,const char* name,bool bindless){
+                    nvrhi::ComputePipelineDesc pso;pso.bindingLayouts={layout};if(bindless)pso.bindingLayouts.push_back(bindlessLayout);
+                    pso.CS=factory.CreateShader(file,"main",nullptr,nvrhi::ShaderType::Compute);
+                    auto result=CreateLightingPipeline(device,pso,name);
+                    if(!result)throw std::runtime_error("Grass queue pipeline unavailable");return result;
+                };
+                grassClassify=prepare(grassClassifyLayout,"app/ProcessingPasses/RtrGrassQueueClassify.hlsl","grass-queue-classify",true);
+                grassArgsPipeline=prepare(grassArgsLayout,"app/ProcessingPasses/RtrGrassQueueArgs.hlsl","grass-queue-args",false);
+                grassShade=prepare(grassShadeLayout,"app/ProcessingPasses/RtrGrassQueueShade.hlsl","grass-queue-shade",true);
+                grassCount=device->createBuffer(nvrhi::BufferDesc().setByteSize(4).setCanHaveRawViews(true).setCanHaveUAVs(true)
+                    .setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true));
+                nvrhi::BufferDesc indirect;indirect.byteSize=sizeof(nvrhi::DispatchIndirectArguments);indirect.isDrawIndirectArgs=true;
+                indirect.canHaveRawViews=indirect.canHaveUAVs=true;indirect.initialState=nvrhi::ResourceStates::IndirectArgument;indirect.keepInitialState=true;
+                grassDispatch=device->createBuffer(indirect);
+                if(!grassCount||!grassDispatch)throw std::runtime_error("Grass queue resources unavailable");
+            }
+            const uint64_t owners=uint64_t(width)*height;
+            if(owners>grassOwnerCapacity){
+                auto next=device->createBuffer(nvrhi::BufferDesc().setByteSize(owners*sizeof(uint32_t)).setStructStride(sizeof(uint32_t))
+                    .setCanHaveUAVs(true).setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true));
+                if(!next)throw std::runtime_error("Grass queue owner allocation failed");
+                if(grassOwners)Retire(device,{grassOwners});grassOwners=std::move(next);grassOwnerCapacity=owners;
+            }
+        }
+        if(RtrInternalGpuTiming::Requested()&&singleGroupPenumbraPipeline&&!internalTiming.edge){
+            internalTiming.Init(device);
+            auto prepareTimed=[&](nvrhi::IBindingLayout* base,nvrhi::BindingLayoutHandle& target,
+                    const char* file,const char* name){
+                auto desc=*base->getDesc();
+                desc.bindings.push_back(nvrhi::BindingLayoutItem::TypedBuffer_UAV(RtrInternalGpuTiming::ExtensionSlot));
+                target=device->createBindingLayout(desc);
+                if(!target)throw std::runtime_error("Internal timing layout unavailable");
+                nvrhi::ComputePipelineDesc pso;
+                pso.bindingLayouts={target,bindlessLayout};
+                pso.CS=factory.CreateShader(file,"main",nullptr,nvrhi::ShaderDesc()
+                    .setShaderType(nvrhi::ShaderType::Compute).setHlslExtensionsUAV(RtrInternalGpuTiming::ExtensionSlot));
+                auto pipeline=CreateLightingPipeline(device,pso,name);
+                if(!pipeline)throw std::runtime_error("Internal timing PSO unavailable");
+                return pipeline;
+            };
+            internalTiming.edge=prepareTimed(penumbraLayout,internalTiming.edgeLayout,
+                "app/ProcessingPasses/RtrTimedSingleGroupPenumbra.hlsl","timed-single-group-penumbra");
+            if(grassShade)timedGrassShade=prepareTimed(grassShadeLayout,timedGrassShadeLayout,
+                "app/ProcessingPasses/RtrTimedGrassQueueShade.hlsl","timed-grass-queue-shade");
+            internalTiming.lighting=prepareTimed(layout,internalTiming.lightingLayout,
+                "app/ProcessingPasses/RtrTimedSingleGroupLighting.hlsl","timed-single-group-lighting");
+        }
         PrepareCompact(device,factory);
         useApertureField=hasGeometry&&(mask&1u)&&(mask&ContourMask)&&sources&&sources->VisibleMax()
             &&!workStatisticsEnabled;
+        if(LightingQueueRequested()&&sunPenumbra&&!useApertureField&&!workStatisticsEnabled&&!reconstruction.requested
+            &&(mask&1u)&&sources&&sources->SingleGroup()&&sources->ChannelExecutor())
+            PrepareLightingQueue(device,factory,bindlessLayout,internalTiming.lighting!=nullptr);
         if(apertureField.image&&(extentChanged||!useApertureField)){Retire(device,{}, {apertureField.image,apertureField.alternate,apertureField.receiverLighting});apertureField.image=nullptr;apertureField.alternate=nullptr;apertureField.receiverLighting=nullptr;}
         if(useApertureField){
             apertureField.Prepare(device,factory,layout,bindlessLayout,width,height);
@@ -1007,7 +1432,7 @@ public:
                 std::vector<donut::engine::ShaderMacro> macros{{"RTR_LIGHT_GROUP_CAPACITY",std::to_string(instrumentedCapacity)},
                     {"RTR_ANALYTIC_LIGHTS",analytic?"1":"0"},{"RTR_WORK_STATISTICS","1"},{"RTR_MAX_COMPOSITION","0"}};
                 nvrhi::ComputePipelineDesc pso;pso.bindingLayouts={layout,bindlessLayout};
-                pso.CS=factory.CreateShader("app/ProcessingPasses/RtrNativeLighting.hlsl","main",&macros,nvrhi::ShaderType::Compute);
+                pso.CS=factory.CreateShader(instrumentedCapacity==1?"app/ProcessingPasses/RtrSingleGroupLighting.hlsl":"app/ProcessingPasses/RtrNativeLighting.hlsl","main",&macros,nvrhi::ShaderType::Compute);
                 target=CreateLightingPipeline(device,pso,"counted-sum",instrumentedCapacity*2+analytic);if(!target)throw std::runtime_error("Diagnostic lighting pipeline unavailable");
             }
         }
@@ -1020,7 +1445,7 @@ public:
             std::vector<donut::engine::ShaderMacro> macros{{"RTR_LIGHT_GROUP_CAPACITY",i>=6?"2":i>=4?"4":(i&1)?"1":"32"},
                 {"RTR_ANALYTIC_LIGHTS",(i>=4?(i&1)!=0:(i&2)!=0)?"0":"1"},{"RTR_WORK_STATISTICS","0"},{"RTR_MAX_COMPOSITION","0"}};
             nvrhi::ComputePipelineDesc pso;pso.bindingLayouts={layout,bindlessLayout};
-            pso.CS=factory.CreateShader(directOnly?directShader:"app/ProcessingPasses/RtrNativeLighting.hlsl","main",&macros,nvrhi::ShaderType::Compute);
+            pso.CS=factory.CreateShader(directOnly?directShader:(instrumentedCapacity==1?"app/ProcessingPasses/RtrSingleGroupLighting.hlsl":"app/ProcessingPasses/RtrNativeLighting.hlsl"),"main",&macros,nvrhi::ShaderType::Compute);
             productionPipelines[i]=CreateLightingPipeline(device,pso,directOnly?"direct-sum":"sum",i);
             if(!productionPipelines[i])throw std::runtime_error("Production lighting pipeline unavailable");
         }
@@ -1626,7 +2051,12 @@ public:
             (constants.opticalViewport[0]+2)/3==width&&(constants.opticalViewport[1]+2)/3==height&&
             (constants.words[47]>0||constants.words[55]>0)&&scene->GetSceneGraph()->GetSkinnedMeshInstances().empty());
         else contourSynchronized=false;
-        const bool retain=retainSignalsAllowed&&!workStatisticsEnabled
+        const char* diagnosticReplay=std::getenv("RTR_RTXPT_DIAGNOSTIC_LOCAL_REPLAY");
+        const std::string_view replayMode=diagnosticReplay?diagnosticReplay:"";
+        const char* cacheEnv=std::getenv("RTR_RTXPT_SURFACE_CACHE");
+        const bool checkSurface=replayMode=="surface-validate";
+        const bool useSurface=checkSurface||(replayMode.empty()&&cacheEnv&&std::string_view(cacheEnv)=="1");
+        const bool retain=retainSignalsAllowed&&!workStatisticsEnabled&&!useSurface&&replayMode.empty()
             &&(!disableReuse||std::string(disableReuse)!="1");
         const bool probeFrame=dielectricRadiance&&dielectricProbe.Select(sequence,sceneRevision,width,height,constants.words.data(),timeNanos);
         const bool runFiniteFlux=indirect&&mediumTraversalCount&&directionalFlux.Prepared()&&!directionalFlux.triangles.Empty();
@@ -1664,6 +2094,124 @@ public:
             EncodeOutputs(device,command);++executedFrames;return;
         }
         retainedSignals=false;
+        const bool singlePass=useSurface&&!checkSurface;
+        const bool replayStatic=replayMode=="static"||replayMode=="static-validate";
+        const bool replayReference=replayMode=="reference-validate";
+        const bool replayValidate=checkSurface||replayReference||replayMode=="validate"||replayMode=="static-validate";
+        const bool replayRequested=useSurface||replayValidate||replayStatic||replayMode=="1";
+        uint32_t replayGate=0;
+        if(replayRequested){
+            replayGate=(!runMain?1u:0u)|(selectedSparseDirect?2u:0u)|(useApertureField?4u:0u)
+                |(workStatisticsEnabled?8u:0u)|(reconstruction.requested?16u:0u)
+                |(lightReceivers?32u:0u)|(!sunPenumbra?64u:0u)|(!sources.SingleGroup()?128u:0u)
+                |(!sources.ChannelExecutor()?256u:0u)|(!UseDirectPipeline(sources.VisibleMax())?512u:0u)
+                |(lightCount>1?2048u:0u)|(replayStatic&&sources.dynamicCount>64?4096u:0u)
+                |(!(mask&1u)||!direct?8192u:0u)|(useSurface&&(!bakeInputs||sources.records.size()>RtrSparseLighting::Maximum)?32768u:0u)
+                |(useSurface&&(!managed||!scene->GetSceneGraph()->GetSkinnedMeshInstances().empty())?16384u:0u);
+            if(replayGate!=localReplayLastGate){
+                std::fprintf(stderr,"RTXPT diagnostic local replay: gate=0x%x dynamic=%zu analytic=%u\n",
+                    replayGate,size_t(sources.dynamicCount),unsigned(lightCount));
+                localReplayLastGate=replayGate;
+            }
+        }
+        const bool localReplayEnabled=replayRequested&&replayGate==0;
+        if(checkSurface&&replayGate)std::fprintf(stderr,"RTXPT surface bypass: sequence=%llu gate=%u lights=%zu\n",
+            (unsigned long long)sequence,replayGate,sources.records.size());
+        nvrhi::IBuffer* replayWork=nullptr;
+        uint32_t chainOffset=0;
+        if(checkSurface)replayCheck.trace.Open();
+        const bool chain=checkSurface&&replayCheck.trace.file;
+        surfaceCache.trace=chain?&replayCheck.trace:nullptr;
+        if(localReplayEnabled){
+            const uint64_t sampleBytes=singlePass?0:uint64_t(width)*height*(replayValidate?RTR_REPLAY_CHECK_SAMPLE:RTR_REPLAY_SAMPLE);
+            const uint64_t payloadEnd=RTR_REPLAY_PREFIX+sampleBytes;
+            const uint64_t normalBytes=payloadEnd+(replayStatic?RTR_DYNAMIC_HEADER_BYTES:0)
+                +(useSurface?RTR_SURFACE_HEADER_BYTES+RtrSurfaceCache::TableBytes:0);
+            const uint64_t bytes=normalBytes+(chain?uint64_t(width)*height*RTR_SURFACE_CHAIN_STRIDE:0);
+            const uint64_t replayBudget=(chain?192ull:128ull)*1024*1024;
+            if(chain){
+                if(!width||!height||bytes>replayBudget)throw std::runtime_error("Surface chain buffer exceeds capture budget");
+                chainOffset=uint32_t(normalBytes);
+            }
+            if(width&&height&&bytes<=replayBudget){
+                if(!localReplaySamples||localReplayBytes!=bytes){
+                    surfaceCache.Invalidate();
+                    nvrhi::BufferDesc desc;desc.byteSize=bytes;desc.canHaveRawViews=desc.canHaveUAVs=true;
+                    desc.debugName=useSurface?"Exact world surface lighting":"Diagnostic local-light replay";
+                    desc.initialState=nvrhi::ResourceStates::UnorderedAccess;desc.keepInitialState=true;
+                    if(localReplaySamples)Retire(device,{localReplaySamples});
+                    localReplaySamples=device->createBuffer(desc);localReplayBytes=bytes;
+                }
+                if(localReplaySamples){
+                    replayWork=localReplaySamples.Get();
+                    bool reset=true;
+                    if(useSurface){
+                        BakeSurfaces(scene,sources,checkSurface);
+                        reset=surfaceCache.phase==1;
+                        if(checkSurface||reset)std::fprintf(stderr,"RTXPT surface input: sequence=%llu phase=%u built=%u reused=%u dirty=%u valid=%u dynamic=%zu static=%zu single=%u\n",
+                            static_cast<unsigned long long>(sequence),surfaceCache.phase,surfaceCache.built,surfaceCache.reused,surfaceCache.cleared,surfaceCache.valid,
+                            size_t(sources.dynamicCount),sources.records.size()-sources.dynamicCount,unsigned(singlePass));
+                    }else surfaceCache.Invalidate();
+                    if(reset)command->clearBufferUInt(localReplaySamples,0);
+                    else if(checkSurface||internalTiming.lighting){
+                        static constexpr std::array<uint32_t,RTR_REPLAY_PREFIX/4> zero{};
+                        command->writeBuffer(localReplaySamples,zero.data(),sizeof(zero));
+                    }
+                    if(useSurface){
+                        const auto* view=constants.words.data()+16;
+                        const bool moved=checkSurface&&!reset&&!std::equal(surfaceView.begin(),surfaceView.end(),view);
+                        std::copy_n(view,surfaceView.size(),surfaceView.begin());
+                        const uint32_t header[]={surfaceCache.active,surfaceCache.phase,surfaceCache.generation,RTR_SURFACE_MAGIC|uint32_t(moved),
+                            std::bit_cast<uint32_t>(surfaceCache.base[0]),std::bit_cast<uint32_t>(surfaceCache.base[1]),std::bit_cast<uint32_t>(surfaceCache.base[2]),0};
+                        const uint64_t surfaceHeader=RTR_SURFACE_HEADER(sampleBytes);
+                         if(checkSurface)std::fprintf(stderr,"RTXPT surface layout: sequence=%llu header=%llu bytes=%llu moved=%u camera=%.7g,%.7g,%.7g forward=%.7g,%.7g,%.7g pageCapacity=%u\n",
+                             (unsigned long long)sequence,(unsigned long long)surfaceHeader,(unsigned long long)bytes,unsigned(moved),view[16],view[17],view[18],view[2],view[6],view[10],RTR_SURFACE_LIGHTS);
+                        command->writeBuffer(localReplaySamples,header,sizeof(header),surfaceHeader);
+                        if(chain){
+                             replayCheck.trace.Add({18,width,height,chainOffset,unsigned(bytes),unsigned(surfaceHeader),header[0],header[1],header[2],header[3],header[4],header[5],header[6],unsigned(surfaceCache.upload&&surfaceCache.active),unsigned(reset),RTR_SURFACE_LIGHTS});
+                            replayCheck.trace.End(surfaceCache.phase,surfaceCache.generation,surfaceCache.active,unsigned(surfaceCache.upload),unsigned(surfaceHeader),unsigned(normalBytes),surfaceCache.traceMoving);
+                        }
+                        if(surfaceCache.upload&&surfaceCache.active){
+                            command->writeBuffer(localReplaySamples,surfaceCache.atlas.data(),surfaceCache.atlas.size()*4,surfaceHeader+RTR_SURFACE_HEADER_BYTES);
+                            command->writeBuffer(localReplaySamples,surfaceCache.coefficients.data(),sizeof(surfaceCache.coefficients),surfaceHeader+RTR_SURFACE_HEADER_BYTES+RTR_SURFACE_ENTRIES*4);
+                        }
+                    }else if(replayStatic){
+                        struct DynamicBounds {
+                            std::array<uint32_t,4> header{};
+                            std::array<std::array<float,4>,128> limits{};
+                        } bounds;
+                        static_assert(sizeof(bounds)==RTR_DYNAMIC_HEADER_BYTES);
+                        for(const auto& light:sources.records){
+                            if(!(uint32_t(light.identity[3])&1u))continue;
+                            if(bounds.header[0]>=64){bounds.header[0]=65;break;}
+                            const uint32_t index=bounds.header[0]++;
+                            for(unsigned a=0;a<3;++a){
+                                // Both support metrics are bounded by this axis interval.
+                                const float pad=light.extent[a]+light.direction[3]*1.00001f+.01f;
+                                bounds.limits[2*index][a]=light.position[a]-pad;
+                                bounds.limits[2*index+1][a]=light.position[a]+pad;
+                            }
+                        }
+                        command->writeBuffer(localReplaySamples,&bounds,sizeof(bounds),payloadEnd);
+                    }
+                    for(unsigned i=singlePass?1u:0u;i<2;++i){
+                        if(!replayConstants[i]){
+                            nvrhi::BufferDesc cb;cb.byteSize=sizeof(Constants);cb.isConstantBuffer=true;
+                            cb.debugName=i?"Local replay parameters":"Local capture parameters";
+                            cb.initialState=nvrhi::ResourceStates::ConstantBuffer;cb.keepInitialState=true;
+                            replayConstants[i]=device->createBuffer(cb);
+                            if(!replayConstants[i])throw std::runtime_error("Cannot allocate replay parameters");
+                        }
+                        Constants params=constants;
+                        const uint32_t flags=words[75]|(i?RTR_REPLAY_READ:RTR_REPLAY_CAPTURE)|
+                            (replayValidate?RTR_REPLAY_CHECK:0u)|(replayStatic?RTR_REPLAY_STATIC:0u)|
+                            (replayReference?RTR_REPLAY_REFERENCE:0u)|(useSurface?RTR_SURFACE_CACHE:0u)|(chain?RTR_SURFACE_CHAIN:0u);
+                        std::memcpy(&params.words[75],&flags,sizeof(flags));
+                        command->writeBuffer(replayConstants[i],&params,sizeof(params));
+                    }
+                }
+            }
+        }
         command->writeBuffer(constantBuffer,&constants,sizeof(constants));
         RtrGpuProfile::End(command,uploadScope);
         cpuPhase.reset();
@@ -1786,7 +2334,16 @@ public:
         cpuPhase.emplace(RtrDiagnostics::LightingMainRecord,1,0,2);
         if(workStatisticsEnabled)command->clearBufferUInt(work,0);
         nvrhi::ComputeState state;state.pipeline=pipeline;state.bindings={binding,scene->GetDescriptorTable()};
-        const char* dispatchName="NativeLightingDispatch";
+        bool timedFrame=false;
+        const char* dispatchName=replayWork?(singlePass?"WorldSurfaceLighting":"DiagnosticLocalReplayCapture"):"NativeLightingDispatch";
+        auto replayBinding=[&](unsigned index)->nvrhi::IBindingSet*{
+            auto desc=bindings;
+            desc.bindings[0]=nvrhi::BindingSetItem::ConstantBuffer(0,replayConstants[index]);
+            for(auto& item:desc.bindings)if(item.slot==4&&item.type==nvrhi::ResourceType::RawBuffer_UAV)
+                item=nvrhi::BindingSetItem::RawBuffer_UAV(4,replayWork);
+            if(timedFrame)desc=internalTiming.Bindings(desc,replayWork);
+            return replayBindings[index+(timedFrame?2:0)].Get(device,desc,timedFrame?internalTiming.lightingLayout:layout);
+        };
         if(selectedSparseDirect){
             auto& h=visibilityHistory;const auto cb=h.Record(constants.words.data(),words[75],sequence);
             command->writeBuffer(h.constants,&cb,sizeof(cb));
@@ -1829,11 +2386,41 @@ public:
                 state.pipeline=directOnly?directChannelPipelines[variant]
                     :(reconstruction.requested?reconstruction.channelMaxPipelines:channelMaxPipelines)[(workStatisticsEnabled?8:0)+variant];
             }
-            if(useApertureField)apertureField.Record(command,state,width,height,constants.words.data(),{0,apertureMaterialRevision,sources.work[1],0,publication,
+            const bool singleDirect=!useApertureField&&sunPenumbra&&sources.SingleGroup()&&sources.ChannelExecutor()
+                &&state.pipeline==directChannelPipelines[1];
+            const bool queued=singleDirect&&(mask&1u)&&lightReceivers&&lightShade[0].pipeline;
+            if(singleDirect&&internalTiming.lighting&&internalTiming.Begin(command,sequence)){
+                timedFrame=true;
+                if(!queued){
+                    state.pipeline=internalTiming.lighting;
+                    if(!replayWork)state.bindings[0]=timedLightingBindings.Get(device,internalTiming.Bindings(bindings),internalTiming.lightingLayout);
+                }
+            }
+            if(replayWork){
+                if(!singleDirect||queued)throw std::logic_error("Replay requires single-group direct lighting");
+                state.bindings[0]=replayBinding(singlePass?1u:0u);
+            }
+            if(queued)RecordLightingQueue(device,command,scene->GetDescriptorTable(),bindings,timedFrame,int(dispatchScope.slot));
+            else if(useApertureField)apertureField.Record(command,state,width,height,constants.words.data(),{0,apertureMaterialRevision,sources.work[1],0,publication,
                 (uint64_t(words[58])<<32)|words[71],uint64_t(words[75]&~16u),inputGeneration});
             else{command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);}}
-        RtrGpuProfile::End(command,dispatchScope);
-        cpuPhase.reset();
+         RtrGpuProfile::End(command,dispatchScope);
+         if(replayWork&&!singlePass){
+             // Compare the same inputs in one command list; never consume a
+             // previous frame's samples or reuse this result on later frames.
+             // The two dispatches access the same raw UAV. Force an explicit
+             // state transition so captured records are visible to the reader.
+             command->setBufferState(localReplaySamples,nvrhi::ResourceStates::CopySource);
+             command->commitBarriers();
+             command->setBufferState(localReplaySamples,nvrhi::ResourceStates::UnorderedAccess);
+             command->commitBarriers();
+             state.bindings[0]=replayBinding(1);
+             const auto replayScope=RtrGpuProfile::Begin(command,"DiagnosticLocalReplayRead",-1);
+             command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
+             RtrGpuProfile::End(command,replayScope);
+              if(replayValidate)replayCheck.Record(device,command,replayWork,sequence,width*height,replayReference,timedFrame,useSurface?surfaceCache.phase:0,chainOffset);
+         }
+         cpuPhase.reset();
         bool finestFluxGuideReady=false;
         if(runDirectionalFlux){
             RtrDiagnostics::Scope cpu(RtrDiagnostics::LightingDirectionalFluxRecord,1,0,2);
@@ -1843,14 +2430,49 @@ public:
         if(sunPenumbra){
             RtrDiagnostics::Scope cpu(RtrDiagnostics::LightingPenumbraRecord,1,0,2);
             const auto scope=RtrGpuProfile::Begin(command,"DirectionalEdgePenumbra",-1);
+            if(grassOwners&&grassShade&&sources.SingleGroup()&&sources.ChannelExecutor()&&!useApertureField&&(!timedFrame||timedGrassShade)){
+                const auto classifyTime=RtrGpuProfile::Begin(command,"DirectionalEdgeQueueClassify",int(scope.slot));
+                command->clearBufferUInt(grassCount,0);
+                auto classify=penumbraBindings;
+                classify.bindings.push_back(nvrhi::BindingSetItem::StructuredBuffer_UAV(21,grassOwners));
+                classify.bindings.push_back(nvrhi::BindingSetItem::RawBuffer_UAV(22,grassCount));
+                nvrhi::ComputeState stage;stage.pipeline=grassClassify;
+                stage.bindings={grassClassifyBindings.Get(device,classify,grassClassifyLayout),scene->GetDescriptorTable()};
+                command->setComputeState(stage);command->dispatch((width+7)/8,(height+7)/8);
+                RtrGpuProfile::End(command,classifyTime);
+                const auto argsTime=RtrGpuProfile::Begin(command,"DirectionalEdgeQueueArgs",int(scope.slot));
+                nvrhi::BindingSetDesc args;args.bindings={nvrhi::BindingSetItem::RawBuffer_SRV(22,grassCount),nvrhi::BindingSetItem::RawBuffer_UAV(23,grassDispatch)};
+                stage.pipeline=grassArgsPipeline;stage.bindings={grassArgsBindings.Get(device,args,grassArgsLayout)};
+                command->setComputeState(stage);command->dispatch(1,1,1);
+                RtrGpuProfile::End(command,argsTime);
+                const auto shadeTime=RtrGpuProfile::Begin(command,"DirectionalEdgeQueueShade",int(scope.slot));
+                auto shade=penumbraBindings;
+                shade.bindings.push_back(nvrhi::BindingSetItem::StructuredBuffer_SRV(21,grassOwners));
+                shade.bindings.push_back(nvrhi::BindingSetItem::RawBuffer_SRV(22,grassCount));
+                stage.pipeline=timedFrame?timedGrassShade:grassShade;
+                 stage.bindings={timedFrame?timedGrassShadeBindings.Get(device,internalTiming.Bindings(shade,replayWork),timedGrassShadeLayout)
+                    :grassShadeBindings.Get(device,shade,grassShadeLayout),scene->GetDescriptorTable()};
+                stage.indirectParams=grassDispatch;
+                command->setComputeState(stage);command->dispatchIndirect(0);
+                RtrGpuProfile::End(command,shadeTime);
+            }else{
             auto edgeBindings=penumbraDispatchBindings.Get(device,penumbraBindings,penumbraLayout);
-            nvrhi::ComputeState edge;edge.pipeline=penumbraPipeline;edge.bindings={edgeBindings,scene->GetDescriptorTable()};
+            nvrhi::ComputeState edge;
+            edge.pipeline=singleGroupPenumbraPipeline&&sources.SingleGroup()&&sources.ChannelExecutor()
+                ?singleGroupPenumbraPipeline:penumbraPipeline;
+            edge.bindings={edgeBindings,scene->GetDescriptorTable()};
+            if(timedFrame){
+                edge.pipeline=internalTiming.edge;
+                 edge.bindings[0]=timedEdgeBindings.Get(device,internalTiming.Bindings(penumbraBindings,replayWork),internalTiming.edgeLayout);
+            }
             if(useApertureField&&apertureField.pending){
                 edge.pipeline=apertureContourPipeline;
                 edge.bindings.push_back(apertureField.contourBindings[apertureField.read].value);
             }
             command->setComputeState(edge);command->dispatch((width+7)/8,(height+7)/8);
+            }
             RtrGpuProfile::End(command,scope);
+             if(timedFrame)internalTiming.End(command,replayWork);
         }
         if(dielectricBinding)dispatchDielectric();
         if(seeded)sourceHistoryRead=1-sourceHistoryRead;

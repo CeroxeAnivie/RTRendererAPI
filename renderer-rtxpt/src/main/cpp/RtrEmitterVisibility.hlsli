@@ -19,6 +19,9 @@ float3 RtrEmitterTap(RayDesc base,RtrSource source,uint mode,float3 offset){
     }
     if(end<=base.TMin)return 1;
     base.TMax=asfloat(asuint(end)-min(asuint(end)-asuint(base.TMin),8u));
+#ifdef RTR_SHADOW_RECTANGLE
+    if(RtrWallBlocks(base))return 0;
+#endif
     uint partial;return RtrShadowRaySample(base,distance,false,partial,true);
 }
 
@@ -89,6 +92,51 @@ float3 RtrEmitterVisibility(RayDesc ray,RtrSource source,uint mode,float3 center
         float total=WaveActiveSum(area);float3 sum=WaveActiveSum(area*coverage);return total>0?sum/total:center;
     }
 #endif
+#ifdef RTR_ADAPTIVE_VISIBILITY
+    // Project the apparent outline, not the physical endpoint guard. Relative
+    // triangle areas around the three opposite corner pairs sum to one.
+    const float radius=.999*.70;
+    float3 faces=abs(d*e.yzx*e.zxy);
+    float totalArea=dot(faces,1.);
+    if(mode==1&&totalArea<=1e-12)return center;
+    float3 weight=mode==1?(totalArea+faces.xzy)/(8*totalArea):1./6.;
+    float3 mean=0;uint changed=0;bool binary=RtrBinaryVisibility(center);
+    float3 chord=0;float lo=0,hi=1;
+    // Each lane runs the same traversal for outline and crossing samples.
+    // A contiguous arc has one separating chord. Its central spoke locates
+    // the edge; a disk segment then integrates the fractional lit area.
+    [loop]for(uint j=0;j<10;j++){
+        if(j==6){
+            if(!binary)return (center+2*mean)/3.;
+            if(!changed)return center;
+            uint starts=changed&~(((changed<<1)|(changed>>5))&63u);
+            uint count=countbits(changed);
+            if(count>3||countbits(starts)!=1)return (center+2*mean)/3.;
+            uint first=firstbitlow(starts),middle=(first+count/2)%6;
+            float sn,cs;sincos(middle*1.0471975512,sn,cs);
+            chord=mode==1?e*corners[middle]:aperture*(u*cs+v*sn);
+            if(count==2){
+                sincos(first*1.0471975512,sn,cs);
+                chord=.5*(chord+(mode==1?e*corners[first]:aperture*(u*cs+v*sn)));
+            }
+        }
+        float t=(lo+hi)*.5;
+        float3 offset=chord*t;
+        if(j<6){float sn,cs;sincos(j*1.0471975512,sn,cs);
+            offset=mode==1?e*corners[j]:aperture*(u*cs+v*sn);}
+        float3 value=RtrEmitterTap(ray,source,mode,radius*offset);
+        if(j<6){
+            mean+=value*weight[j%3];binary=binary&&RtrBinaryVisibility(value);
+            if(any(value!=center))changed|=1u<<j;
+        }else{
+            if(!RtrBinaryVisibility(value))return (center+2*mean)/3.;
+            if(value.x==center.x)lo=t;else hi=t;
+        }
+    }
+    float x=.5*(lo+hi);
+    float segment=(acos(x)-x*sqrt(saturate(1-x*x)))*.3183098862;
+    return lerp(center,1-center,segment);
+#else
     float3 pos[6],vis[6];float spoke[6];bool mixed=false;
     [loop]for(uint j=0;j<6;j++){
         float sn,cs;sincos(j*1.0471975512,sn,cs);
@@ -116,4 +164,5 @@ float3 RtrEmitterVisibility(RayDesc ray,RtrSource source,uint mode,float3 center
         integrated+=area*coverage;integratedArea+=area;
     }
     return integratedArea>0?integrated/integratedArea:center;
+#endif
 }

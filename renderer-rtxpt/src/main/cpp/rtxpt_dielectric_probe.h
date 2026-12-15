@@ -229,7 +229,7 @@ private:
             "contact-receiver","terminal-position","terminal-uv","terminal-albedo","terminal-incident",
             "segment-transmittance","segment-power","terminal-texture-nearest","terminal-texture-linear",
             "terminal-emitter-support","terminal-local-light","terminal-dynamic-light","terminal-sun-visibility","terminal-moon-visibility",
-            "medium-continuation","ray-work"};
+            "medium-continuation","ray-work","front-interface-footprint","optical-footprint"};
         const auto* records=words+HeaderWords;
         const char* tag=viewport?"RTXPT_DIELECTRIC_VIEWPORT_PROBE":"RTXPT_DIELECTRIC_PROBE";
         uint32_t width=viewport&&count>1?records[RecordWords+1]:frame.width;

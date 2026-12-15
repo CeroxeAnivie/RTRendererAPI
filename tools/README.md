@@ -37,7 +37,7 @@ Python 构建辅助脚本要求 Python 3.12 或更高版本，只使用标准库
 
 ## 构建内存
 
-```powershell
+```console
 python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list check --no-daemon --console=plain --no-parallel --max-workers=1
 ```
 

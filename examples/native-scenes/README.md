@@ -6,7 +6,7 @@
 
 按[源码工具说明](../../tools/README.md)准备 Windows 工具链，再从仓库根目录执行：
 
-```powershell
+```console
 python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list :renderer-rtxpt:buildPrecompiledRuntime :renderer-rtxpt:rtxptReleaseValidationClasspath --no-daemon --no-parallel --max-workers=1
 python tools/invoke_native_scene_demo.py --scene mixed --transport official
 ```

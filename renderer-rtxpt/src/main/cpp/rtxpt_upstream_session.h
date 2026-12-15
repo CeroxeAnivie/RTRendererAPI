@@ -341,11 +341,13 @@ private:
                     auto& pass=application.Renderer().lighting;
                     pass.visibilityHistory.Finish(frameSequence,pass.sequence,RtrVisibilityTrace::NotRendered);
                     pass.apertureField.Finish(false);
+                    pass.surfaceCache.Finish(false);
                     RtrGpuProfile::FrameBoundary();return;
                 }
                 if (m_afterRender) m_afterRender(application);
                 application.Renderer().lighting.visibilityHistory.Finish(frameSequence,application.Renderer().lighting.sequence);
                 application.Renderer().lighting.apertureField.Finish(true);
+                application.Renderer().lighting.surfaceCache.Finish(true);
                 RtrGpuProfile::FrameBoundary();
                 if(frameRequestBegin){
                     const auto ownerEnd=RtrDiagnostics::Now();
@@ -375,8 +377,10 @@ private:
             }
             try {
                 application.RunMainLoop();
+                application.Renderer().lighting.replayCheck.Drain();
             } catch (...) {
                 auto& pass=application.Renderer().lighting;
+                pass.surfaceCache.Finish(false);
                 pass.visibilityHistory.Finish(frameSequence,pass.sequence,RtrVisibilityTrace::Failed);
                 RtrGpuProfile::Shutdown();
                 application.End();

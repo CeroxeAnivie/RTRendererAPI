@@ -1,0 +1,6 @@
+#define RTR_INTERNAL_GPU_TIMING 1
+#define RTR_LIGHT_GROUP_CAPACITY 1
+#define RTR_ANALYTIC_LIGHTS 1
+#define RTR_WORK_STATISTICS 0
+#define RTR_MAX_COMPOSITION 2
+#include "RtrSingleGroupLighting.hlsl"

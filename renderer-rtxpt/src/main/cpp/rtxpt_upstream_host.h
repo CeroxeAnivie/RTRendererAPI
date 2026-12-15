@@ -546,6 +546,7 @@ public:
             return m_resources.TextureSamplingPolicies(name);
         };
         if(!lighting.surfaceSlots)lighting.surfaceSlots=[this](const std::string& name){return m_resources.SurfaceSlots(name);};
+        if(!lighting.bakeInputs)lighting.bakeInputs=[this](const auto& mesh){return m_resources.SurfaceBakeInputs(mesh);};
         if(!lighting.geometryTransmits)lighting.geometryTransmits=[this](const std::string& name){return m_resources.GeometryTransmits(name);};
         if(!lighting.surfaceUpdates)lighting.surfaceUpdates=[this](auto& rows,auto& dirty){
             if(m_managedScene)m_resources.SurfaceUpdates(static_cast<const rtr::upstream::ManagedScene&>(*m_scene),rows,dirty);

@@ -1,8 +1,6 @@
 # RTRendererAPI
 
-**由 Java 驱动的硬件光线追踪渲染库**
-
-保留式场景 / RTXPT 路径追踪 / 原生窗口呈现 / GPU 光照信号
+> 由 Java 驱动的硬件光线追踪渲染库。提交一次场景，逐帧更新相机和变化的对象。可以直接呈现，也可以把光照接回自己的渲染管线。
 
 ![Java](https://img.shields.io/badge/Java-25%2B-orange?style=flat-square&logo=openjdk&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-lightgrey?style=flat-square&logo=windows&logoColor=white)
@@ -13,9 +11,7 @@
 
 ---
 
-RTRendererAPI 8.0.0 让 Java 应用把保留式场景交给 NVIDIA RTXPT。桌面应用可以直接呈现路径追踪画面；已有渲染器也可以接收 GPU 光照信号并自行合成。
-
-**适用场景**：Java 桌面渲染器、实时 RTX 预览、现有渲染管线的 GPU 光照集成。
+[接入依赖](#dependency) · [第一帧](#first-frame) · [源码构建](#local-build) · [文档索引](docs/Home.md) · [贡献指南](CONTRIBUTING.md)
 
 ### ✨ 核心能力
 
@@ -34,9 +30,11 @@ RTRendererAPI 8.0.0 让 Java 应用把保留式场景交给 NVIDIA RTXPT。桌�
 | GPU | 支持硬件光线追踪的 NVIDIA RTX GPU |
 | 图形 API | Direct3D 12 与 DXR |
 
-## 🚀 快速开始
+<a id="dependency"></a>
 
-发布到 Maven Central 后，依赖 `renderer-rtxpt` 即可；它会带入同版本的 `renderer-api`。
+## 🚀 接入依赖
+
+8.0.0 发布到 Maven Central 后，应用只需依赖 `renderer-rtxpt`，它会带入同版本的 `renderer-api`。只声明场景与接口的库可以单独依赖 `renderer-api`。发布前联调见[本地构建](#local-build)。
 
 **Maven**
 
@@ -60,23 +58,54 @@ dependencies {
 }
 ```
 
-运行[原生场景示例](examples/native-scenes/README.md)，可以看到从创建会话、提交场景到更新帧并正确关闭的完整流程。需要自行合成画面的应用可按[有限光照指南](docs/Java.md#输出与生命周期)接入。
+<a id="first-frame"></a>
+
+## 🔦 从依赖到第一帧
+
+发行包由应用自己的 JVM 加载，不需要开发宿主。先在应用中运行以下代码，确认能找到并解包预编译运行时。成功时打印本机的 `bin` 目录；这一步不创建设备。
+
+```java
+import top.ceroxe.rt.renderer.rtxpt.RtxptRuntime;
+
+void main() {
+    System.out.println(RtxptRuntime.binDirectory());
+}
+```
+
+接下来按应用需要选择输出方式：
+
+| 目标 | 可运行代码与预期结果 |
+| --- | --- |
+| 提交一帧 | 运行[独立消费者](gradle/published-consumer-smoke/src/main/java/consumer/PublishedRendererConsumer.java)的 `main`。示例提交一个红色自发光三角形，等待 GPU 完成，检查场景版本与帧序号后输出 `PUBLISHED_RENDERER PASS` 并退出。 |
+| 在现有窗口合成 | 阅读[光照帧生命周期](docs/Java.md#输出与生命周期)和 [OpenGL 消费示例](examples/native-lighting-opengl/GlLightingPacketConsumer.java)。同一块 GPU 上等待就绪信号，完成读取后再提交完成信号。 |
+| 交互调试 | 按[原生场景示例](examples/native-scenes/README.md)启动弹球或混合介质场景。这条路径使用源码构建的开发宿主，不是 Maven 应用的前置条件。 |
+
+---
+
+<a id="local-build"></a>
 
 ## 🛠️ 构建与验证
 
-在 Java 25 下运行 CPU 检查。构建通过仓库工具限制进程树内存为 10 GiB：
+```text
+renderer-api/     场景、帧、光照租约和后端接口
+renderer-rtxpt/   Java 实现、JNI 桥、适配着色器与 Windows 运行时
+examples/         原生窗口和 OpenGL 接入示例
+tools/            SDK 准备、离线编译与有界构建工具
+```
 
-```powershell
+在 Windows 上使用 JDK 25、Python 和仓库内的 Gradle Wrapper。从仓库根目录运行 CPU 检查，构建脚本限制进程树内存为 10 GiB：
+
+```console
 python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list check --no-daemon --no-parallel --max-workers=1
 ```
 
 仓库开发和发布前的本地验证可将两个模块安装到 Maven Local。先按[源码构建说明](tools/README.md)准备锁定的 RTXPT 源码和 Windows 工具链，再运行：
 
-```powershell
+```console
 python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list publishToMavenLocal --no-daemon --no-parallel --max-workers=1
 ```
 
-该命令把 `8.0.0` 安装到本机 Maven 仓库，不会发布到 Maven Central。消费者发布后使用上面的 Maven Central 配置即可。
+该命令只把两个 `8.0.0` 模块安装到 Maven Local，不发布到 Maven Central。联调时在消费项目的 `repositories` 中将 `mavenLocal()` 放在 `mavenCentral()` 前。要单独验证 Maven POM、服务提供者和包内运行时，见[独立消费者检查](CONTRIBUTING.md#验证发布消费者)。
 
 ## 📚 文档
 

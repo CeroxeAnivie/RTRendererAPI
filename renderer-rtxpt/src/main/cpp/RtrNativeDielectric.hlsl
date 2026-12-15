@@ -27,9 +27,10 @@ static const uint RtrProbeRayWork = 34u;
 
 void RtrWriteProbe(uint kind,uint3 detail,float4 value){
     if(!rtrProbeSelected)return;
-    // Reserve two records for the work totals and signal even if the path overflows.
+    // Keep space for work, signal and pixel-footprint summaries after long paths.
     uint countOffset=rtrProbeBase+8u;
-    if(rtrProbeCount>=254u&&kind!=RtrProbeRayWork&&kind!=RtrProbeSignal){
+    bool summary=kind==RtrProbeRayWork||kind==RtrProbeSignal||kind==35u||kind==36u;
+    if(rtrProbeCount>=252u&&!summary){
         u_OpticalProbe.Store(countOffset+4u,1);
         return;
     }
@@ -150,10 +151,11 @@ RtrDielectricInterface RtrTraceInterface(RayDesc ray,RtrOpticalHit hit,float3 ge
     return RtrDielectricEvaluateInterface(ray.Direction,geometric,incidentIor,transmittedIor);
 }
 
-float3 RtrOpticalTerminal(RayDesc ray,RtrOpticalHit hit,uint path,uint depth)
+float3 RtrOpticalTerminal(RayDesc ray,RtrOpticalHit hit,uint path,uint depth,out float skyAccess)
 {
     RtrReceiver receiver=RtrLoad(hit.instance,hit.geometry,hit.primitive,hit.barycentrics,
         ray.Origin,ray.Direction,hit.distance,hit.worldToObject);
+    skyAccess=saturate(receiver.baseline.y);
     uint index=t_Instances[hit.instance].firstGeometryIndex+hit.geometry;
     RtrGeometryAttributes mapping=t_GeometryBaselines[index];
     MaterialConstants material=RtrMaterial(t_Geometry[index],hit.primitive,mapping);
@@ -187,13 +189,13 @@ float3 RtrOpticalTerminal(RayDesc ray,RtrOpticalHit hit,uint path,uint depth)
 }
 
 float3 RtrOpticalAttenuate(RtrDielectricMedium medium,bool exterior,float distance,float eta,uint path,uint depth,
-                           float3 power,inout float3 radiance)
+                           float3 power,float skyAccess,inout float3 radiance)
 {
     float3 transmittance;
     if(exterior){
         float t=exp(-g.exteriorMedium.w*distance);
         // Scatter before attenuating this lobe. The same radiance measure is used by its terminal.
-        radiance+=power*(eta*eta)*(1-t)*g.exteriorMedium.rgb;
+        radiance+=power*(eta*eta)*(1-t)*g.exteriorMedium.rgb*skyAccess;
         transmittance=t.xxx;
     }else transmittance=RtrDielectricBeerLambert(medium,distance);
     RTR_PROBE(24,uint3(path,depth,0),float4(transmittance,distance));
@@ -216,6 +218,29 @@ struct RtrDeferredOpticalRay {
 static float rtrTransmittedFlight;
 static float4 rtrEntryPlane;
 static float rtrPrimaryReceiverDistance;
+// First interface and dominant-path topology are separate: coplanar rays
+// can diverge abruptly at a pane's exit edge (including total reflection).
+#if RTR_DIELECTRIC_PROBE
+static bool rtrPrimaryTir;
+#endif
+#if RTR_DIELECTRIC_PASS == 3
+static float4 rtrFirstExitPlane;
+static uint rtrFootprintVolume;
+static float rtrEntryEta;
+static uint rtrExitMode;
+// Consecutive total reflections between the two sides of a narrow pane arm.
+// In unfolded space every wall has the first wall's normal and advances by width.
+static uint rtrPaneBounceCount;
+static float4 rtrPaneFirstWall,rtrPaneEscape;
+static float rtrPaneWidth;
+static bool rtrPanePath;
+#endif
+
+float3 RtrOpticalCameraDirection(float2 position,uint2 extent){
+    float2 ndc=position/float2(extent)*float2(2,-2)+float2(-1,1)+g.farJitter.yz;
+    float4 nearView=mul(g.inverseClip,float4(ndc,g.cameraNear.w,1)),farView=mul(g.inverseClip,float4(ndc,g.farJitter.x,1));
+    return RtrNormalize(mul((float3x3)g.cameraToWorld,farView.xyz/farView.w-nearView.xyz/nearView.w));
+}
 
 // Only the coarse primary uses the just-written NORMAL_DISTANCE. Its 32-bit distance
 // comes from the same camera ray and the same non-opaque receiver predicate. Never
@@ -229,16 +254,22 @@ bool RtrPrimaryBlocked(RayDesc ray,float receiverDistance){
     return RtrHasOpticalReceiver(ray);
 }
 
-float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
+float4 RtrTraceDielectric(uint2 pixel,uint2 extent,float2 subpixel)
 {
     rtrTransmittedFlight=0;rtrEntryPlane=0;
     bool ballistic=true;
+#if RTR_DIELECTRIC_PROBE
+    bool primary=true;
+    rtrPrimaryTir=false;
+#endif
+#if RTR_DIELECTRIC_PASS == 3
+    rtrFirstExitPlane=0;rtrFootprintVolume=0;rtrEntryEta=0;rtrExitMode=0;
+    rtrPaneBounceCount=0;rtrPaneFirstWall=0;rtrPaneEscape=0;rtrPaneWidth=0;rtrPanePath=true;
+#endif
     RtrSetSourcePixel(pixel);
-    float2 ndc=(float2(pixel)+.5)/float2(extent)*float2(2,-2)+float2(-1,1)+g.farJitter.yz;
-    float4 nearView=mul(g.inverseClip,float4(ndc,g.cameraNear.w,1)),farView=mul(g.inverseClip,float4(ndc,g.farJitter.x,1));
     RayDesc ray;
     ray.Origin=g.cameraNear.xyz;
-    ray.Direction=RtrNormalize(mul((float3x3)g.cameraToWorld,farView.xyz/farView.w-nearView.xyz/nearView.w));
+    ray.Direction=RtrOpticalCameraDirection(float2(pixel)+.5+subpixel,extent);
     ray.TMin=g.gi.z;ray.TMax=1e20;
     bool immersed=g.cameraMediumSlots.x!=0&&g.cameraMediumSlots.x!=0xffffffffu;
     rtrPrimaryReceiverDistance=-1;
@@ -342,12 +373,20 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
                 }
             }
             if(!boundary){
-                power=RtrOpticalAttenuate(incident,stack.count==0,hit.distance,eta,path,depth,power,radiance);
                 if(firstDistance==0){
+                    power=RtrOpticalAttenuate(incident,stack.count==0,hit.distance,eta,path,depth,power,1.,radiance);
                     return float4(power,-(straightDistance+hit.distance));
                 }
                 RTR_PROBE_INCREMENT(rtrProbeTerminals);
-                float3 contribution=power*(eta*eta)*RtrOpticalTerminal(ray,hit,path,depth);
+                float skyAccess;
+                float3 terminal=RtrOpticalTerminal(ray,hit,path,depth,skyAccess);
+                // The final air segment receives much less source light when it
+                // terminates in a sheltered cavity. Extinction and the actual
+                // terminal/reflected radiance are independent of this source term.
+                // Immersed views use their published exterior unchanged.
+                float source=immersed?1.:lerp(.07,1.,skyAccess);
+                power=RtrOpticalAttenuate(incident,stack.count==0,hit.distance,eta,path,depth,power,source,radiance);
+                float3 contribution=power*(eta*eta)*terminal;
                 if(ballistic&&depth>=2&&stack.count==0)rtrTransmittedFlight=hit.distance;
                 RTR_PROBE(12,uint3(path,depth,0),float4(contribution,eta));
                 radiance+=contribution;
@@ -366,7 +405,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
                 cameraIor=incident.ior;
                 eta=1;
             }
-            power=RtrOpticalAttenuate(incident,stack.count==0,hit.distance,eta,path,depth,power,radiance);
+            power=RtrOpticalAttenuate(incident,stack.count==0,hit.distance,eta,path,depth,power,1.,radiance);
             if(RtrUnpairedContinuation(hit.surface,event)){
                 RTR_PROBE(33,uint3(path,depth,hit.entering),float4(ray.Origin+ray.Direction*hit.distance,hit.distance));
                 if(firstDistance==0)return float4(power,-(straightDistance+hit.distance));
@@ -403,8 +442,46 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
                 float3 normal=hit.entering?outward:-outward;
                 RtrDielectricInterface scatter=RtrTraceInterface(ray,hit,normal,incident.ior,transmitted.ior,path,depth);
                 float reflectance=scatter.reflectance,transmittance=1.f-reflectance;
+#if RTR_DIELECTRIC_PROBE
+                if(primary&&scatter.totalInternalReflection)rtrPrimaryTir=true;
+#endif
                 bool reflect=reflectance>=transmittance;
                 if(work==1)rtrEntryPlane=float4(outward,dot(outward,ray.Origin-g.cameraNear.xyz));
+#if RTR_DIELECTRIC_PASS == 3
+                if(work==1&&!immersed&&!reflect&&hit.entering&&crossed.count==1&&
+                   dot(normalize(refract(ray.Direction,normal,incident.ior/transmitted.ior)),scatter.transmittedDirection)>.999999){
+                    rtrEntryEta=incident.ior/transmitted.ior;
+                    rtrFootprintVolume=hit.instance;
+                }
+                if(work==2&&depth==2&&rtrEntryEta>0&&hit.instance==rtrFootprintVolume&&
+                   !hit.entering&&stack.count==1&&crossed.count==0){
+                    rtrFirstExitPlane=float4(outward,dot(outward,ray.Origin-g.cameraNear.xyz));
+                    rtrExitMode=scatter.totalInternalReflection?2u:(!reflect?1u:0u);
+                }
+                if(rtrPanePath&&work==2+rtrPaneBounceCount&&abs(rtrEntryEta-1.f/1.52f)<.0001f&&
+                   hit.instance==rtrFootprintVolume&&!hit.entering&&stack.count==1&&crossed.count==0){
+                    float4 side=float4(outward,dot(outward,ray.Origin-g.cameraNear.xyz));
+                    float3 geometricReflection=ray.Direction-2*dot(ray.Direction,normal)*normal;
+                    if(scatter.totalInternalReflection&&dot(scatter.reflectedDirection,geometricReflection)>.999999){
+                        if(rtrPaneBounceCount==0){
+                            rtrPaneFirstWall=side;
+                            rtrPanePath=abs(dot(side.xyz,rtrEntryPlane.xyz))<.001;
+                        }else{
+                            float orientation=(rtrPaneBounceCount&1u)!=0?-1.:1.;
+                            float spacing=orientation*side.w-rtrPaneFirstWall.w;
+                            rtrPanePath=dot(side.xyz,rtrPaneFirstWall.xyz)*orientation>.99999;
+                            if(rtrPaneBounceCount==1){
+                                rtrPaneWidth=abs(spacing);
+                                rtrPanePath=rtrPanePath&&spacing<0&&abs(rtrPaneWidth-.125f)<.001f;
+                            }else rtrPanePath=rtrPanePath&&abs(spacing+((rtrPaneBounceCount&1u)!=0?rtrPaneWidth:0.))<.001f;
+                        }
+                        ++rtrPaneBounceCount;
+                    }else if(!reflect&&rtrPaneBounceCount>=2&&abs(dot(outward,rtrPaneFirstWall.xyz))<.001){
+                        rtrPaneEscape=side;
+                        rtrPanePath=false;
+                    }else rtrPanePath=false;
+                }
+#endif
                 if(reflect)ballistic=false;
                 float3 secondary=power*min(reflectance,transmittance);
                 RTR_PROBE(6,uint3(path,depth,scatter.totalInternalReflection),float4(reflectance,transmittance,incident.ior,transmitted.ior));
@@ -448,6 +525,9 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
         RTR_PROBE_INCREMENT(rtrProbeResumedBranches);
         RtrDeferredOpticalRay next=deferred[--deferredCount];
         ballistic=false;
+#if RTR_DIELECTRIC_PROBE
+        primary=false;
+#endif
         ray.Origin=next.origin;ray.Direction=next.direction;
         power=next.power;stack=next.stack;depth=next.depth;
 #if RTR_DIELECTRIC_PROBE
@@ -463,7 +543,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent)
     return resolved?float4(radiance,firstDistance):0;
 }
 
-float4 RtrTraceViewportPixel(uint2 pixel){return RtrTraceDielectric(pixel,g.opticalViewport.xy);}
+float4 RtrTraceViewportPixel(uint2 pixel){return RtrTraceDielectric(pixel,g.opticalViewport.xy,0.);}
 
 #if RTR_DIELECTRIC_PASS < 2
 RWTexture2D<float> u_DetailMask : register(u20);
@@ -476,7 +556,7 @@ void main(uint2 pixel:SV_DispatchThreadID)
     RtrResetProbeRay();
     rtrProbeBase=0;
 #endif
-    float4 signal=RtrTraceDielectric(pixel,g.grid.xy);RtrWriteOpticalSignal(pixel,signal);
+    float4 signal=RtrTraceDielectric(pixel,g.grid.xy,0.);RtrWriteOpticalSignal(pixel,signal);
     if(g.opticalViewport.w!=0){
         bool hidden=false;
         if(signal.a>0&&signal.a<8&&rtrTransmittedFlight>max(12.,4.*signal.a)){
@@ -501,6 +581,24 @@ void main(uint2 pixel:SV_DispatchThreadID)
             // probe never writes the atlas or changes the production job list.
             float4 signal=RtrTraceViewportPixel(viewportPixel);
             RtrWriteProbeResult(viewportPixel,signal);
+            // This reference exists only in the explicit viewport probe. It
+            // estimates the pixel's box integral, not a larger spatial blur.
+            // Don't overflow the path record with all 64 individual traces.
+            float4 plane=rtrEntryPlane;
+            rtrProbeSelected=false;
+            float3 footprint=0,frontSurface=0;
+            uint coverage=0,tir=0;
+            [loop]for(uint j=0;j<64;++j){
+                float2 offset=(float2(j&7u,j>>3u)+.5)/8.-.5;
+                float4 sub=RtrTraceDielectric(viewportPixel,g.opticalViewport.xy,offset);
+                footprint+=sub.rgb;
+                if(sub.a>0&&signal.a>0&&dot(plane.xyz,rtrEntryPlane.xyz)>=.99999&&abs(plane.w-rtrEntryPlane.w)<=.003){
+                    frontSurface+=sub.rgb;++coverage;tir+=rtrPrimaryTir?1u:0u;
+                }
+            }
+            rtrProbeSelected=true;
+            RTR_PROBE(35,uint3(viewportPixel,coverage),float4(frontSurface/max(1u,coverage),tir));
+            RTR_PROBE(36,uint3(viewportPixel,64),float4(footprint/64.,signal.a));
         }
     }
 #endif
