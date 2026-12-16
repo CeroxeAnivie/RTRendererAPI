@@ -1,7 +1,5 @@
 """Check Git objects without modifying the working tree or the index."""
 import argparse
-import os
-from pathlib import Path
 import subprocess
 import sys
 
@@ -85,30 +83,11 @@ def check(records):
     return int(bool(failures))
 
 
-def install():
-    hooks = Path(os.fsdecode(git('rev-parse', '--git-path', 'hooks').strip()))
-    if subprocess.run(['git', 'config', '--get', 'core.hooksPath'], stdout=subprocess.DEVNULL).returncode == 0:
-        raise SystemExit('Custom hooks directory configured. Integrate the checks into the existing hooks.')
-    hooks.mkdir(parents=True, exist_ok=True)
-    for name, mode in [('pre-commit', '--staged'), ('pre-push', '--pre-push')]:
-        hook = hooks / name
-        body = f'#!/bin/sh\nexec python -X utf8 tools/privacy_check.py {mode}\n'
-        if not hook.exists():
-            with hook.open('x', encoding='utf-8', newline='\n') as stream:
-                stream.write(body)
-            hook.chmod(0o755)
-        elif hook.read_text(encoding='utf-8') != body:
-            raise SystemExit(f'Existing {name} hook preserved. Integrate {mode} manually.')
-
-
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
-    for option in ('install', 'staged', 'all-history', 'pre-push'):
+    for option in ('staged', 'all-history', 'pre-push'):
         group.add_argument('--' + option, action='store_true')
     args = parser.parse_args()
-    if args.install:
-        install()
-    else:
-        records = staged() if args.staged else outgoing() if args.pre_push else history(['--branches', '--tags'])
-        raise SystemExit(check(records))
+    records = staged() if args.staged else outgoing() if args.pre_push else history(['--branches', '--tags'])
+    raise SystemExit(check(records))

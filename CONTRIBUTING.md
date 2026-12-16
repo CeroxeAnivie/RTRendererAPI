@@ -41,8 +41,12 @@ python tools/verify_published_consumer.py
 
 ## 发布流程
 
-1. 选择 SemVer 版本并同步全部版本事实。
-2. 通过确定性检查、当前 major ABI 验证、published-consumer 验证和有界 RTX 验收。
-3. 提交并上传完整源码、工具和文档，再用同一版本覆盖 Maven Local。
-4. 确认 `renderer-api` 与 `renderer-rtxpt` 两个发布模块均可解析，并核对发行文件校验和。
-5. 创建对应的 annotated `vMAJOR.MINOR.PATCH` 源码 tag。当前仓库没有 Maven Central 签名或发布任务。
+当前源码版本为 `8.0.0`，正式 Maven Central 坐标已写入 README；但截至本说明更新时，Central 尚未提供 `renderer-rtxpt:8.0.0`。本地构建只发布到 Maven Local 或仓库内 staging。发布到 Central 的账号、签名和上传凭据属于发布环境配置，不能通过本地 staging 结果推断远端发布状态。
+
+每次正式发布前：
+
+1. 选择 SemVer 版本并同步 `gradle.properties`、README、兼容性说明和发布制品坐标。
+2. 通过确定性检查、当前 major ABI 验证、独立 published-consumer 检查及适用的有界 RTX 验收。
+3. 用当前源码构建并检查两个模块的 POM、JAR、sources/Javadoc JAR、依赖闭包、运行时 SHA-256 和发行许可证。
+4. 确认正式仓库的发布、签名、凭据和回滚流程后，再发布至 Maven Central；本地 staging 不代替此步骤。
+5. 对已发布制品执行外部解析验证，核对发布校验和，然后创建对应的 annotated `vMAJOR.MINOR.PATCH` 源码 tag。

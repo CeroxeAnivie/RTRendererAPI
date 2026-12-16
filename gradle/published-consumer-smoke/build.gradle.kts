@@ -8,6 +8,11 @@ val verifyPublishedRuntimeClasspath = tasks.register("verifyPublishedRuntimeClas
         val modules=configurations.runtimeClasspath.get().incoming.resolutionResult.allComponents.mapNotNull { it.moduleVersion }.map { it.group+":"+it.name+":"+it.version }.toSet()
         check(setOf("top.ceroxe.rt:renderer-api:"+rendererVersion,"top.ceroxe.rt:renderer-rtxpt:"+rendererVersion).all(modules::contains))
         check(modules.none { it.startsWith("top.ceroxe.rt:renderer-core:")||it.startsWith("top.ceroxe.rt:renderer-nvidia:") })
+        val artifacts = configurations.runtimeClasspath.get().resolvedConfiguration.resolvedArtifacts
+        val api = artifacts.single { it.moduleVersion.id.group == "top.ceroxe.rt" && it.name == "renderer-api" }
+        val provider = artifacts.single { it.moduleVersion.id.group == "top.ceroxe.rt" && it.name == "renderer-rtxpt" }
+        check(api.file.extension == "jar" && provider.file.extension == "jar")
+        check(provider.file.name == "renderer-rtxpt-$rendererVersion.jar")
     }
 }
 val verifyPublishedApiRuntime = tasks.register<JavaExec>("verifyPublishedApiRuntime") {

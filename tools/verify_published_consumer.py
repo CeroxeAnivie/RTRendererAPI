@@ -9,7 +9,7 @@ from invoke_bounded_build import REPOSITORY, configure_utf8, run_bounded
 def main():
     configure_utf8()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('--repository', type=Path, help='Check an existing Maven directory instead of staging a build')
+    parser.add_argument('--repository', type=Path, help='Check an existing Maven repository instead of staging current sources')
     parser.add_argument('--offline', action='store_true', help='Use only cached Gradle dependencies')
     args = parser.parse_args()
     properties = (REPOSITORY / 'gradle.properties').read_text(encoding='utf-8').splitlines()
@@ -27,7 +27,7 @@ def main():
             return status
         repository = REPOSITORY / 'build' / 'repository'
     if not repository.is_dir():
-        parser.error(f'Maven repository not found: {repository}')
+        parser.error(f'Maven repository not found: {repository.resolve()}')
     return run_bounded(wrapper, ['-p', 'gradle/published-consumer-smoke', 'check',
                                  f'-PrendererVersion={version}', f'-PstagingRepository={repository.resolve().as_uri()}', *flags])
 

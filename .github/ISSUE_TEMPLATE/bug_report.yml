@@ -10,14 +10,14 @@ body:
     id: version
     attributes:
       label: RTRendererAPI version
-      placeholder: 3.0.0
+      placeholder: 8.0.0 (not yet released)
     validations:
       required: true
   - type: textarea
     id: environment
     attributes:
       label: Environment
-      description: OS, Java, GPU, driver, Vulkan runtime and presentation path.
+      description: OS, Java, GPU model, driver version, renderer runtime and output/presentation path. Remove machine names, user paths and GPU UUIDs before attaching logs.
     validations:
       required: true
   - type: textarea

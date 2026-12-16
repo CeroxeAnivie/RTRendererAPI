@@ -15,6 +15,7 @@
 | [build_adapter_shaders.py](build_adapter_shaders.py) | 编译独立适配层 shader |
 | [Build-PrecompiledRuntime.py](Build-PrecompiledRuntime.py) | 准备并校验发行包预编译缓存输入 |
 | [invoke_bounded_build.py](invoke_bounded_build.py) | 设置构建命令的进程树内存上限 |
+| [privacy.py](privacy.py) / [privacy_check.py](privacy_check.py) | 脱敏派生报告，并检查暂存内容、待推送历史和所有公开 refs |
 
 各脚本的 `--help` 定义输入。SDK 和工具链路径通过参数或脚本支持的环境字段传入，不把机器专用路径写入工程。运行时布局见[运行时与 JVM 宿主](../docs/runtime-distribution.md)，扩展边界见[SDK说明](../docs/rtxpt-release-sdk.md)。
 
@@ -34,6 +35,8 @@ Python 构建辅助脚本要求 Python 3.12 或更高版本，只使用标准库
 `check` 运行 CPU 契约检查，不启动图形会话。原生检查需要匹配的 SDK、运行时和 NVIDIA GPU；按[原生回归工作流](../.github/workflows/native-rtx.yml)准备运行时，再按涉及的功能串行运行对应检查。
 
 `test_*.py` 提供网格输入租约、场景表上传、宿主光照数据和流式场景的专项检查。使用 `Compare-HdrSignals.py` 比较 HDR 数值输出。
+
+提交前可用 `python tools/privacy_check.py --staged` 检查暂存文件，扫描可达 branches/tags 用 `python tools/privacy_check.py --all-history`；Python 命令不要求安装包依赖。推送门禁由仓库所有者按团队策略安装 Git hook 或设置服务端规则，单靠未安装的仓库文件不能强制执行。CI 只运行明确配置的构建检查。日志、原始性能采样和原生 dump 留在本机忽略目录，不加入版本控制。
 
 ## 构建内存
 

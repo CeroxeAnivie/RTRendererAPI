@@ -34,7 +34,7 @@
 
 ## 🚀 接入依赖
 
-8.0.0 发布到 Maven Central 后，应用只需依赖 `renderer-rtxpt`，它会带入同版本的 `renderer-api`。只声明场景与接口的库可以单独依赖 `renderer-api`。发布前联调见[本地构建](#local-build)。
+8.0.0 的目标 Maven Central 坐标为 `top.ceroxe.rt:renderer-rtxpt:8.0.0`。应用只需依赖 `renderer-rtxpt`，它会带入同版本的 `renderer-api`。只声明场景与接口的库可以单独依赖 `renderer-api`。Central 当前尚无 8.0.0 制品；源码开发联调见[本地构建](#local-build)。
 
 **Maven**
 
@@ -99,13 +99,13 @@ tools/            SDK 准备、离线编译与有界构建工具
 python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list check --no-daemon --no-parallel --max-workers=1
 ```
 
-仓库开发和发布前的本地验证可将两个模块安装到 Maven Local。先按[源码构建说明](tools/README.md)准备锁定的 RTXPT 源码和 Windows 工具链，再运行：
+仓库开发联调可将两个模块安装到 Maven Local。先按[源码构建说明](tools/README.md)准备锁定的 RTXPT 源码和 Windows 工具链，再运行：
 
 ```console
 python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list publishToMavenLocal --no-daemon --no-parallel --max-workers=1
 ```
 
-该命令只把两个 `8.0.0` 模块安装到 Maven Local，不发布到 Maven Central。联调时在消费项目的 `repositories` 中将 `mavenLocal()` 放在 `mavenCentral()` 前。要单独验证 Maven POM、服务提供者和包内运行时，见[独立消费者检查](CONTRIBUTING.md#验证发布消费者)。
+该命令只把两个 `8.0.0` 模块安装到 Maven Local，不发布到 Maven Central。消费方将 `mavenLocal()` 放在 `mavenCentral()` 前即可联调。若要验证可移交的 Maven 仓库布局，运行 `python tools/verify_published_consumer.py`：脚本先发布到 `build/repository`，再让隔离的 Gradle 工程只通过 POM 解析该仓库，并检查运行时闭包和包内制品。发布状态、完整验证和当前未配置的 Central 发布步骤见[贡献指南](CONTRIBUTING.md#发布流程)。
 
 ## 📚 文档
 

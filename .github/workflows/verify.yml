@@ -40,3 +40,13 @@ jobs:
         shell: cmd
         run: python -X utf8 tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list clean :check :renderer-api:assemble :renderer-rtxpt:javadoc :renderer-rtxpt:sourcesJar -Pjava_toolchain_version=${{ matrix.java }} --dependency-verification=strict --no-daemon --no-parallel --max-workers=1 --console=plain --stacktrace
 
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verification-java-${{ matrix.java }}
+          if-no-files-found: ignore
+          path: |
+            renderer-api/build/reports/tests/**
+            renderer-api/build/reports/abi/**
+            renderer-rtxpt/build/reports/tests/**
