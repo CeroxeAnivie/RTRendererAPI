@@ -27,6 +27,7 @@ void main(uint2 pixel:SV_DispatchThreadID
     uint2 cell=pixel-uint2(RTR_PHOTON_X,RTR_PHOTON_Y);
     rtrFollowPhoton=all(cell<uint2(RTR_PHOTON_WIDTH,RTR_PHOTON_HEIGHT));
     rtrPhotonRow=cell.x+cell.y*RTR_PHOTON_WIDTH;
+    rtrPhotonCursor=0;rtrPhotonOverflow=0;rtrPhotonSample=0;
     RtrPhoton(1,float3(pixel,1));
 #endif
     RtrSetSourcePixel(pixel);
@@ -55,10 +56,10 @@ void main(uint2 pixel:SV_DispatchThreadID
         u_ReceiverLighting[pixel]=rtrReceiverLighting;
 #endif
         gain=float3(isfinite(gain.x)?clamp(gain.x,0,65504):1,isfinite(gain.y)?clamp(gain.y,0,65504):1,isfinite(gain.z)?clamp(gain.z,0,65504):1);
-        RtrPhoton(99,gain);
+        RtrPhotonEnd(gain);
 #ifdef RTR_PHOTON_X
-        // Reserve the event row only in the isolated trace binary.
-        if(pixel.y>=RTR_PHOTON_WIDTH*RTR_PHOTON_HEIGHT || pixel.x>=800)
+        // Reserve the photon event rectangle only in the isolated trace binary.
+        if(pixel.y<RTR_PHOTON_RESERVED_ROWS)
 #endif
         {
             float4 direct=float4(gain,RtrDirectAlpha(valid,receiver.opacity));

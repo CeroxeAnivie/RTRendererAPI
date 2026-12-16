@@ -70,11 +70,30 @@ RWTexture2D<float4> u_Direct : register(u0);
 static bool rtrFollowPhoton=false;
 static uint rtrPhotonCursor=0;
 static uint rtrPhotonRow=0;
+static uint rtrPhotonOverflow=0;
+static uint rtrPhotonSample=0;
+uint2 RtrPhotonAddress(uint local){uint index=rtrPhotonRow*RTR_PHOTON_CELL_CAPACITY+local;return uint2(index%RTR_PHOTON_TRACE_WIDTH,index/RTR_PHOTON_TRACE_WIDTH);}
+void RtrPhotonWrite(uint local,float4 value){u_Direct[RtrPhotonAddress(local)]=value;}
 void RtrPhoton(uint event,float3 value){
-    if(rtrFollowPhoton && rtrPhotonCursor<800)u_Direct[uint2(rtrPhotonCursor++,rtrPhotonRow)]=float4(value,event);
+    if(!rtrFollowPhoton)return;
+    // Each selected pixel owns one isolated linear segment; reserve its final two texels
+    // for an explicit truncation marker and a terminal gain record.
+    if(rtrPhotonCursor<RTR_PHOTON_CELL_CAPACITY-2)
+        RtrPhotonWrite(rtrPhotonCursor++,float4(value,event));
+    else{
+        ++rtrPhotonOverflow;
+        RtrPhotonWrite(RTR_PHOTON_CELL_CAPACITY-2,float4(rtrPhotonOverflow,event,0,98));
+    }
+}
+void RtrPhotonEnd(float3 gain){
+    if(!rtrFollowPhoton)return;
+    uint local=rtrPhotonOverflow==0&&rtrPhotonCursor<RTR_PHOTON_CELL_CAPACITY-2
+        ?rtrPhotonCursor:RTR_PHOTON_CELL_CAPACITY-1;
+    RtrPhotonWrite(local,float4(gain,99));
 }
 #else
 #define RtrPhoton(event,value)
+#define RtrPhotonEnd(gain)
 #endif
 RWTexture2D<float4> u_Indirect : register(u1);
 RWTexture2D<float4> u_Geometry : register(u2);
@@ -409,6 +428,10 @@ bool RtrAcceptCandidateSurface(RtrInstance instance,uint primitive,float2 attrib
         if((mat.flags&MaterialFlags_UseBaseOrDiffuseTexture)!=0){
             float4 sampleColor=RtrSampleTexture(mat.baseOrDiffuseTextureIndex,uv,geometryAttributes.basePolicy);
             textureAlpha=sampleColor.a;
+#ifdef RTR_PHOTON_X
+            RtrPhoton(74,float3(uv,geometryAttributes.basePolicy));
+            RtrPhoton(75,float3(mat.baseOrDiffuseTextureIndex,mat.domain,mat.alphaCutoff));
+#endif
 #ifndef RTR_PHOTON_X
             // Texture-only cutouts ignore opacity textures and vertex alpha
             // when deciding acceptance. They need no RGB for a primary hit
@@ -437,10 +460,15 @@ bool RtrAcceptCandidateSurface(RtrInstance instance,uint primitive,float2 attrib
         if((mat.flags&MaterialFlags_UseOpacityTexture)!=0)base.a*=t_Textures[NonUniformResourceIndex(mat.opacityTextureIndex)].SampleLevel(s_Material,uv,0).r;
     }
     if(primitive<geometryAttributes.triangles){uint first=geometryAttributes.offset+primitive*3;
+#ifdef RTR_PHOTON_X
+        float vertexOpacity=dot(float3(RtrVertexColor(t_Baselines[first].color).a,RtrVertexColor(t_Baselines[first+1].color).a,RtrVertexColor(t_Baselines[first+2].color).a),bary);
+        RtrPhoton(76,float3(vertexOpacity,geometryAttributes.maskedOpacity*instance.surfaceVisibility.x,textureAlpha));
+#endif
         base*=RtrVertexColor(t_Baselines[first].color)*bary.x+RtrVertexColor(t_Baselines[first+1].color)*bary.y+RtrVertexColor(t_Baselines[first+2].color)*bary.z;}
     float opacity=saturate(base.a);
     if(masked||alphaTestSource!=0){
         RtrPhoton(63,float3(alphaTestSource==2?textureAlpha:opacity,mat.alphaCutoff,(alphaTestSource==2?textureAlpha:opacity)>=mat.alphaCutoff));
+        RtrPhoton(77,float3(opacity,alphaTestSource,masked));
         if((alphaTestSource==2?textureAlpha:opacity)<mat.alphaCutoff)return false;
     }
     else if(opacity<=0)return false;
@@ -490,14 +518,20 @@ bool RtrTrace(float3 origin,float3 direction,float distance,uint role,out RtrRec
     RTR_TIME_BEGIN(traverse,rtrTimingLane)
     RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=g.gi.z;ray.TMax=distance;
     RayQuery<RAY_FLAG_NONE> query;query.TraceRayInline(t_Scene,RtrQueryFlags(),RtrQueryMask(role),ray);
+    uint candidateIndex=0;
     while(query.Proceed())if(query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE)
     {
+        RtrPhoton(55,float3(query.CandidateInstanceIndex(),query.CandidateGeometryIndex(),query.CandidatePrimitiveIndex()));
+        RtrPhoton(56,float3(query.CandidateTriangleBarycentrics(),query.CandidateTriangleFrontFace()));
+        RtrPhoton(57,float3(candidateIndex++,role,distance));
         RTR_TIME_BEGIN(candidate,rtrTimingLane) if(RtrAcceptCandidate(query.CandidateInstanceIndex(),query.CandidateGeometryIndex(),query.CandidatePrimitiveIndex(),
             query.CandidateTriangleBarycentrics(),query.CandidateTriangleFrontFace(),role))query.CommitNonOpaqueTriangleHit(); RTR_TIME_END(candidate,RTR_DETAIL(TraceCandidate))
     }
     RTR_TIME_END(traverse,RTR_DETAIL(TraceTraversal))
     receiver=(RtrReceiver)0;
+    RtrPhoton(58,float3(query.CommittedStatus()==COMMITTED_TRIANGLE_HIT,query.CommittedInstanceIndex(),query.CommittedGeometryIndex()));
     if(query.CommittedStatus()!=COMMITTED_TRIANGLE_HIT)return false;
+    RtrPhoton(59,float3(query.CommittedPrimitiveIndex(),query.CommittedRayT(),query.CommittedTriangleBarycentrics().x));
     RTR_TIME_BEGIN(load,rtrTimingLane) receiver=RtrLoad(query.CommittedInstanceIndex(),query.CommittedGeometryIndex(),query.CommittedPrimitiveIndex(),
         query.CommittedTriangleBarycentrics(),origin,direction,query.CommittedRayT(),query.CommittedWorldToObject3x4(),grassCoverageOnly); RTR_TIME_END(load,RTR_DETAIL(ReceiverLoad)) return true;
 }
@@ -513,8 +547,13 @@ float3 RtrShadowRaySample(RayDesc ray,float lightDistance,bool filtering,out uin
     RTR_TIME_BEGIN(shadowRay,rtrTimingLane)
     RtrCount(2);
     rtrKnownCoverage=0;
+#ifdef RTR_PHOTON_X
+    uint sampleIndex=rtrPhotonSample++;
+    RtrPhoton(80,float3(sampleIndex,filtering,finiteAperture));
+#endif
     RtrPhoton(19,ray.Origin-g.cameraNear.xyz);
     RtrPhoton(20,ray.Direction);
+    RtrPhoton(81,float3(ray.TMin,ray.TMax,lightDistance));
     uint mask=RtrQueryMask(2);
 #if defined(RTR_APERTURE_FIELD) || defined(RTR_OPTICAL_TERMINAL_SHADOWS) || defined(RTR_CONTOUR_GAIN_ONLY) || defined(RTR_EXACT_SOLID_SHADOW)
     // At an unfiltered sample a certified double-sided opaque hit proves zero,
@@ -541,11 +580,43 @@ float3 RtrShadowRaySample(RayDesc ray,float lightDistance,bool filtering,out uin
 #endif
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;query.TraceRayInline(t_Scene,RtrQueryFlags(),mask,ray);float3 visibility=1;
     partialCount=0;float partialCoverage=0;
+    uint candidateOrder=0;
     while(query.Proceed())if(query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE)
     {
         uint instanceIndex=query.CandidateInstanceIndex(),primitive=query.CandidatePrimitiveIndex();
         RtrPhoton(21,float3(instanceIndex,primitive,query.CandidateTriangleRayT()));
+        RtrPhoton(78,float3(query.CandidateGeometryIndex(),query.CandidateTriangleBarycentrics()));
+        RtrPhoton(79,float3(candidateOrder++,query.CandidateTriangleFrontFace(),query.CandidateType()));
         RtrInstance data=t_InstanceAttributes[instanceIndex];uint roles=uint(data.rolesVisibility.x);
+#ifdef RTR_PHOTON_X
+        InstanceData traceInstance=t_Instances[instanceIndex];
+        uint traceGeometryIndex=traceInstance.firstGeometryIndex+query.CandidateGeometryIndex();
+        GeometryData traceGeometry=t_Geometry[traceGeometryIndex];
+        ByteAddressBuffer traceIndices=t_Buffers[NonUniformResourceIndex(traceGeometry.indexBufferIndex)];
+        ByteAddressBuffer traceVertices=t_Buffers[NonUniformResourceIndex(traceGeometry.vertexBufferIndex)];
+        uint3 traceTri=traceIndices.Load3(traceGeometry.indexOffset+primitive*12);
+        RtrPhoton(122,float3(traceGeometryIndex,traceGeometry.vertexBufferIndex,traceGeometry.indexBufferIndex));
+        RtrPhoton(123,float3(traceGeometry.positionOffset&255,(traceGeometry.positionOffset>>8)&255,(traceGeometry.positionOffset>>16)&255));
+        RtrPhoton(124,float3(traceGeometry.positionOffset>>24,traceGeometry.indexOffset&255,(traceGeometry.indexOffset>>8)&255));
+        RtrPhoton(125,float3((traceGeometry.indexOffset>>16)&255,traceGeometry.indexOffset>>24,traceGeometry.numIndices));
+        RtrPhoton(126,float3(traceTri));
+        [unroll]for(uint corner=0;corner<3;++corner){
+            float3 localPosition=RtrPosition(traceVertices,traceGeometry,traceTri[corner]);
+            float3 worldPosition=mul(traceInstance.transform,float4(localPosition,1));
+            float2 candidateUv=RtrUv(traceVertices,traceGeometry,traceTri[corner]);
+            uint3 localBits=asuint(localPosition);
+            [unroll]for(uint part=0;part<4;++part){
+                float3 encoded=float3((localBits.x>>(part*8))&255,(localBits.y>>(part*8))&255,(localBits.z>>(part*8))&255);
+                RtrPhoton(110+corner*4+part,encoded);
+            }
+            RtrPhoton(93+corner,worldPosition);
+            RtrPhoton(105+corner,float3(candidateUv,0));
+        }
+        RtrPhoton(102,traceInstance.transform[0].xyz);
+        RtrPhoton(103,traceInstance.transform[1].xyz);
+        RtrPhoton(104,traceInstance.transform[2].xyz);
+        RtrPhoton(108,float3(traceInstance.transform[0].w,traceInstance.transform[1].w,traceInstance.transform[2].w));
+#endif
         if((roles&2)==0||((roles&16)==0&&!query.CandidateTriangleFrontFace()))continue;
         if(RtrFullOpaqueCoverage(data)){
 #ifdef RTR_SHADOW_RECTANGLE
@@ -605,6 +676,8 @@ float3 RtrShadowRaySample(RayDesc ray,float lightDistance,bool filtering,out uin
         if(opaque){visibility=0;query.Abort();}else visibility*=transmission;
     }
     RTR_TIME_END(shadowRay,RTR_DETAIL(ShadowRay))
+    RtrPhoton(82,float3(query.CommittedStatus()==COMMITTED_TRIANGLE_HIT,partialCount,partialCoverage));
+    RtrPhoton(83,visibility);
     if(query.CommittedStatus()==COMMITTED_TRIANGLE_HIT)return 0;
     return visibility*(1-partialCoverage);
 }
@@ -1643,7 +1716,7 @@ float3 RtrReflectedLight(RtrReceiver hit,bool resolveLighting)
             float3 local,dynamic;
             bool covered;
             RtrLocalWithCoverage(hit,local,dynamic,covered,true,false,true,true);
-            float3 sunVisibility=1,moonVisibility=1;
+    float3 sunVisibility=1,moonVisibility=1;
             bool skyResponds=hit.baseline.y!=0 && (g.style.moonAndMode.w<3 || hit.baseline.x!=1);
 #ifdef RTR_TERMINAL_PROBE
             skyResponds=skyResponds || rtrProbeSelected;
@@ -1798,6 +1871,9 @@ RTR_TIME_BEGIN(sunLight,rtrTimingLane)
         if(g.moon.w>0&&dot(receiver.normal,g.moon.xyz)>0)moonVisibility=RtrDirectVisibility(receiver,g.moon.xyz,1);
 #endif
         RTR_TIME_END(sunLight,RTR_DETAIL(SunShadow))
+        RtrPhoton(84,local);
+        RtrPhoton(85,dynamic);
+        RtrPhoton(86,float3(staticCovered,receiver.baseline.x,receiver.baseline.y));
         if((g.grid.z&(32|256))!=0&&receiver.opacity>=.99&&(g.sun.w>0||g.moon.w>0)){
             bool useSun=RtrSunIsPrimary();
             float3 direction=useSun?g.sun.xyz:g.moon.xyz;
@@ -1837,6 +1913,9 @@ RTR_TIME_BEGIN(sunLight,rtrTimingLane)
         float3 gain=response?RtrHostResponseGain(receiver,local,dynamic,staticCovered,sunVisibility,moonVisibility,skyBlocked)
             :RtrStyleGain(g.style,receiver.baseline,receiver.visibility,receiver.fog,local,dynamic,g.sun.w,sunVisibility,g.moon.w,moonVisibility);
         if(!response)gain=max(g.style.limits.x,gain-skyBlocked*receiver.baseline.y*(1-receiver.baseline.x)*receiver.visibility*(1-receiver.fog));
+        RtrPhoton(87,gain);
+        RtrPhoton(88,float3(sunVisibility.x,moonVisibility.x,skyBlocked.x));
+        RtrPhoton(89,float3(receiver.visibility,receiver.fog,receiver.diffuseWeight));
         rtrCoverageFiltering=false;
         RTR_TIME_END(response,RTR_DETAIL(Response)) return gain;
 }
