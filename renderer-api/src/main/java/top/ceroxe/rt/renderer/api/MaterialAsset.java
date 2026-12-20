@@ -23,6 +23,7 @@ public final class MaterialAsset {
     private final PathDecomposition pathDecomposition;
     private final MotionVectorBlocking motionVectorBlocking;
     private final boolean mediumContinuation;
+    private final boolean labPbr;
 
 
 
@@ -32,13 +33,14 @@ public final class MaterialAsset {
             long emissiveTextureId, Rgb emissiveRadiance, float alphaCutoff, AlphaTestSource alphaTestSource,
             float roughness, float metallic, float transmission, float indexOfRefraction,
             boolean doubleSided, PathDecomposition pathDecomposition,
-            MotionVectorBlocking motionVectorBlocking, boolean mediumContinuation
+            MotionVectorBlocking motionVectorBlocking, boolean mediumContinuation, boolean labPbr
     ) {
         requireId(id, "id");
         this.blendMode = java.util.Objects.requireNonNull(blendMode, "blendMode");
         this.pathDecomposition = java.util.Objects.requireNonNull(pathDecomposition, "pathDecomposition");
         this.motionVectorBlocking = java.util.Objects.requireNonNull(motionVectorBlocking, "motionVectorBlocking");
         this.mediumContinuation = mediumContinuation;
+        this.labPbr = labPbr;
         requireOptionalId(baseColorTextureId, "baseColorTextureId");
         requireOptionalId(normalTextureId, "normalTextureId");
         requireOptionalId(metallicRoughnessTextureId, "metallicRoughnessTextureId");
@@ -265,6 +267,9 @@ public final class MaterialAsset {
     /** True for a closure across which the same homogeneous medium extends outside this mesh. */
     public boolean mediumContinuation() { return mediumContinuation; }
 
+    /** @return true for extended independent-lighting texture channels */
+    public boolean labPbr() { return labPbr; }
+
     /**
      * Copies this material into an independent builder.
      * @return initialized material builder
@@ -294,6 +299,7 @@ public final class MaterialAsset {
                 && pathDecomposition == material.pathDecomposition
                 && motionVectorBlocking == material.motionVectorBlocking
                 && mediumContinuation == material.mediumContinuation
+                && labPbr == material.labPbr
                 && blendMode == material.blendMode;
     }
 
@@ -304,7 +310,7 @@ public final class MaterialAsset {
                 baseColorTextureId, normalTextureId, metallicRoughnessTextureId,
                 emissiveTextureId, emissiveRadiance,
                 alphaCutoff, alphaTestSource, roughness, metallic, transmission, indexOfRefraction,
-                doubleSided, pathDecomposition, motionVectorBlocking, mediumContinuation
+                doubleSided, pathDecomposition, motionVectorBlocking, mediumContinuation, labPbr
         );
     }
 
@@ -328,6 +334,7 @@ public final class MaterialAsset {
                 + ", pathDecomposition=" + pathDecomposition
                 + ", motionVectorBlocking=" + motionVectorBlocking
                 + ", mediumContinuation=" + mediumContinuation
+                + ", labPbr=" + labPbr
                 + ']';
     }
 
@@ -412,6 +419,7 @@ public final class MaterialAsset {
         private PathDecomposition pathDecomposition = PathDecomposition.EXCLUDED;
         private MotionVectorBlocking motionVectorBlocking = MotionVectorBlocking.OFF;
         private boolean mediumContinuation;
+        private boolean labPbr;
 
         private Builder(long id) {
             requireId(id, "id");
@@ -438,6 +446,7 @@ public final class MaterialAsset {
             pathDecomposition = source.pathDecomposition;
             motionVectorBlocking = source.motionVectorBlocking;
             mediumContinuation = source.mediumContinuation;
+            labPbr = source.labPbr;
         }
 
         /**
@@ -712,6 +721,15 @@ public final class MaterialAsset {
             return this;
         }
 
+        /**
+         * Independent lighting only. Normal texture is OpenGL XY, AO, height; the metal-rough
+         * texture stores F0 code, perceptual roughness, metallic and porosity/scattering code.
+         * Tangents are reconstructed from triangle UVs. Emission retains standard linear radiance.
+         * @param value enable extended channels
+         * @return this builder
+         */
+        public Builder labPbr(boolean value) { labPbr=value; return this; }
+
 
 
 
@@ -730,7 +748,7 @@ public final class MaterialAsset {
                     baseColorTextureId, normalTextureId, metallicRoughnessTextureId,
                     emissiveTextureId, emissiveRadiance,
                     alphaCutoff, alphaTestSource, roughness, metallic, transmission, indexOfRefraction,
-                    doubleSided, pathDecomposition, motionVectorBlocking, mediumContinuation
+                    doubleSided, pathDecomposition, motionVectorBlocking, mediumContinuation, labPbr
             );
         }
     }

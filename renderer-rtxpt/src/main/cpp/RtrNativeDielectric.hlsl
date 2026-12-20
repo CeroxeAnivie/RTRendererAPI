@@ -117,21 +117,36 @@ RtrDielectricInterface RtrTraceInterface(RayDesc ray,RtrOpticalHit hit,float3 ge
     float incidentIor,float transmittedIor,uint path,uint depth)
 {
     GeometryData geometry=t_Geometry[t_Instances[hit.instance].firstGeometryIndex+hit.geometry];
-    [branch]if(geometry.normalOffset!=0xffffffffu){
+    bool labInterface=false;
+    if(hit.surface!=0)labInterface=(t_SurfaceMaterials[hit.surface-1].policies.y&8)!=0;
+    [branch]if(geometry.normalOffset!=0xffffffffu||labInterface){
         ByteAddressBuffer indices=t_Buffers[NonUniformResourceIndex(geometry.indexBufferIndex)];
         ByteAddressBuffer vertices=t_Buffers[NonUniformResourceIndex(geometry.vertexBufferIndex)];
         uint3 tri=indices.Load3(geometry.indexOffset+hit.primitive*12);
         float3 bary=float3(1-hit.barycentrics.x-hit.barycentrics.y,hit.barycentrics);
-        float3 normal=Unpack_RGB8_SNORM(vertices.Load(geometry.normalOffset+tri.x*4))*bary.x
+        float3 normal=hit.entering?geometric:-geometric;
+        if(geometry.normalOffset!=0xffffffffu){
+        normal=Unpack_RGB8_SNORM(vertices.Load(geometry.normalOffset+tri.x*4))*bary.x
             +Unpack_RGB8_SNORM(vertices.Load(geometry.normalOffset+tri.y*4))*bary.y
             +Unpack_RGB8_SNORM(vertices.Load(geometry.normalOffset+tri.z*4))*bary.z;
         normal=RtrNormalize(mul(normal,(float3x3)hit.worldToObject));
-        [branch]if(geometry.tangentOffset!=0xffffffffu&&geometry.texCoord1Offset!=0xffffffffu){
+        }
+        [branch]if(geometry.texCoord1Offset!=0xffffffffu && hit.surface!=0){
             RtrSurfaceMaterial surface=t_SurfaceMaterials[hit.surface-1];
             if((surface.material.flags&MaterialFlags_UseNormalTexture)!=0){
                 float2 uv=RtrUv(vertices,geometry,tri.x)*bary.x+RtrUv(vertices,geometry,tri.y)*bary.y
                     +RtrUv(vertices,geometry,tri.z)*bary.z;
-                normal=RtrMappedNormal(vertices,geometry,tri,bary,(float3x3)t_Instances[hit.instance].transform,
+                if((surface.policies.y&8)!=0){
+                    float3x3 xf=(float3x3)t_Instances[hit.instance].transform;
+                    float3 p=RtrPosition(vertices,geometry,tri.x);
+                    float2 st=RtrUv(vertices,geometry,tri.x);
+                    float3 e1=mul(xf,RtrPosition(vertices,geometry,tri.y)-p),e2=mul(xf,RtrPosition(vertices,geometry,tri.z)-p);
+                    float2 d1=RtrUv(vertices,geometry,tri.y)-st,d2=RtrUv(vertices,geometry,tri.z)-st;
+                    float3 u,v;float relief;
+                    uv=RtrReliefUv(surface.material.normalTextureIndex,uv,e1,e2,d1,d2,geometric,ray.Direction,hit.distance,u,v,relief);
+                    float2 rg=RtrSampleTexture(surface.material.normalTextureIndex,uv,surface.policies.y).rg;
+                    normal=RtrLabNormal(normal,e1,e2,d1,d2,rg);
+                }else if(geometry.tangentOffset!=0xffffffffu)normal=RtrMappedNormal(vertices,geometry,tri,bary,(float3x3)t_Instances[hit.instance].transform,
                     normal,uv,surface.material,surface.policies.y,hit.instance);
             }
         }

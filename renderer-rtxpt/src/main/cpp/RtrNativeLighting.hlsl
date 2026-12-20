@@ -164,6 +164,10 @@ struct RtrReceiver
 #endif
     float2 uv,baseline,barycentrics;
     float opacity,diffuseWeight,distance,visibility,fog,roughness,metalness,transmission;
+    float porosity,scattering;
+    float3 reliefU,reliefV;
+    float reliefDepth;
+    int reliefTexture;
     uint instance,geometry,primitive,coverageTraits;
 };
 float3 RtrNormalize(float3 v){return v*rsqrt(max(dot(v,v),1e-30));}
@@ -232,6 +236,85 @@ MaterialConstants RtrMaterial(GeometryData geometry,uint primitive,inout RtrGeom
     float unusedIor;
     return RtrMaterial(geometry,primitive,attributes,unusedIor);
 }
+float3 RtrLabF0(uint code,float3 albedo){
+    if(code<230)return code/255.f;
+    // Fe, Au, Al, Cr, Cu, Pb, Pt, Ag. Unassigned codes use the generic conductor.
+    switch(code){
+        case 230:return float3(.56,.57,.58);
+        case 231:return float3(1,.71,.29);
+        case 232:return float3(.913,.922,.924);
+        case 233:return float3(.55,.556,.554);
+        case 234:return float3(.955,.638,.538);
+        case 235:return float3(.632,.626,.641);
+        case 236:return float3(.673,.637,.585);
+        case 237:return float3(.972,.96,.915);
+        default:return saturate(albedo);
+    }
+}
+// Use actual transformed edges, including mirrored/non-uniform instances. No tangent
+// streams on unrelated terrain and no extra buffer fetches for shadow candidates.
+float3 RtrLabNormal(float3 n,float3 e1,float3 e2,float2 d1,float2 d2,float2 rg){
+    float det=d1.x*d2.y-d1.y*d2.x;
+    float3 t=(e1*d2.y-e2*d1.y)*sign(det);
+    t-=n*dot(t,n);
+    float3 b=(e2*d1.x-e1*d2.x)*sign(det);
+    if(abs(det)<1e-15||dot(t,t)<1e-24)return n;
+    t=RtrNormalize(t);
+    float3 axis=cross(n,t);
+    float2 xy=rg*2-1;
+    return RtrNormalize(n*sqrt(saturate(1-dot(xy,xy)))+t*xy.x-axis*sign(dot(axis,b))*xy.y);
+}
+// Intersect the relief slab after triangle traversal. Preserve the triangle's depth,
+// coverage and transport origin; the hit UV drives *all* material texture lookups.
+float2 RtrReliefUv(int tex,float2 uv,float3 e1,float3 e2,float2 d1,float2 d2,float3 n,float3 ray,
+                    float distance,out float3 u,out float3 v,out float depth)
+{
+    u=0;v=0;depth=0;
+    float det=d1.x*d2.y-d1.y*d2.x;
+    if(distance>=24 || abs(det)<1.e-15 || any(uv<0) || any(uv>1))return uv;
+    float start=1-t_Textures[NonUniformResourceIndex(tex)].SampleLevel(s_TexturePolicy3,uv,0).a;
+    [branch]if(start<=0)return uv;
+    float3 tx=(e1*d2.y-e2*d1.y)/det,ty=(e2*d1.x-e1*d2.x)/det;
+    float3 dualU=cross(ty,n),dualV=cross(n,tx);
+    float area=dot(tx,dualU);
+    if(abs(area)<1.e-10)return uv;
+    float slab=.20*min(1.,min(length(tx),length(ty)))*(1-smoothstep(12.,24.,distance));
+    u=dualU*(slab/area);v=dualV*(slab/area);
+    float2 travel=float2(dot(ray,u),dot(ray,v))/max(.13,abs(dot(n,ray)));
+    uint w,h;t_Textures[NonUniformResourceIndex(tex)].GetDimensions(w,h);
+    float2 span=abs(travel)*float2(w,h);
+    float steps=clamp(ceil(max(span.x,span.y)),6.,48.);
+    if(max(span.x,span.y)<.125){depth=start;return uv;}
+    float2 endDepth=select(abs(travel)<1.e-8,float2(1,1),(step(0.,travel)-uv)/max(abs(travel),1.e-8));
+    float edge=min(abs(endDepth.x),abs(endDepth.y));
+    float lo=0,hi=0;
+    [loop]for(uint i=1;i<=48;++i){
+        hi=min(edge,i/steps);
+        float gap=1-t_Textures[NonUniformResourceIndex(tex)].SampleLevel(s_TexturePolicy3,uv+travel*hi,0).a-hi;
+        if(gap<=0||hi>=edge||hi>=1)break;
+        lo=hi;
+    }
+    [unroll]for(uint j=0;j<4;++j){
+        float mid=(lo+hi)*.5;
+        if(1-t_Textures[NonUniformResourceIndex(tex)].SampleLevel(s_TexturePolicy3,uv+travel*mid,0).a>mid)lo=mid;else hi=mid;
+    }
+    depth=hi;return saturate(uv+travel*hi);
+}
+float RtrReliefVisibility(RtrReceiver r,float3 direction){
+    float cosine=dot(r.geometricNormal,direction);
+    if(r.reliefDepth<.008||cosine<=0)return 1;
+    float2 travel=float2(dot(direction,r.reliefU),dot(direction,r.reliefV))/max(.08,cosine);
+    float obstruction=0;
+    [loop]for(uint i=1;i<=8;++i){
+        float rise=r.reliefDepth*(i/9.);
+        float2 p=r.uv+travel*rise;
+        if(any(p<=0)||any(p>=1))break;
+        float h=t_Textures[NonUniformResourceIndex(r.reliefTexture)].SampleLevel(s_TexturePolicy3,p,0).a;
+        obstruction=max(obstruction,h-1+r.reliefDepth-rise);
+        if(obstruction>.04)break;
+    }
+    return 1-.85*smoothstep(.006,.04,obstruction);
+}
 float3 RtrMappedNormal(ByteAddressBuffer vertices,GeometryData geom,uint3 tri,float3 bary,
         float3x3 objectToWorld,float3 normal,float2 uv,MaterialConstants mat,uint normalPolicy,uint instance){
     float4 tangent=Unpack_RGBA8_SNORM(vertices.Load(geom.tangentOffset+tri.x*4))*bary.x
@@ -298,10 +381,15 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
     // camera ray. A planar coordinate stays exact on axis-aligned box faces.
     precise float3 localHit = a + (attributes.x * (b-a) + attributes.y * (c-a));
     r.position=mul(inst.transform,float4(localHit,1));
-    r.uv=RtrUv(vertices,geom,tri.x)*bary.x+RtrUv(vertices,geom,tri.y)*bary.y+RtrUv(vertices,geom,tri.z)*bary.z;
+    float2 uv0=RtrUv(vertices,geom,tri.x),uv1=RtrUv(vertices,geom,tri.y),uv2=RtrUv(vertices,geom,tri.z);
+    r.uv=uv0*bary.x+uv1*bary.y+uv2*bary.z;
     float materialIor;uint alphaTestSource;
     MaterialConstants mat=RtrMaterial(geom,primitive,geometryAttributes,materialIor,alphaTestSource);
     bool masked=mat.domain==MaterialDomain_AlphaTested||mat.domain==MaterialDomain_TransmissiveAlphaTested;
+    [branch]if((geometryAttributes.normalPolicy&8)!=0 && (mat.flags&MaterialFlags_UseNormalTexture)!=0 && geom.texCoord1Offset!=0xffffffff){
+        r.reliefTexture=mat.normalTextureIndex;
+        r.uv=RtrReliefUv(r.reliefTexture,r.uv,edge0,edge1,uv1-uv0,uv2-uv0,r.geometricNormal,direction,distance,r.reliefU,r.reliefV,r.reliefDepth);
+    }
     float4 base=float4(mat.baseOrDiffuseColor,(masked?geometryAttributes.maskedOpacity:mat.opacity)*t_InstanceAttributes[instance].surfaceVisibility.x);
     if((mat.flags&MaterialFlags_UseBaseOrDiffuseTexture)!=0)
         base*=RtrSampleTexture(mat.baseOrDiffuseTextureIndex,r.uv,geometryAttributes.basePolicy);
@@ -319,7 +407,7 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
         coordinates=va.baseline*bary.x+vb.baseline*bary.y+vc.baseline*bary.z;
     }
     r.opacity=saturate(base.a);
-    if(g.fogControl.z>0)r.albedo=max(base.rgb,0);
+    if(g.fogControl.z>0||(g.grid.z&16)!=0||((geometryAttributes.ormPolicy|geometryAttributes.normalPolicy)&8)!=0)r.albedo=max(base.rgb,0);
     // A material with zero diffuse reflectance and authored emission is an
     // emissive-only receiver. Its host emission must not be relit or shadowed.
     r.diffuseWeight=all(mat.baseOrDiffuseColor==0)&&any(mat.emissiveColor>0)?0:1;
@@ -330,15 +418,22 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
         base*=RtrVertexColor(ca)*bary.x+RtrVertexColor(cb)*bary.y+RtrVertexColor(cc)*bary.z;}
     r.albedo=max(base.rgb,0);r.opacity=saturate(base.a);
 #endif
+    r.porosity=-1;
 #ifdef RTR_DIRECT_ONLY
-    if((g.grid.z&16)!=0){
+    if((g.grid.z&16)!=0||(geometryAttributes.ormPolicy&8)!=0){
 #endif
     r.roughness=mat.roughness;r.metalness=mat.metalness;r.transmission=mat.transmissionFactor;
+    float4 sampled=0;
     if((mat.flags&MaterialFlags_UseMetalRoughOrSpecularTexture)!=0&&(mat.flags&MaterialFlags_UseSpecularGlossModel)==0){
-        float4 sampled=RtrSampleTexture(mat.metalRoughOrSpecularTextureIndex,r.uv,geometryAttributes.ormPolicy);
+        sampled=RtrSampleTexture(mat.metalRoughOrSpecularTextureIndex,r.uv,geometryAttributes.ormPolicy);
         r.roughness*=sampled.g;r.metalness*=(mat.flags&MaterialFlags_MetalnessInRedChannel)!=0?sampled.r:sampled.b;}
     r.roughness=saturate(r.roughness);r.metalness=saturate(r.metalness);r.transmission=saturate(r.transmission);
-    if((g.grid.z&16)!=0)r.specularF0=lerp(float3(.04,.04,.04),saturate(base.rgb),r.metalness);
+    if((geometryAttributes.ormPolicy&8)!=0){
+        r.specularF0=RtrLabF0(uint(round(sampled.r*255)),base.rgb);
+        float code=round(sampled.a*255);
+        r.porosity=code<=64?code/64:0;
+        r.scattering=saturate((code-65)/190);
+    }else if((g.grid.z&16)!=0)r.specularF0=lerp(float3(.04,.04,.04),saturate(base.rgb),r.metalness);
 #ifdef RTR_DIRECT_ONLY
     }
 #else
@@ -346,7 +441,11 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
     r.transmission=saturate(r.transmission);
     r.diffuseWeight=(1-r.metalness)*(1-r.transmission);
 #endif
-    if((mat.flags&MaterialFlags_UseNormalTexture)!=0&&geom.tangentOffset!=0xffffffff)
+    if((geometryAttributes.normalPolicy&8)!=0 && (mat.flags&MaterialFlags_UseNormalTexture)!=0 && geom.texCoord1Offset!=0xffffffff){
+        float4 lab=RtrSampleTexture(mat.normalTextureIndex,r.uv,geometryAttributes.normalPolicy);
+        r.normal=RtrLabNormal(r.normal,edge0,edge1,uv1-uv0,uv2-uv0,lab.rg);
+        r.albedo*=lab.b;
+    }else if((mat.flags&MaterialFlags_UseNormalTexture)!=0&&geom.tangentOffset!=0xffffffff)
     {
         r.normal=RtrMappedNormal(vertices,geom,tri,bary,(float3x3)inst.transform,r.normal,r.uv,mat,geometryAttributes.normalPolicy,instance);
         if(dot(r.normal,r.geometricNormal)<0)r.normal=-r.normal;
@@ -1190,7 +1289,8 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
     float3 visibilityDelta=centerSupport?source.position.xyz-receiver.position:delta;
     float visibilityDistance=length(visibilityDelta);
     float3 direction=visibilityDistance>1e-5?visibilityDelta/visibilityDistance:receiver.normal;
-    bool outsideHemisphere=!insideSupport&&dot(receiver.normal,direction)<=(centerSupport?.0001:0);
+    float incidence=dot(receiver.normal,direction);
+    bool outsideHemisphere=!insideSupport&&incidence<=(centerSupport?.0001:0)&&receiver.scattering<=0;
 #ifdef RTR_POINT_SOURCE_TRACE
     if(outsideHemisphere){RTR_SOURCE_EVENT(256);}if(insideSupport){RTR_SOURCE_EVENT(512);}
     if(source.identity.x<=0){RTR_SOURCE_EVENT(1024);}
@@ -1260,6 +1360,10 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
 #if RTR_APERTURE_BUILD
     rtrHardWinner=max(rtrHardWinner,potential*rtrHardTap);
 #endif
+    [branch]if(!insideSupport&&any(contribution>0)){
+        if(receiver.reliefDepth>0)contribution*=RtrReliefVisibility(receiver,direction);
+        if(incidence<=0)contribution*=receiver.scattering*(.12+.38*abs(incidence));
+    }
     RTR_TIME_BEGIN(acc,rtrTimingLane) RtrAccumulate(allSources,source,contribution,slot);if(isDynamic)RtrAccumulate(dynamicSources,source,contribution,slot); RTR_TIME_END(acc,RTR_DETAIL(SourceAccumulate))
 }
 #ifdef RTR_CONTOUR_LIGHT_SET
@@ -1741,7 +1845,14 @@ float3 RtrReflectedLight(RtrReceiver hit,bool resolveLighting)
 
 float3 RtrReflectedSurface(RtrReceiver hit,bool resolveLighting)
 {
-    return hit.albedo*RtrReflectedLight(hit,resolveLighting);
+    float3 reflected=hit.albedo*RtrReflectedLight(hit,resolveLighting);
+    if(hit.porosity>=0){
+        GeometryData geom=t_Geometry[t_Instances[hit.instance].firstGeometryIndex+hit.geometry];
+        RtrGeometryAttributes mapping=t_GeometryBaselines[t_Instances[hit.instance].firstGeometryIndex+hit.geometry];
+        MaterialConstants mat=RtrMaterial(geom,hit.primitive,mapping);
+        if((mat.flags&MaterialFlags_UseEmissiveTexture)!=0)reflected+=mat.emissiveColor*RtrSampleTexture(mat.emissiveTextureIndex,hit.uv,mapping.emissivePolicy).rgb;
+    }
+    return reflected;
 }
 
 float3 RtrFilmScene(float3 origin,float3 direction,float reach,float sky,bool resolveLighting)
@@ -1893,7 +2004,7 @@ RTR_TIME_BEGIN(sunLight,rtrTimingLane)
                 float wet=g.fogControl.z*exposure;
                 [branch]if(wet>0){
                     // Roughness is the fallback proxy for absorption when the host has no porosity map.
-                    float porosity=receiver.roughness*receiver.roughness*(1-receiver.metalness);
+                    float porosity=receiver.porosity>=0?receiver.porosity:receiver.roughness*receiver.roughness*(1-receiver.metalness);
                     float film=wet*lerp(1,.80,porosity);
                     float filmRoughness=receiver.roughness*lerp(1,.64,film);
                     float wetF0=lerp(.18,.065,smoothstep(.25,.85,receiver.roughness));
@@ -1903,6 +2014,18 @@ RTR_TIME_BEGIN(sunLight,rtrTimingLane)
                     receiver.specularF0=lerp(receiver.specularF0,wetF0,film);
                 }
             }
+            // Trace one reflected ray only for a resolved, polished authored surface.
+            [branch]if(receiver.porosity>=0&&receiver.transmission<.01&&receiver.roughness<.48&&NoV>0&&influence>.01){
+                float3 direction=reflect(-view,receiver.normal);
+                float weight=(1-smoothstep(.16,.48,receiver.roughness))*(1-smoothstep(16.,36.,receiver.distance));
+                float nv=1-saturate(dot(view,receiver.normal));
+                float3 f=receiver.specularF0+(1-receiver.specularF0)*nv*nv*nv*nv*nv;
+                [branch]if(dot(direction,receiver.geometricNormal)>0&&max(f.x,max(f.y,f.z))*weight>.02){
+                    float3 scene=RtrFilmScene(receiver.position+receiver.geometricNormal*g.gi.z,direction,24.,0,false);
+                    rtrDirectionalSpecular+=scene*f*weight;
+                }
+            }
+            if(receiver.reliefDepth>0&&g.sun.w>0&&any(sunVisibility>0))sunVisibility*=RtrReliefVisibility(receiver,g.sun.xyz);
             if(g.sun.w>0&&any(sunVisibility>0))rtrDirectionalSpecular+=RtrDirectionalReflection(receiver,view,g.sun.xyz)*g.sunColor.rgb*sunVisibility*g.sun.w;
             if(g.moon.w>0&&any(moonVisibility>0))rtrDirectionalSpecular+=RtrDirectionalReflection(receiver,view,g.moon.xyz)*g.style.moonAndMode.rgb*moonVisibility*g.moon.w;
             rtrDirectionalSpecular*=influence;
@@ -1913,6 +2036,8 @@ RTR_TIME_BEGIN(sunLight,rtrTimingLane)
         float3 gain=response?RtrHostResponseGain(receiver,local,dynamic,staticCovered,sunVisibility,moonVisibility,skyBlocked)
             :RtrStyleGain(g.style,receiver.baseline,receiver.visibility,receiver.fog,local,dynamic,g.sun.w,sunVisibility,g.moon.w,moonVisibility);
         if(!response)gain=max(g.style.limits.x,gain-skyBlocked*receiver.baseline.y*(1-receiver.baseline.x)*receiver.visibility*(1-receiver.fog));
+        // Thin material returns a fraction of blocked diffuse light, not specular or emission.
+        gain+=receiver.scattering*.5*max(0,1-gain)*abs(dot(receiver.normal,g.sun.xyz))*saturate(g.sun.w);
         RtrPhoton(87,gain);
         RtrPhoton(88,float3(sunVisibility.x,moonVisibility.x,skyBlocked.x));
         RtrPhoton(89,float3(receiver.visibility,receiver.fog,receiver.diffuseWeight));

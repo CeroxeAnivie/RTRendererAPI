@@ -1157,6 +1157,8 @@ public:
             if (id < 0) continue;
             const auto& texture = m_textures.at(id);
             result[slot] = texture.u | (texture.v << 1) | ((texture.filter == 0 ? 1u : 0u) << 2);
+            // The independent shader masks sampler bits with 7. Bit 3 selects extended decoding.
+            if(material->second.labPbr && (slot==1 || slot==2))result[slot]|=8u;
         }
         return result;
     }
@@ -1950,6 +1952,7 @@ private:
     };
     struct MaterialEntry {
         uint32_t alphaTestSource=0;
+        bool labPbr=false;
         std::shared_ptr<Material> material;
         uint32_t surfaceSlot=~0u;
         std::array<int64_t, 4> textures{};
@@ -2100,7 +2103,7 @@ private:
     }
     static bool SameMaterial(const MaterialEntry& a,const MaterialEntry& b){
         const auto& x=*a.material;const auto& y=*b.material;
-        return a.textures==b.textures&&a.ior==b.ior&&a.alphaTestSource==b.alphaTestSource&&a.psdExclude==b.psdExclude&&a.psdDominant==b.psdDominant
+        return a.textures==b.textures&&a.ior==b.ior&&a.labPbr==b.labPbr&&a.alphaTestSource==b.alphaTestSource&&a.psdExclude==b.psdExclude&&a.psdDominant==b.psdDominant
             &&a.psdBlockMotionVectors==b.psdBlockMotionVectors&&a.boundary==b.boundary&&a.continuation==b.continuation&&a.priority==b.priority
             &&std::memcmp(&a.absorption,&b.absorption,sizeof(a.absorption))==0
             &&std::memcmp(&x.baseOrDiffuseColor,&y.baseOrDiffuseColor,sizeof(x.baseOrDiffuseColor))==0
@@ -2517,7 +2520,9 @@ private:
             material.transmissionFactor = reader.value<float>(); material.alphaCutoff = reader.value<float>();
             const auto blend = reader.value<uint32_t>(), coverage = reader.value<uint32_t>();
             material.doubleSided = (coverage & 1u) != 0;
-            entry.alphaTestSource = coverage >> 1;
+            entry.labPbr = (coverage & 0x100u)!=0;
+            if(entry.labPbr&&!m_externalTextureSampling)throw std::invalid_argument("LabPBR requires independent lighting");
+            entry.alphaTestSource = (coverage & ~0x100u) >> 1;
             // The private wire carries canonical linear radiance. Donut already
             // accepts float3 emission; do not quantize it back to a packed color.
             material.emissiveColor.x = reader.value<float>();
@@ -2856,7 +2861,7 @@ private:
                 if(removedMaterials.contains(name))
                     throw std::invalid_argument("Cannot remove a referenced material");
                 const auto& entry = FindMaterial(name, packet);
-                if (entry.textures[1] >= 0 && (!pending||!(pending.Layout()&2))&&mesh->buffers->tangentData.empty()
+                if (entry.textures[1] >= 0 && !entry.labPbr && (!pending||!(pending.Layout()&2))&&mesh->buffers->tangentData.empty()
                     && !mesh->buffers->hasAttribute(donut::engine::VertexAttribute::Tangent))
                     throw std::invalid_argument("Normal-mapped meshes require explicit tangents on the original scene path");
             };
@@ -2882,7 +2887,7 @@ private:
             // a missing vertex requirement; changed meshes are checked above.
             // Keep all material texture-ID validation before this fast path.
             const auto previous=m_materials.find(name);
-            if(entry.textures[1]<0 || (previous!=m_materials.end()&&previous->second.textures[1]>=0)) {
+            if(entry.textures[1]<0 || entry.labPbr || (previous!=m_materials.end()&&!previous->second.labPbr&&previous->second.textures[1]>=0)) {
                 m_referenceWork[1]+=users->second.size();
                 continue;
             }
