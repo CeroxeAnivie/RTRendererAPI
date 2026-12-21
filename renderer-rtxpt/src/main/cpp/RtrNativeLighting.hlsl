@@ -1033,6 +1033,14 @@ float3 RtrShadow(RtrReceiver receiver,float3 direction,float distance)
 struct RtrLobeAnchor {uint light;float3 position,normal,hard,soft;};
 static RtrLobeAnchor rtrLobes[8];
 #endif
+// The apparent size of a finite emitter is a display-space decision. Reducing
+// the ray grid must not turn a resolved penumbra into a binary centre shadow.
+float RtrEmitterResolveWeight(float distance)
+{
+    uint height=g.opticalViewport.y!=0?g.opticalViewport.y:g.grid.y;
+    return 1-smoothstep(.020,.031,distance/max(float(height),1.));
+}
+
 float3 RtrSupportShadow(RtrReceiver receiver,RtrSource source,float3 direction,float distance,uint visibilityMode,uint slot,
     float3 potential=0,float3 winner=0)
 {
@@ -1079,7 +1087,7 @@ float3 RtrSupportShadow(RtrReceiver receiver,RtrSource source,float3 direction,f
 #ifdef RTR_APERTURE_FIELD
         if(rtrUseMeasuredCenter)return center;
 #endif
-        float resolve=1-smoothstep(.020,.031,receiver.distance/max(float(g.grid.y),1.));
+        float resolve=RtrEmitterResolveWeight(receiver.distance);
         [branch]if(resolve>0){
 #if defined(RTR_APERTURE_FIELD) && defined(RTR_CONTOUR_GAIN_ONLY)
             float3 measured;
@@ -1648,7 +1656,7 @@ void RtrLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3 dynam
     int edge;float litScore;
     float fieldWeight=1;
 #ifdef RTR_CONTOUR_GAIN_ONLY
-    fieldWeight=1-smoothstep(.020,.031,receiver.distance/max(float(g.grid.y),1.));
+    fieldWeight=RtrEmitterResolveWeight(receiver.distance);
 #endif
     bool cached=fieldWeight>0&&primary&&hostTargetOnly&&rtrWatchLocal&&RtrReadAperture(receiver,softField,hardField,smooth,expectedCoverage,edge,litScore);
     if(cached&&fieldWeight<1)smooth=false;
