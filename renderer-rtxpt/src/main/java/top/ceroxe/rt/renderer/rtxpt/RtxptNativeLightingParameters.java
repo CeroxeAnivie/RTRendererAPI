@@ -19,6 +19,7 @@ final class RtxptNativeLightingParameters {
         if(camera.hasExactProjection()) {
             var exact=camera.exactProjection();
             if(plan.signals().contains(NativeLightingPlan.Signal.DIELECTRIC_REFINEMENT)
+                    ||plan.signals().contains(NativeLightingPlan.Signal.DIRECT_GAIN_REFINEMENT)
                     ||plan.signals().contains(NativeLightingPlan.Signal.DIRECT_SHADOW_CONTOURS)){
                 values[96]=exact.viewportWidth();values[97]=exact.viewportHeight();
             }

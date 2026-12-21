@@ -65,6 +65,13 @@ import java.util.List;
  * ray before using this tile; all included viewport rays share an entry plane.
  * Consumers without compact support can ignore negative pointers. The adapter may
  * omit this plane without an exact viewport or outside its supersampling budget.
+ * DIRECT_GAIN_REFINEMENT is a separate RGBA32_FLOAT atlas using the same positive
+ * pointer table and padded pixel addressing (no negative pointers). RGB is direct
+ * gain, never compact-encoded. A is camera-ray distance in world units; use RGB
+ * only for a positive distance matching the visible receiver at that pixel. Do not
+ * filter the atlas or apply the gain a second time. Missing atlas, pointer or hit
+ * leaves the ordinary reconstruction in effect. Requires an exact viewport at most
+ * four times the grid per axis and strictly larger on at least one axis.
  */
 public interface LightingFrameLease extends AutoCloseable {
     enum Format { RGBA16_FLOAT, RGBA32_UINT, RGBA32_FLOAT,RGBA8_UNORM }

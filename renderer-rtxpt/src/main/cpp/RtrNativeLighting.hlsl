@@ -87,8 +87,7 @@ void RtrPhoton(uint event,float3 value){
 }
 void RtrPhotonEnd(float3 gain){
     if(!rtrFollowPhoton)return;
-    uint local=rtrPhotonOverflow==0&&rtrPhotonCursor<RTR_PHOTON_CELL_CAPACITY-2
-        ?rtrPhotonCursor:RTR_PHOTON_CELL_CAPACITY-1;
+    uint local=rtrPhotonOverflow==0?rtrPhotonCursor:RTR_PHOTON_CELL_CAPACITY-1;
     RtrPhotonWrite(local,float4(gain,99));
 }
 #else
@@ -107,9 +106,19 @@ RWByteAddressBuffer u_Work : register(u4);
 #endif
 RWTexture2D<float4> u_DirectionalSpecular : register(u12);
 RWTexture2D<float4> u_SunEvidence : register(u13);
+RWTexture2D<float> u_ReliefDepth : register(u25);
 
 // Adapter-owned slot metadata: clamp U, clamp V, nearest. Material flags stay upstream-owned.
 float4 RtrSampleTexture(int textureIndex,float2 uv,uint policy){
+#ifdef RTR_PHOTON_X
+    if(rtrFollowPhoton){
+        uint width,height,levels;
+        t_Textures[NonUniformResourceIndex(textureIndex)].GetDimensions(0,width,height,levels);
+        RtrPhoton(136,float3(textureIndex,policy,0)); // explicit SampleLevel below
+        RtrPhoton(137,float3(width,height,levels));
+        RtrPhoton(138,float3(uv,0));
+    }
+#endif
     switch(policy&7){
         case 0:return t_Textures[NonUniformResourceIndex(textureIndex)].SampleLevel(s_TexturePolicy0,uv,0);
         case 1:return t_Textures[NonUniformResourceIndex(textureIndex)].SampleLevel(s_TexturePolicy1,uv,0);
@@ -267,12 +276,14 @@ float3 RtrLabNormal(float3 n,float3 e1,float3 e2,float2 d1,float2 d2,float2 rg){
 // Intersect the relief slab after triangle traversal. Preserve the triangle's depth,
 // coverage and transport origin; the hit UV drives *all* material texture lookups.
 float2 RtrReliefUv(int tex,float2 uv,float3 e1,float3 e2,float2 d1,float2 d2,float3 n,float3 ray,
-                    float distance,out float3 u,out float3 v,out float depth)
+                     float distance,out float3 u,out float3 v,out float depth)
 {
     u=0;v=0;depth=0;
     float det=d1.x*d2.y-d1.y*d2.x;
+    RtrPhoton(139,float3(tex,distance,det));
     if(distance>=24 || abs(det)<1.e-15 || any(uv<0) || any(uv>1))return uv;
     float start=1-t_Textures[NonUniformResourceIndex(tex)].SampleLevel(s_TexturePolicy3,uv,0).a;
+    RtrPhoton(140,float3(uv,start));
     [branch]if(start<=0)return uv;
     float3 tx=(e1*d2.y-e2*d1.y)/det,ty=(e2*d1.x-e1*d2.x)/det;
     float3 dualU=cross(ty,n),dualV=cross(n,tx);
@@ -282,8 +293,13 @@ float2 RtrReliefUv(int tex,float2 uv,float3 e1,float3 e2,float2 d1,float2 d2,flo
     u=dualU*(slab/area);v=dualV*(slab/area);
     float2 travel=float2(dot(ray,u),dot(ray,v))/max(.13,abs(dot(n,ray)));
     uint w,h;t_Textures[NonUniformResourceIndex(tex)].GetDimensions(w,h);
+#ifdef RTR_PHOTON_X
+    RtrPhoton(40,float3(w,h,start));
+#endif
     float2 span=abs(travel)*float2(w,h);
     float steps=clamp(ceil(max(span.x,span.y)),6.,48.);
+    RtrPhoton(141,float3(travel,steps));RtrPhoton(142,float3(span,slab));
+    RtrPhoton(143,u);RtrPhoton(144,v);
     if(max(span.x,span.y)<.125){depth=start;return uv;}
     float2 endDepth=select(abs(travel)<1.e-8,float2(1,1),(step(0.,travel)-uv)/max(abs(travel),1.e-8));
     float edge=min(abs(endDepth.x),abs(endDepth.y));
@@ -291,14 +307,17 @@ float2 RtrReliefUv(int tex,float2 uv,float3 e1,float3 e2,float2 d1,float2 d2,flo
     [loop]for(uint i=1;i<=48;++i){
         hi=min(edge,i/steps);
         float gap=1-t_Textures[NonUniformResourceIndex(tex)].SampleLevel(s_TexturePolicy3,uv+travel*hi,0).a-hi;
+        RtrPhoton(145,float3(i,hi,gap));
         if(gap<=0||hi>=edge||hi>=1)break;
         lo=hi;
     }
     [unroll]for(uint j=0;j<4;++j){
         float mid=(lo+hi)*.5;
         if(1-t_Textures[NonUniformResourceIndex(tex)].SampleLevel(s_TexturePolicy3,uv+travel*mid,0).a>mid)lo=mid;else hi=mid;
+        RtrPhoton(146,float3(j,lo,hi));
     }
-    depth=hi;return saturate(uv+travel*hi);
+    depth=hi;
+    return saturate(uv+travel*hi);
 }
 float RtrReliefVisibility(RtrReceiver r,float3 direction){
     float cosine=dot(r.geometricNormal,direction);
@@ -308,9 +327,11 @@ float RtrReliefVisibility(RtrReceiver r,float3 direction){
     [loop]for(uint i=1;i<=8;++i){
         float rise=r.reliefDepth*(i/9.);
         float2 p=r.uv+travel*rise;
+        RtrPhoton(149,float3(p,rise));
         if(any(p<=0)||any(p>=1))break;
         float h=t_Textures[NonUniformResourceIndex(r.reliefTexture)].SampleLevel(s_TexturePolicy3,p,0).a;
         obstruction=max(obstruction,h-1+r.reliefDepth-rise);
+        RtrPhoton(150,float3(i,h,obstruction));
         if(obstruction>.04)break;
     }
     return 1-.85*smoothstep(.006,.04,obstruction);
@@ -385,11 +406,25 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
     r.uv=uv0*bary.x+uv1*bary.y+uv2*bary.z;
     float materialIor;uint alphaTestSource;
     MaterialConstants mat=RtrMaterial(geom,primitive,geometryAttributes,materialIor,alphaTestSource);
+#ifdef RTR_PHOTON_X
+    RtrPhoton(30,float3(mat.baseOrDiffuseTextureIndex,mat.normalTextureIndex,mat.domain));
+    RtrPhoton(31,float3(mat.flags&255,geometryAttributes.normalPolicy,geometryAttributes.basePolicy));
+    RtrPhoton(151,float3((mat.flags>>8)&255,(mat.flags>>16)&255,mat.flags>>24));
+    RtrPhoton(152,float3(mat.metalRoughOrSpecularTextureIndex,geometryAttributes.ormPolicy,alphaTestSource));
+    RtrPhoton(153,edge0);RtrPhoton(154,edge1);RtrPhoton(155,float3(uv0,0));
+    RtrPhoton(156,float3(uv1,0));RtrPhoton(157,float3(uv2,0));RtrPhoton(158,r.geometricNormal);
+    RtrPhoton(32,float3(r.uv,materialIor));
+#endif
     bool masked=mat.domain==MaterialDomain_AlphaTested||mat.domain==MaterialDomain_TransmissiveAlphaTested;
+    r.reliefTexture=-1;
     [branch]if((geometryAttributes.normalPolicy&8)!=0 && (mat.flags&MaterialFlags_UseNormalTexture)!=0 && geom.texCoord1Offset!=0xffffffff){
         r.reliefTexture=mat.normalTextureIndex;
-        r.uv=RtrReliefUv(r.reliefTexture,r.uv,edge0,edge1,uv1-uv0,uv2-uv0,r.geometricNormal,direction,distance,r.reliefU,r.reliefV,r.reliefDepth);
+        r.uv=RtrReliefUv(r.reliefTexture,r.uv,edge0,edge1,uv1-uv0,uv2-uv0,r.geometricNormal,direction,distance,
+            r.reliefU,r.reliefV,r.reliefDepth);
     }
+#ifdef RTR_PHOTON_X
+    RtrPhoton(33,float3(r.uv,r.reliefDepth));
+#endif
     float4 base=float4(mat.baseOrDiffuseColor,(masked?geometryAttributes.maskedOpacity:mat.opacity)*t_InstanceAttributes[instance].surfaceVisibility.x);
     if((mat.flags&MaterialFlags_UseBaseOrDiffuseTexture)!=0)
         base*=RtrSampleTexture(mat.baseOrDiffuseTextureIndex,r.uv,geometryAttributes.basePolicy);
@@ -428,6 +463,11 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
         sampled=RtrSampleTexture(mat.metalRoughOrSpecularTextureIndex,r.uv,geometryAttributes.ormPolicy);
         r.roughness*=sampled.g;r.metalness*=(mat.flags&MaterialFlags_MetalnessInRedChannel)!=0?sampled.r:sampled.b;}
     r.roughness=saturate(r.roughness);r.metalness=saturate(r.metalness);r.transmission=saturate(r.transmission);
+#ifdef RTR_PHOTON_X
+    RtrPhoton(44,float3(r.roughness,r.metalness,r.transmission));
+    RtrPhoton(45,r.albedo);
+    RtrPhoton(159,sampled.rgb);RtrPhoton(160,float3(sampled.a,mat.roughness,mat.metalness));
+#endif
     if((geometryAttributes.ormPolicy&8)!=0){
         r.specularF0=RtrLabF0(uint(round(sampled.r*255)),base.rgb);
         float code=round(sampled.a*255);
@@ -443,6 +483,10 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
 #endif
     if((geometryAttributes.normalPolicy&8)!=0 && (mat.flags&MaterialFlags_UseNormalTexture)!=0 && geom.texCoord1Offset!=0xffffffff){
         float4 lab=RtrSampleTexture(mat.normalTextureIndex,r.uv,geometryAttributes.normalPolicy);
+#ifdef RTR_PHOTON_X
+        RtrPhoton(42,float3(lab.rg,lab.b));
+        RtrPhoton(161,float3(lab.a,r.reliefDepth,mat.normalTextureIndex));
+#endif
         r.normal=RtrLabNormal(r.normal,edge0,edge1,uv1-uv0,uv2-uv0,lab.rg);
         r.albedo*=lab.b;
     }else if((mat.flags&MaterialFlags_UseNormalTexture)!=0&&geom.tangentOffset!=0xffffffff)
@@ -450,7 +494,16 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
         r.normal=RtrMappedNormal(vertices,geom,tri,bary,(float3x3)inst.transform,r.normal,r.uv,mat,geometryAttributes.normalPolicy,instance);
         if(dot(r.normal,r.geometricNormal)<0)r.normal=-r.normal;
     }
+#ifdef RTR_PHOTON_X
+    RtrPhoton(34,r.normal);
+    RtrPhoton(35,r.albedo);
+    RtrPhoton(36,float3(r.roughness,r.metalness,r.transmission));
+    RtrPhoton(37,float3(r.reliefDepth,r.porosity,r.scattering));
+#endif
     RtrInstance data=t_InstanceAttributes[instance];r.visibility=data.rolesVisibility.y;r.fog=data.rolesVisibility.z;
+#ifdef RTR_PHOTON_X
+    RtrPhoton(38,float3(r.opacity,r.diffuseWeight,r.visibility));
+#endif
     r.coverageTraits=(masked||data.rolesVisibility.w!=0?RtrCoverageMoving:0u)
         |(masked&&(mat.flags&MaterialFlags_UseBaseOrDiffuseTexture)!=0?RtrCoverageTexturedMask:0u);
 #ifdef RTR_SECONDARY_GRASS_GAIN
@@ -531,18 +584,17 @@ bool RtrAcceptCandidateSurface(RtrInstance instance,uint primitive,float2 attrib
             RtrPhoton(74,float3(uv,geometryAttributes.basePolicy));
             RtrPhoton(75,float3(mat.baseOrDiffuseTextureIndex,mat.domain,mat.alphaCutoff));
 #endif
-#ifndef RTR_PHOTON_X
             // Texture-only cutouts ignore opacity textures and vertex alpha
             // when deciding acceptance. They need no RGB for a primary hit
             // or an opaque shadow; blended/transmissive shadows still do.
             if(alphaTestSource==2&&(role!=2||mat.domain==MaterialDomain_Opaque||mat.domain==MaterialDomain_AlphaTested)){
                 // Preserve the earlier zero-alpha rejection (including its
                 // exact cutoff rule) and the original comparison at equality.
+                RtrPhoton(63,float3(textureAlpha,mat.alphaCutoff,textureAlpha>=mat.alphaCutoff));
                 if(textureAlpha<mat.alphaCutoff)return false;
                 opaque=role==2;
                 return true;
             }
-#endif
 #ifdef RTR_PHOTON_X
             if(rtrFollowPhoton){
                 uint width,height;t_Textures[NonUniformResourceIndex(mat.baseOrDiffuseTextureIndex)].GetDimensions(width,height);
@@ -1291,6 +1343,10 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
     float3 direction=visibilityDistance>1e-5?visibilityDelta/visibilityDistance:receiver.normal;
     float incidence=dot(receiver.normal,direction);
     bool outsideHemisphere=!insideSupport&&incidence<=(centerSupport?.0001:0)&&receiver.scattering<=0;
+    RtrPhoton(162,float3(slot&2047,slot>>11,source.identity.w));
+    RtrPhoton(163,float3(incidence,insideSupport,outsideHemisphere));
+    RtrPhoton(164,direction);RtrPhoton(165,centerDelta);RtrPhoton(166,source.extent.xyz);
+    RtrPhoton(167,float3(distance,source.direction.w,source.color.w));RtrPhoton(168,source.color.rgb);
 #ifdef RTR_POINT_SOURCE_TRACE
     if(outsideHemisphere){RTR_SOURCE_EVENT(256);}if(insideSupport){RTR_SOURCE_EVENT(512);}
     if(source.identity.x<=0){RTR_SOURCE_EVENT(1024);}
@@ -1305,6 +1361,7 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
     if(source.position.w==2){float cosine=dot(source.direction.xyz,-direction);
         attenuation*=source.cone.x==source.cone.y?step(source.cone.y,cosine):smoothstep(source.cone.y,source.cone.x,cosine);}
     float3 contribution=source.color.rgb*source.color.w*attenuation;
+    RtrPhoton(169,contribution);
     if(!isLinear&&any(contribution>0))RtrLocalCandidate(RtrSparseEdgeKey(slot));
     // Coverage is a support property before visibility. A fully occluded static
     // source must still replace its baked host contribution, while a missing
@@ -1361,10 +1418,21 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
     rtrHardWinner=max(rtrHardWinner,potential*rtrHardTap);
 #endif
     [branch]if(!insideSupport&&any(contribution>0)){
-        if(receiver.reliefDepth>0)contribution*=RtrReliefVisibility(receiver,direction);
+        if(receiver.reliefDepth>0){
+            float relief=RtrReliefVisibility(receiver,direction);
+#if defined(RTR_PHOTON_X) && defined(RTR_PHOTON_REFERENCE_LOCAL)
+            relief=1;
+#endif
+            RtrPhoton(170,float3(relief,receiver.reliefDepth,incidence));
+            contribution*=relief;
+        }
         if(incidence<=0)contribution*=receiver.scattering*(.12+.38*abs(incidence));
     }
+    RtrPhoton(171,contribution);
     RTR_TIME_BEGIN(acc,rtrTimingLane) RtrAccumulate(allSources,source,contribution,slot);if(isDynamic)RtrAccumulate(dynamicSources,source,contribution,slot); RTR_TIME_END(acc,RTR_DETAIL(SourceAccumulate))
+#if defined(RTR_PHOTON_X) && RTR_MAX_COMPOSITION == 2 && RTR_LIGHT_GROUP_CAPACITY == 1
+    RtrPhoton(172,allSources.channels[0]);
+#endif
 }
 #ifdef RTR_CONTOUR_LIGHT_SET
 #include "RtrContourLights.hlsli"
@@ -1619,6 +1687,7 @@ void RtrLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3 dynam
 #define RTR_ANALYTIC_LIGHTS 1
 #endif
 #if RTR_ANALYTIC_LIGHTS
+    RtrPhoton(181,local);RtrPhoton(182,dynamic);
     uint count=asuint(g.farJitter.w);if(count<=1)return;
     RTR_TIME_BEGIN(analyticTime,rtrTimingLane)
     uint base=asuint(g.gi.w),stack[32],pending=0,next=asuint(g.sunColor.w);
@@ -1642,6 +1711,7 @@ void RtrLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3 dynam
             if(light.position.w==1)RtrLocalVisibility(RtrAnalyticEdgeKey(index),visibility,contribution);
             contribution*=visibility;}
         // SceneLight has no baked-baseline layer; its declared additive sources are dynamic.
+        RtrPhoton(183,contribution);
         local+=contribution;dynamic+=contribution;
     }
     RTR_TIME_END(analyticTime,RTR_DETAIL(Analytic))
@@ -1690,6 +1760,7 @@ float3 RtrHostLitResponse(RtrReceiver receiver,float3 local,float3 dynamic,bool 
     }else{
         targetSky*=1-saturate((1-receiver.baseline.x)*skyBlocked);
     }
+    RtrPhoton(173,targetLocal);RtrPhoton(174,targetSky);
     float3 response;
     [unroll]for(uint channel=0;channel<3;channel++)
         response[channel]=RtrHostResponseSample(channel,float2(targetLocal[channel],targetSky[channel]));
@@ -1699,6 +1770,9 @@ float3 RtrHostResponseGain(RtrReceiver receiver,float3 local,float3 dynamic,bool
 {
     float3 baselineResponse=g.style.moonAndMode.w==4?RtrVertexBaselineResponse(receiver):RtrHostResponseSampleRgb(receiver.baseline);
     float3 targetResponse=RtrHostLitResponse(receiver,local,dynamic,staticCovered,sunVisibility,moonVisibility,skyBlocked);
+    RtrPhoton(175,baselineResponse);RtrPhoton(176,targetResponse);
+    RtrPhoton(177,float3(g.style.limits.xy,g.style.moonAndMode.w));
+    RtrPhoton(178,sunVisibility);RtrPhoton(179,moonVisibility);RtrPhoton(180,skyBlocked);
     float3 gain;
     [unroll]for(uint channel=0;channel<3;channel++){
         float before=baselineResponse[channel];
@@ -1742,6 +1816,11 @@ bool RtrSunIsPrimary()
 
 void RtrStoreSunEvidence(uint2 pixel,bool valid,RtrReceiver receiver)
 {
+    // Keep zero-depth relief texels eligible: they can sit immediately beside
+    // a deep intersection. Negative means no eligible receiver, not a hole.
+    if((g.grid.z&512)!=0)
+        u_ReliefDepth[pixel]=valid&&receiver.reliefTexture>=0&&receiver.distance<24&&receiver.opacity>=.99
+            &&receiver.transmission<.01&&receiver.diffuseWeight>0?receiver.reliefDepth:-1;
     if((g.grid.z&(32|256))!=0)
         u_SunEvidence[pixel]=valid&&rtrSunClass!=0?float4(receiver.distance*rtrSunClass,receiver.geometricNormal):0;
 }
@@ -1996,6 +2075,7 @@ RTR_TIME_BEGIN(sunLight,rtrTimingLane)
         }
 #if !defined(RTR_CONTOUR_GAIN_ONLY) && !defined(RTR_SECONDARY_GRASS_GAIN)
         if((g.grid.z&16)!=0){
+#ifndef RTR_DISPLAY_RECEIVER
             float3 view=RtrNormalize(g.cameraNear.xyz-receiver.position);
             float influence=saturate(receiver.visibility)*(1-saturate(receiver.fog));
             float NoV=dot(receiver.geometricNormal,view);
@@ -2025,11 +2105,25 @@ RTR_TIME_BEGIN(sunLight,rtrTimingLane)
                     rtrDirectionalSpecular+=scene*f*weight;
                 }
             }
-            if(receiver.reliefDepth>0&&g.sun.w>0&&any(sunVisibility>0))sunVisibility*=RtrReliefVisibility(receiver,g.sun.xyz);
+#endif
+            // This visibility also contributes to host diffuse response. Keep
+            // it in the display-centre pass even though it emits no reflection.
+            if(receiver.reliefDepth>0&&g.sun.w>0&&any(sunVisibility>0)){
+                float reliefVisibility=RtrReliefVisibility(receiver,g.sun.xyz);
+#ifdef RTR_PHOTON_X
+                RtrPhoton(91,float3(reliefVisibility,receiver.reliefDepth,receiver.distance));
+#endif
+                sunVisibility*=reliefVisibility;
+            }
+#ifndef RTR_DISPLAY_RECEIVER
             if(g.sun.w>0&&any(sunVisibility>0))rtrDirectionalSpecular+=RtrDirectionalReflection(receiver,view,g.sun.xyz)*g.sunColor.rgb*sunVisibility*g.sun.w;
             if(g.moon.w>0&&any(moonVisibility>0))rtrDirectionalSpecular+=RtrDirectionalReflection(receiver,view,g.moon.xyz)*g.style.moonAndMode.rgb*moonVisibility*g.moon.w;
             rtrDirectionalSpecular*=influence;
+#endif
         }
+#ifdef RTR_PHOTON_X
+        RtrPhoton(90,float3(sunVisibility.x,moonVisibility.x,receiver.fog));
+#endif
 #endif
         RTR_TIME_BEGIN(sky,rtrTimingLane) float3 skyBlocked=RtrDiffuseSkyBlocked(receiver); RTR_TIME_END(sky,RTR_DETAIL(Sky))
         RTR_TIME_BEGIN(response,rtrTimingLane)

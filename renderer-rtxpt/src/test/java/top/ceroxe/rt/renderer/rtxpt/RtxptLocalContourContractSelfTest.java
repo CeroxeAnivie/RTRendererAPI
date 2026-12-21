@@ -32,7 +32,22 @@ public final class RtxptLocalContourContractSelfTest {
         try { new RtxptLightingFrameLease(0,packet); } catch (IllegalStateException expected) { return; }
         throw new AssertionError("Contour plane accepted under the wrong signal mask");
     }
+    private static void directRefinementPacket(){
+        var request=plan(Set.of(Signal.DIRECT_GAIN,Signal.NORMAL_DISTANCE,Signal.DIRECT_GAIN_REFINEMENT));
+        if(request.signalMask()!=517)throw new AssertionError("Unexpected direct refinement mask");
+        long[] packet={2,0,11,12,13,42,32,24,517,100,1,2,7,0,0,3,
+                0,1,32*24*8,1000,2,3,32*24*16,1001,9,3,32*24*16,1002,0,Float.floatToRawIntBits(1.f)};
+        var plane=new RtxptLightingFrameLease(0,packet).frame().planes().getLast();
+        if(plane.signal()!=Signal.DIRECT_GAIN_REFINEMENT||plane.format()!=LightingFrameLease.Format.RGBA32_FLOAT)
+            throw new AssertionError("Direct refinement packet lost its layout");
+        packet[25]=1;
+        try { new RtxptLightingFrameLease(0,packet); } catch (IllegalStateException expected) { return; }
+        throw new AssertionError("Atlas cannot use half precision pointers");
+    }
     public static void main(String[] args) {
+        rejects(Set.of(Signal.DIRECT_GAIN_REFINEMENT));
+        rejects(Set.of(Signal.DIRECT_GAIN,Signal.DIRECT_GAIN_REFINEMENT));
+        directRefinementPacket();
         if (plan(Set.of(Signal.DIRECT_GAIN, Signal.DIRECT_SHADOW_CONTOURS)).signalMask() != 257
                 || plan(Set.of(Signal.DIRECT_GAIN, Signal.SUN_SHADOW_PENUMBRA)).signalMask() != 33)
             throw new AssertionError("Unexpected contour signal mask");

@@ -6,7 +6,7 @@
 #include "rtxpt_gpu_profile.h"
 
 // Lighting packets share one fence pair across all published signal planes.
-inline constexpr size_t RtrLightingSignalCount=9;
+inline constexpr size_t RtrLightingSignalCount=10;
 
 class RtrSignalFrameRing {
     struct FrameMetadata {

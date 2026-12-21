@@ -24,7 +24,9 @@ public record NativeLightingPlan(int width,int height,Set<Signal> signals,int gi
          * pair = (darkX+1)+3*(darkY+1)+9*step, dark relative to the texel, step = +X,-X,+Y,-Y (0..3).
          * The two samples straddle this finite projected segment on the same receiver. For R &gt;= 2 read
          * the display footprint described by {@link LightingFrameLease} instead of interpreting the edge fields. */
-        DIRECT_SHADOW_CONTOURS
+        DIRECT_SHADOW_CONTOURS,
+        /** Sparse unencoded direct gain at display pixel centres on relief surfaces; see {@link LightingFrameLease}. */
+        DIRECT_GAIN_REFINEMENT
     }
     public enum DirectAlphaMode {
         /** Alpha is receiver opacity, zero for a missing receiver. */
@@ -97,6 +99,8 @@ public record NativeLightingPlan(int width,int height,Set<Signal> signals,int gi
         if(signals.isEmpty())throw new IllegalArgumentException("Request at least one lighting signal");
         if(signals.contains(Signal.DIELECTRIC_REFINEMENT)&&!signals.contains(Signal.DIELECTRIC_RADIANCE))
             throw new IllegalArgumentException("Dielectric refinement supplements DIELECTRIC_RADIANCE");
+        if(signals.contains(Signal.DIRECT_GAIN_REFINEMENT)&&(!signals.contains(Signal.DIRECT_GAIN)||!signals.contains(Signal.NORMAL_DISTANCE)||giSamples!=0))
+            throw new IllegalArgumentException("Direct gain refinement requires DIRECT_GAIN, NORMAL_DISTANCE and zero GI samples");
         if(signals.contains(Signal.DIRECTIONAL_SPECULAR)&&!signals.contains(Signal.DIRECT_GAIN))
             throw new IllegalArgumentException("Directional specular reuses the visibility queries of DIRECT_GAIN");
         if(signals.contains(Signal.DIRECT_SHADOW_CONTOURS)&&(!signals.contains(Signal.DIRECT_GAIN)||signals.contains(Signal.SUN_SHADOW_PENUMBRA)))

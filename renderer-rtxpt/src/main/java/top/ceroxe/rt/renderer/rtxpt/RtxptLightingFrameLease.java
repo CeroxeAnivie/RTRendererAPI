@@ -45,6 +45,8 @@ final class RtxptLightingFrameLease implements LightingFrameLease {
             var format=switch(Math.toIntExact(data[i+1])){case 1->Format.RGBA16_FLOAT;case 2->Format.RGBA32_UINT;case 3->Format.RGBA32_FLOAT;case 4->Format.RGBA8_UNORM;default->throw new IllegalStateException("Unknown signal format");};
             if((signal==NativeLightingPlan.Signal.DIELECTRIC_RADIANCE||signal==NativeLightingPlan.Signal.DIELECTRIC_REFINEMENT)&&format!=Format.RGBA32_FLOAT)
                 throw new IllegalStateException("Dielectric radiance requires an RGBA32_FLOAT plane");
+            if(signal==NativeLightingPlan.Signal.DIRECT_GAIN_REFINEMENT&&(format!=Format.RGBA32_FLOAT||(data[8]&5)!=5))
+                throw new IllegalStateException("Direct refinement requires RGBA32_FLOAT, direct gain and normal/distance");
             planes.add(new Plane(signal,format,data[i+2],data[i+3]));
         }
         if(planeMask!=data[8])throw new IllegalStateException("Native lighting planes do not match the packet mask");

@@ -7,7 +7,11 @@ static float rtrKnownCoverage=0;
 static float3 rtrReceiverDx=0,rtrReceiverDy=0;
 bool RtrCoverageEnabled(){return g.style.limits.w>=2;}
 float3 RtrCameraDirection(float2 pixel){
+#ifdef RTR_DISPLAY_RECEIVER
+    float2 ndc=pixel/float2(g.opticalViewport.xy)*float2(2,-2)+float2(-1,1)+g.farJitter.yz;
+#else
     float2 ndc=pixel/float2(g.grid.xy)*float2(2,-2)+float2(-1,1)+g.farJitter.yz;
+#endif
     float4 a=mul(g.inverseClip,float4(ndc,g.cameraNear.w,1)),b=mul(g.inverseClip,float4(ndc,g.farJitter.x,1));
     return RtrNormalize(mul((float3x3)g.cameraToWorld,b.xyz/b.w-a.xyz/a.w));
 }

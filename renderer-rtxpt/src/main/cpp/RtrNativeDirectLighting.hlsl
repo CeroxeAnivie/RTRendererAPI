@@ -2,6 +2,15 @@
 // initialized here for independent transport passes (e.g. dielectric flux).
 #define RTR_DIRECT_ONLY 1
 #define RTR_NATIVE_LIGHTING_LIBRARY
+#ifdef RTR_PHOTON_X
+#ifndef RTR_PHOTON_CELL_CAPACITY
+#define RTR_PHOTON_CELL_CAPACITY 4096
+#endif
+#ifndef RTR_PHOTON_TRACE_WIDTH
+#define RTR_PHOTON_TRACE_WIDTH 854
+#endif
+#define RTR_PHOTON_RESERVED_ROWS ((RTR_PHOTON_WIDTH*RTR_PHOTON_HEIGHT*RTR_PHOTON_CELL_CAPACITY+RTR_PHOTON_TRACE_WIDTH-1)/RTR_PHOTON_TRACE_WIDTH)
+#endif
 #include "RtrNativeLighting.hlsl"
 
 
@@ -26,9 +35,15 @@ void main(uint2 pixel:SV_DispatchThreadID
 #endif
     uint2 cell=pixel-uint2(RTR_PHOTON_X,RTR_PHOTON_Y);
     rtrFollowPhoton=all(cell<uint2(RTR_PHOTON_WIDTH,RTR_PHOTON_HEIGHT));
+#ifdef RTR_PHOTON_GRID_WIDTH
+    rtrFollowPhoton=rtrFollowPhoton&&all(g.grid.xy==uint2(RTR_PHOTON_GRID_WIDTH,RTR_PHOTON_GRID_HEIGHT));
+#endif
     rtrPhotonRow=cell.x+cell.y*RTR_PHOTON_WIDTH;
     rtrPhotonCursor=0;rtrPhotonOverflow=0;rtrPhotonSample=0;
     RtrPhoton(1,float3(pixel,1));
+    RtrPhoton(130,float3(g.grid.xy,RTR_PHOTON_RESERVED_ROWS));
+    RtrPhoton(131,float3(g.grid.z,g.style.moonAndMode.w,g.farJitter.x));
+    RtrPhoton(132,float3(g.farJitter.yz,0));
 #endif
     RtrSetSourcePixel(pixel);
 #ifdef RTR_APERTURE_FIELD
@@ -44,6 +59,9 @@ void main(uint2 pixel:SV_DispatchThreadID
     RtrPhoton(3,float3(receiver.instance,receiver.geometry,receiver.primitive));
     RtrPhoton(4,receiver.position-g.cameraNear.xyz);
     RtrPhoton(5,receiver.normal);
+    RtrPhoton(133,receiver.geometricNormal);
+    RtrPhoton(134,float3(receiver.uv,receiver.distance));
+    RtrPhoton(135,float3(receiver.barycentrics,receiver.coverageTraits));
 #ifdef RTR_SPARSE_VISIBILITY
     RtrBeginVisibility(pixel,receiver);
 #endif
@@ -59,7 +77,7 @@ void main(uint2 pixel:SV_DispatchThreadID
         RtrPhotonEnd(gain);
 #ifdef RTR_PHOTON_X
         // Reserve the photon event rectangle only in the isolated trace binary.
-        if(pixel.y<RTR_PHOTON_RESERVED_ROWS)
+        if(pixel.y>=RTR_PHOTON_RESERVED_ROWS)
 #endif
         {
             float4 direct=float4(gain,RtrDirectAlpha(valid,receiver.opacity));
