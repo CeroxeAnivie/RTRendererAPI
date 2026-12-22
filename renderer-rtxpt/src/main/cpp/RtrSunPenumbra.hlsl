@@ -98,29 +98,84 @@ bool FitEdge(int2 cell,int2 tileOrigin,uint candidates,out float2 axis,out float
 
 #include "RtrSecondaryGrass.hlsli"
 
+// Own only the +X and +Y links. Adjacent cells read the same crossing even
+// across work groups. Eight subdivisions, stored as nine exact binary bits.
+// Binary search each transition unless foreshortening can hide a full block
+// between taps: then sample the interior, including gaps next to the edge.
+float4 SegmentEvidence(uint2 pixel,int2 cell,float4 center)
+{
+    if(center.x==0)return center;
+    float side=sign(center.x);
+    float3 light=RtrSunIsPrimary()?g.sun.xyz:g.moon.xyz;
+    float3 position=ReceiverRelative(pixel,abs(center.x));
+    float2 profiles=0;
+    float radius=0;
+    [loop]for(uint axis=0;axis<2;axis++){
+        int2 step=offsets[axis*2];
+        float4 other=Evidence(cell+step);
+        if(other.x==0||dot(center.yzw,other.yzw)<.995)continue;
+        bool crossing=other.x*side<0;
+        bool adjacent=Evidence(cell-step).x*side<0||Evidence(cell+2*step).x*side<0;
+        if(!crossing&&!adjacent)continue;
+        float3 end=ReceiverRelative(pixel+step,abs(other.x));
+        float3 delta=end-position;
+        if(abs(dot(delta,center.yzw))>.045*length(delta)+1e-5)continue;
+        float span=length(cross(delta,light));
+        bool multiple=span>1.;
+        if(!crossing&&!multiple)continue;
+        // Interpolate in screen space with reciprocal camera-space depth.
+        float3 forward=mul((float3x3)g.cameraToWorld,float3(0,0,-1));
+        float z0=dot(position,forward),z1=dot(end,forward);
+        uint mask=other.x>0?256:0;
+        uint lo=0,hi=8;
+        float blocker=0;
+        [loop]for(uint i=1;i<=(multiple?7:3);i++){
+            uint k=multiple?i:(lo+hi)/2;
+            float t=k*z0/((8-k)*z1+k*z0);
+            float3 p=g.cameraNear.xyz+position+delta*t;
+            float hit=NearestOpaqueBlocker(p,center.yzw,light);
+            if(hit>0)blocker=hit;
+            if(multiple){if(hit==0)mask|=1u<<k;}
+            else if((hit==0)==(side>0))lo=k;else hi=k;
+        }
+        if(!multiple)mask=side>0?(1u<<hi)-1u:512u-(1u<<hi);
+        if(side>0)mask|=1u;
+        if(mask==0||mask==511)continue;
+        profiles[axis]=float(mask);
+        if(blocker>0)radius=max(radius,blocker*g.fogControl.y/max(span,1e-6));
+    }
+    if(all(profiles==0))return float4(side,0,0,0);
+    return float4(side*1.5,min(radius,3.),profiles);
+}
+
 float4 RtrSunContour(uint2 pixel,uint2 local,uint lane,uint2 group)
 {
     bool inside=all(pixel<g.grid.xy);
-    if(g.fogControl.y<=0||(g.sun.w<=0&&g.moon.w<=0))return 0;
+    if(g.fogControl.y<=0||(g.sun.w<=0&&g.moon.w<=0)){
+        float4 face=t_SunEvidence.Load(int3(pixel,0));
+        return face.x==0&&face.y<=-5?face:0;
+    }
     // Halo lets an edge just outside the output tile influence both sides.
     // Four coalesced evidence loads/lane, no intermediate texture or extra pass.
     RTR_TIME_BEGIN(evidenceLoad,rtrTimingTile&&lane==0)
     int2 tileOrigin=int2(group)*8-4;
-    bool taggedEvidence=(g.grid.z&256)!=0;
+    // RtrStoreSunEvidence writes signed distance and a world normal. Bit
+    // 256 requests contour processing, not a different producer layout.
     [unroll]for(uint row=0;row<4;row++){
         uint index=lane+row*64;
         int2 q=tileOrigin+int2(index&15,index>>4);
         float4 value=0;
         if(all(q>=0)&&all(q<int2(g.grid.xy)))value=t_SunEvidence.Load(int3(q,0));
-        if(taggedEvidence&&value.x>0){
-            int tag=int(value.w),sunSide=(tag&3)-1;
-            value=float4(value.x*sunSide,RtrEdgeNormalDecode(value.yz));
-        }
         evidence[index]=value;
     }
     if(lane==0)selected=0xffffffff;
     GroupMemoryBarrierWithGroupSync();
     RTR_TIME_END(evidenceLoad,EdgeEvidence)
+    // Keep the existing 3x3 cutout packet producer on its native grid.
+    if((g.grid.z&256)!=0&&all(g.opticalViewport.xy>g.grid.xy)&&any((g.opticalViewport.xy+2)/3!=g.grid.xy)){
+        int2 sampleCell=int2(local)+4;
+        return inside?SegmentEvidence(pixel,sampleCell,Evidence(sampleCell)):0;
+    }
     RTR_TIME_BEGIN(scan,rtrTimingTile&&lane==0)
     uint laneBest=0xffffffff;
     [unroll]for(uint row=0;row<4;row++){
@@ -138,7 +193,7 @@ float4 RtrSunContour(uint2 pixel,uint2 local,uint lane,uint2 group)
     int2 cell=int2(local)+4;
     float4 center=Evidence(cell);
     float state=sign(center.x);
-    if(selected==0xffffffff)return float4(state,0,0,0);
+    if(selected==0xffffffff)return center.x==0?center:float4(state,0,0,0);
     if(lane==0){
         int2 owner=int2(selected&15,(selected>>4)&15);
         float2 axis;float offset;float3 worldStep;
@@ -217,6 +272,7 @@ float4 RtrSunContour(uint2 pixel,uint2 local,uint lane,uint2 group)
     }
     GroupMemoryBarrierWithGroupSync();
     if(!inside)return 0;
+    if(center.x==0)return center;
     RTR_TIME_BEGIN(validate,rtrTimingLane)
     float4 output=float4(state,0,0,0);
     float2 axis=selectedEdge.zw;

@@ -1041,6 +1041,20 @@ float RtrEmitterResolveWeight(float distance)
     return 1-smoothstep(.020,.031,distance/max(float(height),1.));
 }
 
+// Keep a resolved box aperture near the source, even for a distant camera.
+// Fade the extra work when the projected diameter becomes subpixel or the
+// source subtends a small angle at the receiver (distance in source radii).
+float RtrNearFieldWeight(float eyeDistance,float sourceDistance,float radius)
+{
+    float height=g.opticalViewport.y!=0?g.opticalViewport.y:g.grid.y;
+    float diameter=radius*height/max(eyeDistance*abs(g.inverseClip[1][1]),1e-5);
+    return smoothstep(1.,4.,diameter)*(1.-smoothstep(4.*radius,8.*radius,sourceDistance));
+}
+
+// Tangential offsets from the tap to the centre of its own emitter. Never
+// send absolute positions through the half-precision contour output.
+static float3 rtrEmitterFace;
+
 float3 RtrSupportShadow(RtrReceiver receiver,RtrSource source,float3 direction,float distance,uint visibilityMode,uint slot,
     float3 potential=0,float3 winner=0)
 {
@@ -1088,6 +1102,10 @@ float3 RtrSupportShadow(RtrReceiver receiver,RtrSource source,float3 direction,f
         if(rtrUseMeasuredCenter)return center;
 #endif
         float resolve=RtrEmitterResolveWeight(receiver.distance);
+        if(visibilityMode==1){
+            float inscribed=min(source.extent.x,min(source.extent.y,source.extent.z));
+            if(inscribed>0)resolve=max(resolve,RtrNearFieldWeight(receiver.distance,distance,inscribed));
+        }
         [branch]if(resolve>0){
 #if defined(RTR_APERTURE_FIELD) && defined(RTR_CONTOUR_GAIN_ONLY)
             float3 measured;
@@ -1346,6 +1364,14 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
     // A receiver outside a box must keep the hemisphere and occlusion tests.
     // Inflating the box turns adjacent, non-emissive faces into full-bright contacts.
     bool insideSupport=centerSupport&&(visibilityMode==2?length(centerDelta)<=visibilityRadius+.005:all(abs(centerDelta)<=source.extent.xyz));
+    if(insideSupport&&visibilityMode==1&&all(source.extent.xyz==.5)&&rtrWatchLocal){
+        float3 n=abs(receiver.geometricNormal);
+        if(dot(receiver.geometricNormal,centerDelta)<-.4999){
+            if(n.x>.99999)rtrEmitterFace=float3(-5,centerDelta.yz);
+            if(n.y>.99999)rtrEmitterFace=float3(-6,centerDelta.xz);
+            if(n.z>.99999)rtrEmitterFace=float3(-7,centerDelta.xy);
+        }
+    }
     float3 visibilityDelta=centerSupport?source.position.xyz-receiver.position:delta;
     float visibilityDistance=length(visibilityDelta);
     float3 direction=visibilityDistance>1e-5?visibilityDelta/visibilityDistance:receiver.normal;
@@ -1829,8 +1855,11 @@ void RtrStoreSunEvidence(uint2 pixel,bool valid,RtrReceiver receiver)
     if((g.grid.z&512)!=0)
         u_ReliefDepth[pixel]=valid&&receiver.reliefTexture>=0&&receiver.distance<24&&receiver.opacity>=.99
             &&receiver.transmission<.01&&receiver.diffuseWeight>0?receiver.reliefDepth:-1;
-    if((g.grid.z&(32|256))!=0)
-        u_SunEvidence[pixel]=valid&&rtrSunClass!=0?float4(receiver.distance*rtrSunClass,receiver.geometricNormal):0;
+    if((g.grid.z&(32|256))!=0){
+        float4 evidence=valid&&rtrSunClass!=0?float4(receiver.distance*rtrSunClass,receiver.geometricNormal):0;
+        if(valid&&rtrEmitterFace.x!=0)evidence=float4(0,rtrEmitterFace);
+        u_SunEvidence[pixel]=evidence;
+    }
 }
 
 float3 RtrDiffuseSkyBlocked(RtrReceiver receiver)
@@ -2024,6 +2053,7 @@ void RtrResetDirectEvidence()
 #endif
     rtrDirectionalSpecular=0;
     rtrSunClass=0;
+    rtrEmitterFace=0;
     rtrLocalKey=0;rtrLocalSide=0;rtrWatchLocal=false;rtrLitHint=0;rtrLitScore=0;
 #ifdef RTR_POINT_SOURCE_TRACE
     rtrDirectEntered=true;
