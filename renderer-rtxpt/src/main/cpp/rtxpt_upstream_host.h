@@ -894,6 +894,7 @@ public:
     void PrewarmDirectChannelMaximum() {
         if (!m_adapterShaders || !lighting.layout)
             throw std::logic_error("Submit a native lighting frame before prewarming variants");
+        if(RtrSparseLighting::ChannelExecutorEnabled())sparse.regionScatter.Prepare(GetDevice(),*m_adapterShaders);
         lighting.PrewarmDirectChannelMaximum(GetDevice(), *m_adapterShaders, m_bindlessLayout,HasAuthoritativeVisibility());
     }
 

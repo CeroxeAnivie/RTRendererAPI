@@ -14,7 +14,10 @@
 #define RTR_SHADOW_RECTANGLE 1
 #endif
 #include "RtrNativeLighting.hlsl"
+#include "RtrSunSegment.hlsli"
 
+// Internal queue only. Grid dimensions are capped at 16384; atlas pointers stay numeric.
+static const uint ShadowJob=0x80000000u;
 RWTexture2D<float4> u_Refinement : register(u17);
 uint2 AtlasPosition(uint index){return uint2(index%g.grid.x,index/g.grid.x);}
 uint HeaderCount(){return (g.grid.x*g.grid.y+3)/4;}
@@ -22,6 +25,7 @@ uint HeaderCount(){return (g.grid.x*g.grid.y+3)/4;}
 Texture2D<float4> t_Gain : register(t17);
 Texture2D<float> t_Depth : register(t18);
 Texture2D<float4> t_Receiver : register(t19);
+Texture2D<float4> t_Contours : register(t20);
 RWByteAddressBuffer u_Jobs : register(u18);
 RWByteAddressBuffer u_Dispatch : register(u19);
 static const uint PriorityBins=16;
@@ -31,6 +35,22 @@ uint TileOffset(uint tile){return 4*(4+g.opticalViewport.z+PriorityBins*tile);}
 
 #if RTR_RELIEF_PASS == 0
 groupshared uint tileHistogram[PriorityBins];
+bool HasInteriorShadow(int2 cell){
+    if((g.grid.z&256u)==0)return false;
+    // Links are owned by their lower-index endpoint. Both endpoint cells
+    // contain display centres between the taps, including across tile edges.
+    float4 here=t_Contours.Load(int3(cell,0));
+    if(RtrInteriorShadow(here.x,here.z)||RtrInteriorShadow(here.x,here.w))return true;
+    if(cell.x>0){
+        float4 left=t_Contours.Load(int3(cell-int2(1,0),0));
+        if(RtrInteriorShadow(left.x,left.z))return true;
+    }
+    if(cell.y>0){
+        float4 above=t_Contours.Load(int3(cell-int2(0,1),0));
+        if(RtrInteriorShadow(above.x,above.w))return true;
+    }
+    return false;
+}
 uint DirectPriority(int2 cell){
     float depth=t_Depth.Load(int3(cell,0));
     if(depth<0)return 0;
@@ -72,8 +92,11 @@ void main(uint2 thread:SV_DispatchThreadID,uint lane:SV_GroupIndex){
         [loop]for(uint k=0;k<4;k++){
             uint index=header*4+k;
             if(index>=g.grid.x*g.grid.y)break;
-            uint priority=DirectPriority(AtlasPosition(index));
-            if(priority){flags[k]=priority;InterlockedAdd(tileHistogram[priority-1],1);}
+            int2 cell=int2(AtlasPosition(index));
+            bool shadow=HasInteriorShadow(cell);
+            uint priority=shadow?PriorityBins:DirectPriority(cell);
+            // Negative scratch entries retain the reason through quota selection.
+            if(priority){flags[k]=shadow?-float(priority):float(priority);InterlockedAdd(tileHistogram[priority-1],1);}
         }
         u_Refinement[AtlasPosition(header)]=flags;
     }
@@ -136,7 +159,8 @@ void main(uint2 thread:SV_DispatchThreadID,uint lane:SV_GroupIndex){
     uint first=u_Jobs.Load(TileOffset(tile)+4*bin),end=u_Jobs.Load(TileOffset(tile+1)+4*bin);
     uint tiedBegin=CutoffPrefix(first,quota.w,quota.z),tiedEnd=CutoffPrefix(end,quota.w,quota.z);
     bool valid=header<HeaderCount();
-    uint4 p=valid?uint4(u_Refinement[AtlasPosition(header)]):0;
+    float4 flags=valid?u_Refinement[AtlasPosition(header)]:0;
+    uint4 p=uint4(abs(flags));
     uint base=4*lane;
     if(tiedEnd-tiedBegin<end-first){
         [unroll]for(uint k=0;k<4;++k)priorities[base+k]=p[k];
@@ -156,7 +180,7 @@ void main(uint2 thread:SV_DispatchThreadID,uint lane:SV_GroupIndex){
         uint4 pointers=0;
         [unroll]for(uint k=0;k<4;++k)if(admitted[k]){
             uint job=begin+rank++;
-            u_Jobs.Store(4*(4+job),header*4+k);pointers[k]=job+1;
+            u_Jobs.Store(4*(4+job),(header*4+k)|(flags[k]<0?ShadowJob:0u));pointers[k]=job+1;
         }
         u_Refinement[AtlasPosition(header)]=float4(pointers);
     }
@@ -172,14 +196,16 @@ void main(uint group:SV_GroupID,uint lane:SV_GroupIndex){
     uint pixels=stride.x*stride.y,perGroup=64/pixels;
     uint job=group*perGroup+lane/pixels,site=lane%pixels;
     if(lane>=perGroup*pixels||job>=t_Jobs.Load(0))return;
-    uint2 cell=AtlasPosition(t_Jobs.Load(4*(4+job)));
+    uint entry=t_Jobs.Load(4*(4+job));
+    uint2 cell=AtlasPosition(entry&~ShadowJob);
     uint2 pixel=CellBegin(cell)+uint2(site%stride.x,site/stride.x);
     float4 result=0;
     if(all(pixel<CellBegin(cell+1))){
         float3 ray=RtrCameraDirection(float2(pixel)+.5);
         RtrReceiver hit;
-        bool valid=RtrTrace(g.cameraNear.xyz,ray,1e20,1,hit);
-        if(valid&&hit.reliefTexture>=0&&hit.distance<24&&hit.opacity>=.99&&hit.transmission<.01&&hit.diffuseWeight>0){
+        if(RtrTrace(g.cameraNear.xyz,ray,1e20,1,hit)
+            &&((entry&ShadowJob)!=0||(hit.reliefTexture>=0&&hit.distance<24))
+            &&hit.opacity>=.99&&hit.transmission<.01&&hit.diffuseWeight>0){
             RtrSetSourcePixel(pixel);
             RtrPrepareCoverage(hit,pixel);
             float3 gain=RtrDirectGain(hit);

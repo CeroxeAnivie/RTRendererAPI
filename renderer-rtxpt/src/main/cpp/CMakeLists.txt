@@ -65,7 +65,7 @@ set_target_properties(RtrAuthoredNodeGroupsSelfTest PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/adapter-tests"
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/adapter-tests")
 add_custom_target(rtr_optical_cpu_check)
-foreach(test IN ITEMS RtrDielectricProbeProjectionSelfTest RtrDirectionalFluxGridSelfTest RtrFiniteOpticalEmissionSelfTest RtrPointProjectionSelfTest)
+foreach(test IN ITEMS RtrDielectricProbeProjectionSelfTest RtrDirectionalFluxGridSelfTest RtrFiniteOpticalEmissionSelfTest RtrPointProjectionSelfTest RtrSunSegmentSelfTest)
     add_executable(${test} EXCLUDE_FROM_ALL "${rtr_cpu_test_dir}/${test}.cpp")
     target_compile_features(${test} PRIVATE cxx_std_20)
     target_compile_definitions(${test} PRIVATE NOMINMAX)

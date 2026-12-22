@@ -97,6 +97,7 @@ bool FitEdge(int2 cell,int2 tileOrigin,uint candidates,out float2 axis,out float
 }
 
 #include "RtrSecondaryGrass.hlsli"
+#include "RtrSunSegment.hlsli"
 
 // Own only the +X and +Y links. Adjacent cells read the same crossing even
 // across work groups. Eight subdivisions, stored as nine exact binary bits.
@@ -116,7 +117,8 @@ float4 SegmentEvidence(uint2 pixel,int2 cell,float4 center)
         if(other.x==0||dot(center.yzw,other.yzw)<.995)continue;
         bool crossing=other.x*side<0;
         bool adjacent=Evidence(cell-step).x*side<0||Evidence(cell+2*step).x*side<0;
-        if(!crossing&&!adjacent)continue;
+        // A complete shadow can fall between two lit taps with no adjacent edge.
+        if(!RtrProbeSunLink(side>0,crossing,adjacent))continue;
         float3 end=ReceiverRelative(pixel+step,abs(other.x));
         float3 delta=end-position;
         if(abs(dot(delta,center.yzw))>.045*length(delta)+1e-5)continue;

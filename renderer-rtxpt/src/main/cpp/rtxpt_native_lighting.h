@@ -104,6 +104,7 @@ public:
     std::array<nvrhi::ComputePipelineHandle,2> directRefinePipelines;
     RtrCachedBindings directClassifyBindings,directRefineBindings;
     bool singleDirectGroup=false;
+    bool emptyHostChannelGroup=false;
     uint32_t directJobs=0;
     // Scratch queue and indirect arguments are consumed before the next atlas starts.
     nvrhi::BufferHandle dielectricRefinementJobs,dielectricRefinementDispatch;
@@ -174,7 +175,7 @@ public:
     }
     bool UseDirectionalLightingPipeline(const RtrSparseLighting& sources,uint32_t analyticCount) const{
         // Slot zero in the analytic table is metadata, not a source.
-        return analyticCount<=1&&sources.records.empty()&&UseDirectPipeline(false)&&
+        return !emptyHostChannelGroup&&analyticCount<=1&&sources.records.empty()&&UseDirectPipeline(false)&&
             !workStatisticsEnabled;
     }
     bool RunMainLighting() const{return (mask&LegacySignalMask)||reconstruction.requested||workStatisticsEnabled;}
@@ -744,9 +745,23 @@ public:
         std::fprintf(stderr,"RTXPT sparse direct unavailable; using dense direct: %s\n",error.what());
         sparseDirectUnavailable=true;visibilityHistory.Invalidate(RtrVisibilityTrace::Fallback);
     }
+    void PrepareChannelPenumbra(nvrhi::IDevice* device,donut::engine::ShaderFactory& factory,nvrhi::IBindingLayout* bindless){
+        if(!sunPenumbra||singleGroupPenumbraPipeline)return;
+        nvrhi::ComputePipelineDesc pso;
+        pso.bindingLayouts={penumbraLayout,bindless};
+        pso.CS=factory.CreateShader("app/ProcessingPasses/RtrSingleGroupPenumbra.hlsl","main",nullptr,nvrhi::ShaderType::Compute);
+        if(!pso.CS)throw std::runtime_error("Missing single-group penumbra shader");
+        singleGroupPenumbraPipeline=CreateLightingPipeline(device,pso,"sun-penumbra-single-group",0);
+        if(!singleGroupPenumbraPipeline)throw std::runtime_error("Could not prepare single-group penumbra");
+    }
     void PrewarmDirectChannelMaximum(nvrhi::IDevice* device, donut::engine::ShaderFactory& factory,
             nvrhi::IBindingLayout* bindless,bool authoritative) {
         if (!RtrSparseLighting::ChannelExecutorEnabled()) return;
+        // The neutral startup frame has no sources or media. Prepare the selected
+        // plan's first-use passes on the warmup owner, before its cache checkpoint.
+        PrepareChannelPenumbra(device,factory,bindless);
+        if(indirect&&dielectricRadiance&&constants.words[43]==0)
+            directionalFlux.Prepare(device,factory,layout,bindless);
         // Warm the single-group variants for scenes with and without analytic lights.
         // Prepare selects larger capacities when the published scene requires them.
         if(SparseDirectEligible(authoritative,false)&&!sparseDirectUnavailable){
@@ -756,9 +771,10 @@ public:
                 return;
             }catch(const std::runtime_error& error){DenseVisibilityFallback(error);}
         }
+        // Aperture fields belong to VISIBLE_GROUP_MAX, not CHANNEL_MAX.
+        // The first eligible frame prepares both field passes and its contour reader.
         for (unsigned variant : {1u, 3u})
             PrepareChannelMaximum(device, factory, bindless, variant, true, 0);
-        if(layout)apertureField.Prepare(device,factory,layout,bindless,0,0);
     }
 
     // PSO-only: empty-scene and explicit startup prewarm hit the very same
@@ -1079,8 +1095,13 @@ public:
             dielectricRefineLayout=refineLayout;
             dielectricClassifyPipeline=createOpticalPipeline(dielectricClassifyLayout,"2","dielectric-classify",false,false);
         }
+        // Host-response direct lighting already handles an empty sparse header (count == 0).
+        // Keep the same pair of PSOs across warmup, the first emitter and its removal.
+        emptyHostChannelGroup=sources&&sources->records.empty()&&analyticCount<=1&&
+            (mask&1u)&&constants.words[67]>=2&&UseDirectPipeline(false)&&!workStatisticsEnabled&&
+            !SparseVisibilityOpted()&&RtrSparseLighting::ChannelExecutorEnabled();
+        singleDirectGroup=emptyHostChannelGroup||(sources&&sources->SingleGroup()&&sources->ChannelExecutor());
         if(directRefinement){
-            singleDirectGroup=sources&&sources->SingleGroup()&&sources->ChannelExecutor();
             auto prepare=[&](nvrhi::IBindingLayout* passLayout,const char* pass,const char* name,bool trace){
                 nvrhi::ComputePipelineDesc pso;pso.bindingLayouts={passLayout};
                 if(trace)pso.bindingLayouts.push_back(bindlessLayout);
@@ -1093,6 +1114,7 @@ public:
             if(!directClassifyPipeline){
                 auto classify=*dielectricClassifyLayout->getDesc();
                 classify.bindings.push_back(nvrhi::BindingLayoutItem::Texture_SRV(19));
+                classify.bindings.push_back(nvrhi::BindingLayoutItem::Texture_SRV(20));
                 directClassifyLayout=device->createBindingLayout(classify);
                 auto refine=*layout->getDesc();
                 refine.bindings.push_back(nvrhi::BindingLayoutItem::Texture_UAV(RefinementUav));
@@ -1118,7 +1140,7 @@ public:
             penumbraLayout=device->createBindingLayout(desc);
             if(!penumbraLayout)throw std::runtime_error("Directional shadow penumbra bindings unavailable");
         }
-        if(sunPenumbra&&!penumbraPipeline){
+        if(sunPenumbra&&!singleDirectGroup&&!penumbraPipeline){
             nvrhi::ComputePipelineDesc pso;
             pso.bindingLayouts={penumbraLayout,bindlessLayout};
             pso.CS=factory.CreateShader("app/ProcessingPasses/RtrSunPenumbra.hlsl","main",nullptr,nvrhi::ShaderType::Compute);
@@ -1126,14 +1148,8 @@ public:
             penumbraPipeline=CreateLightingPipeline(device,pso,"sun-penumbra",0);
             if(!penumbraPipeline)throw std::runtime_error("Could not prepare directional shadow penumbra");
         }
-        if(sunPenumbra&&sources&&sources->SingleGroup()&&sources->ChannelExecutor()&&!singleGroupPenumbraPipeline){
-            nvrhi::ComputePipelineDesc pso;
-            pso.bindingLayouts={penumbraLayout,bindlessLayout};
-            pso.CS=factory.CreateShader("app/ProcessingPasses/RtrSingleGroupPenumbra.hlsl","main",nullptr,nvrhi::ShaderType::Compute);
-            if(!pso.CS)throw std::runtime_error("Missing single-group penumbra shader");
-            singleGroupPenumbraPipeline=CreateLightingPipeline(device,pso,"sun-penumbra-single-group",0);
-            if(!singleGroupPenumbraPipeline)throw std::runtime_error("Could not prepare single-group penumbra");
-        }
+        if(sunPenumbra&&singleDirectGroup)
+            PrepareChannelPenumbra(device,factory,bindlessLayout);
         if(GrassQueueRequested()&&sunPenumbra&&singleGroupPenumbraPipeline){
             if(!grassClassify){
                 auto classify=*penumbraLayout->getDesc(),shade=classify;
@@ -1254,7 +1270,7 @@ public:
             return;
         }
         const bool maximum=sources&&sources->VisibleMax();
-        const bool channelMaximum=sources&&sources->ChannelExecutor();
+        const bool channelMaximum=emptyHostChannelGroup||(sources&&sources->ChannelExecutor());
         const unsigned groupVariant=!sources?0:sources->SingleGroup()?1:sources->PairGroups()?6:sources->SmallGroups()?4:0;
         const unsigned instrumentedCapacity=groupVariant==1?1:groupVariant==6?2:groupVariant==4?4:32;
         for(unsigned analytic=0;analytic<2;++analytic){
@@ -1957,6 +1973,7 @@ public:
             classify.bindings={nvrhi::BindingSetItem::ConstantBuffer(0,directRefinementConstants),
                 nvrhi::BindingSetItem::Texture_SRV(CoarseDielectricSrv,direct),nvrhi::BindingSetItem::Texture_SRV(18,reliefDepth),
                 nvrhi::BindingSetItem::Texture_SRV(19,geometry),
+                nvrhi::BindingSetItem::Texture_SRV(20,(mask&ContourMask)?sunPenumbra:dummyColor),
                 nvrhi::BindingSetItem::Texture_UAV(RefinementUav,directRefinement),
                 nvrhi::BindingSetItem::RawBuffer_UAV(RefinementJobsUav,dielectricRefinementJobs),
                 nvrhi::BindingSetItem::RawBuffer_UAV(RefinementDispatchUav,dielectricRefinementDispatch)};
@@ -2105,7 +2122,7 @@ public:
                     state.bindings.push_back(sourceHistoryBindings[sourceHistoryRead].Get(device,history,sourceHistoryLayout));
                 }
             }
-            if(sources.ChannelExecutor()){
+            if(emptyHostChannelGroup||sources.ChannelExecutor()){
                 const unsigned variant=sources.SingleGroup()?1+(lightCount<=1?2:0):sources.PairGroups()?6+(lightCount<=1?1:0):sources.SmallGroups()?4+(lightCount<=1?1:0):(lightCount<=1?2:0);
                 state.pipeline=directOnly?directChannelPipelines[variant]
                     :(reconstruction.requested?reconstruction.channelMaxPipelines:channelMaxPipelines)[(workStatisticsEnabled?8:0)+variant];
@@ -2163,7 +2180,7 @@ public:
             }else{
             auto edgeBindings=penumbraDispatchBindings.Get(device,penumbraBindings,penumbraLayout);
             nvrhi::ComputeState edge;
-            edge.pipeline=singleGroupPenumbraPipeline&&sources.SingleGroup()&&sources.ChannelExecutor()
+            edge.pipeline=singleDirectGroup
                 ?singleGroupPenumbraPipeline:penumbraPipeline;
             edge.bindings={edgeBindings,scene->GetDescriptorTable()};
             if(timedFrame){

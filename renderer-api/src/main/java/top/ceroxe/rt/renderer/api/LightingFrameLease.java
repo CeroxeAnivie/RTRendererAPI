@@ -72,6 +72,9 @@ import java.util.List;
  * filter the atlas or apply the gain a second time. Missing atlas, pointer or hit
  * leaves the ordinary reconstruction in effect. Requires an exact viewport at most
  * four times the grid per axis and strictly larger on at least one axis.
+ * When requested with DIRECT_SHADOW_CONTOURS, the atlas can also contain samples for
+ * opaque receivers in a shadow missed by the coarse taps. This uses the same bounded
+ * atlas and depth matching, without any additional contour payload.
  */
 public interface LightingFrameLease extends AutoCloseable {
     enum Format { RGBA16_FLOAT, RGBA32_UINT, RGBA32_FLOAT,RGBA8_UNORM }
