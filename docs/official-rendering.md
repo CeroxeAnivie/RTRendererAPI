@@ -66,7 +66,7 @@ IntroSample 是教学入口，官方明确不以性能与最终画质为目标�
 
 运动玻璃在 1 SPP 下可能出现随机噪声及 RR 时序失真。静态截图、去噪启用标志或很小的帧间变化，都不能单独证明没有拖影或“融化”。官方候选必须通过实际运动画面验收后，才可以替换当前默认。
 
-显式硬件契约入口为 `:renderer-rtxpt:rtxptOfficialSessionNativeSelfTest`，不会随普通 CPU `check` 自动打开图形场景。画质巡检仍由两个 demo 和专项像素测试完成。
+显式硬件契约入口为 `:renderer-rtxpt-adapter:rtxptOfficialSessionNativeSelfTest`，不会随普通 CPU `check` 自动打开图形场景。画质巡检仍由两个 demo 和专项像素测试完成。
 
 ## 独立光照元数据的生命周期
 
@@ -92,4 +92,4 @@ IntroSample 是教学入口，官方明确不以性能与最终画质为目标�
 
 向 `RenderFrameRequest.environment(...)` 传入带 `EnvironmentMap` 的环境后，介质射线离开最后一个界面且未命中场景时，会用折射或反射后的世界方向采样这张线性 HDR 图。贴图经度横向环绕、纬度纵向钳制；不乘 `ambientIntensity`，也不混入独立太阳。清除贴图就恢复常量 `skyRadiance`。启用介质信号且场景包含介质边界时才上传；相机、太阳和其他灯光的变化不会重传同一张图。
 
-显式 GPU 回归入口为 `:renderer-rtxpt:rtxptLightingResetNativeSelfTest` 和 `:renderer-rtxpt:rtxptLightingReentryNativeSelfTest`。前者覆盖多次重置和同名同布局复用，后者覆盖帧图元撤出、密集槽复用和重新进入。它们不会随普通 CPU `check` 自动启动。
+显式 GPU 回归入口为 `:renderer-rtxpt-adapter:rtxptLightingResetNativeSelfTest` 和 `:renderer-rtxpt-adapter:rtxptLightingReentryNativeSelfTest`。前者覆盖多次重置和同名同布局复用，后者覆盖帧图元撤出、密集槽复用和重新进入。它们不会随普通 CPU `check` 自动启动。

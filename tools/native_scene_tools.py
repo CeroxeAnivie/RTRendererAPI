@@ -38,7 +38,7 @@ def cpp_selftest(compiler, directory, source, name, label, *, include=None):
     arguments = ['/nologo', '/std:c++20', '/EHsc', '/O2', '/utf-8']
     if include is not None:
         arguments.append(f'/I{include}')
-    arguments.extend([REPO / 'renderer-rtxpt/src/main/cpp' / source,
+    arguments.extend([REPO / 'renderer-rtxpt-adapter/src/main/cpp' / source,
                       f'/Fe:{executable}', f'/Fo:{output / (name + ".obj")}'])
     checked_bounded_run(f'{label} compile', compiler, arguments)
     checked_bounded_run(f'{label} selftest', executable)

@@ -1,18 +1,18 @@
 plugins { java }
 val rendererVersion = providers.gradleProperty("rendererVersion").get()
-dependencies { implementation("top.ceroxe.rt:renderer-rtxpt:"+rendererVersion) }
+dependencies { implementation("top.ceroxe.rt:renderer-rtxpt-adapter:"+rendererVersion) }
 java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }
 tasks.withType<JavaCompile>().configureEach { options.encoding="UTF-8"; options.release=25; options.compilerArgs.addAll(listOf("-Xlint:all","-Werror")) }
 val verifyPublishedRuntimeClasspath = tasks.register("verifyPublishedRuntimeClasspath") {
     doLast {
         val modules=configurations.runtimeClasspath.get().incoming.resolutionResult.allComponents.mapNotNull { it.moduleVersion }.map { it.group+":"+it.name+":"+it.version }.toSet()
-        check(setOf("top.ceroxe.rt:renderer-api:"+rendererVersion,"top.ceroxe.rt:renderer-rtxpt:"+rendererVersion).all(modules::contains))
+        check(setOf("top.ceroxe.rt:renderer-api:"+rendererVersion,"top.ceroxe.rt:renderer-rtxpt-adapter:"+rendererVersion).all(modules::contains))
         check(modules.none { it.startsWith("top.ceroxe.rt:renderer-core:")||it.startsWith("top.ceroxe.rt:renderer-nvidia:") })
         val artifacts = configurations.runtimeClasspath.get().resolvedConfiguration.resolvedArtifacts
         val api = artifacts.single { it.moduleVersion.id.group == "top.ceroxe.rt" && it.name == "renderer-api" }
-        val provider = artifacts.single { it.moduleVersion.id.group == "top.ceroxe.rt" && it.name == "renderer-rtxpt" }
+        val provider = artifacts.single { it.moduleVersion.id.group == "top.ceroxe.rt" && it.name == "renderer-rtxpt-adapter" }
         check(api.file.extension == "jar" && provider.file.extension == "jar")
-        check(provider.file.name == "renderer-rtxpt-$rendererVersion.jar")
+        check(provider.file.name == "renderer-rtxpt-adapter-$rendererVersion.jar")
     }
 }
 val verifyPublishedApiRuntime = tasks.register<JavaExec>("verifyPublishedApiRuntime") {

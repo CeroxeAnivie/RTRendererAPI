@@ -4,7 +4,7 @@
 
 ## 依赖与升级
 
-- 依赖 `renderer-rtxpt`，由它带入同版本 `renderer-api`。
+- 依赖 `renderer-rtxpt-adapter`，由它带入同版本 `renderer-api`。
 - 8.0.0 是破坏性升级；不要混用 7.x provider、原生 DLL、私有 shader ABI 或源码 overlay。
 - 8.0.0 的 Java provider 与原生桥接需成套更新。当前桥接使用内部 JNI ABI 11，不加载旧 DLL。
 - `top.ceroxe.rt.rtxpt.bridge` 已移除。验证本地构建时，通过 `top.ceroxe.rt.rtxpt.runtime` 指定完整运行时目录。

@@ -1,13 +1,13 @@
 # 原生场景示例
 
-此目录是消费方示例，通过公开 API 提交场景。弹球显式选择 BeautyTransport.ANALYTIC_DIRECT：独立桥接调度、原生相交／材质／BSDF／介质／后处理，不修改 RTXPT 本体。其它场景和 API 默认仍为 NATIVE。主类为 top.ceroxe.rt.renderer.rtxpt.examples.NativeSceneDemo；源文件由 renderer-rtxpt 的示例 source set 编译，应用仍须从[标准 JNI 宿主](../../docs/runtime-distribution.md)启动，不把普通 Java 参数交给原版 RTXPT 解析。
+此目录是消费方示例，通过公开 API 提交场景。弹球显式选择 BeautyTransport.ANALYTIC_DIRECT：独立桥接调度、原生相交／材质／BSDF／介质／后处理，不修改 RTXPT 本体。其它场景和 API 默认仍为 NATIVE。主类为 top.ceroxe.rt.renderer.rtxpt.examples.NativeSceneDemo；源文件由 renderer-rtxpt-adapter 的示例 source set 编译，应用仍须从[标准 JNI 宿主](../../docs/runtime-distribution.md)启动，不把普通 Java 参数交给原版 RTXPT 解析。
 
 ## 场景与操作
 
 按[源码工具说明](../../tools/README.md)准备 Windows 工具链，再从仓库根目录执行：
 
 ```console
-python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list :renderer-rtxpt:buildPrecompiledRuntime :renderer-rtxpt:rtxptReleaseValidationClasspath --no-daemon --no-parallel --max-workers=1
+python tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list :renderer-rtxpt-adapter:buildPrecompiledRuntime :renderer-rtxpt-adapter:rtxptReleaseValidationClasspath --no-daemon --no-parallel --max-workers=1
 python tools/invoke_native_scene_demo.py --scene mixed --transport official
 ```
 

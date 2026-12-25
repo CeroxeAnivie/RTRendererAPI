@@ -39,6 +39,7 @@ val cpuTests = listOf(
     "RtxptNativeLightingCompactContractSelfTest", "RtxptNativeLightingDiffuseContractSelfTest", "RtxptNativeLightingProjectionSelfTest",
     "RtxptLocalContourContractSelfTest",
     "RtxptRetainedDependencySelfTest", "RtxptAnalyticTransportSelfTest", "RtxptMaterialLifetimeSelfTest",
+    "RtxptVisibleSurfaceShadowSelfTest",
     "RtxptMeshDefinitionLifetimeSelfTest")
 cpuTests.forEach { name ->
     tasks.register<JavaExec>(name.replaceFirstChar { it.lowercase() }) {
@@ -113,7 +114,7 @@ val buildBridge = tasks.register<Exec>("buildRtxptBridge") {
     group = "build"
     workingDir(rootProject.projectDir)
     inputs.files(
-        rootProject.fileTree("renderer-rtxpt/src/main/cpp") {
+        rootProject.fileTree("renderer-rtxpt-adapter/src/main/cpp") {
             include("**/*.cpp", "**/*.h", "**/*.inl", "**/*.manifest", "CMakeLists.txt")
         },
         rootProject.file("build/upstream-rtxpt/source-manifest.json"),
@@ -251,7 +252,7 @@ val runtimeArchive = tasks.register<Zip>("packageRtxptRuntime") {
                 check(bin.resolve(it).isFile) { "Missing development runtime input: $it" }
             }
         }
-        rootProject.file("renderer-rtxpt/src/main/cpp/AdapterShaders.cfg").readLines().forEach { line ->
+        rootProject.file("renderer-rtxpt-adapter/src/main/cpp/AdapterShaders.cfg").readLines().forEach { line ->
             Regex("^\\s*(Rtr\\w+)\\.hlsl\\s").find(line)?.let { shader ->
                 check(bin.resolve("AdapterShaders/app/ProcessingPasses/" + shader.groupValues[1] + ".bin").let { it.isFile && it.length() > 0 }) {
                     "Missing compiled adapter shader: ${shader.groupValues[1]}"

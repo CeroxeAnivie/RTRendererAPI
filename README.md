@@ -34,14 +34,14 @@
 
 ## 🚀 接入依赖
 
-8.0.0 的目标 Maven Central 坐标为 `top.ceroxe.rt:renderer-rtxpt:8.0.0`。应用只需依赖 `renderer-rtxpt`，它会带入同版本的 `renderer-api`。只声明场景与接口的库可以单独依赖 `renderer-api`。Central 当前尚无 8.0.0 制品；源码开发联调见[本地构建](#local-build)。
+8.0.0 的目标 Maven Central 坐标为 `top.ceroxe.rt:renderer-rtxpt-adapter:8.0.0`。应用只需依赖 `renderer-rtxpt-adapter`，它会带入同版本的 `renderer-api`。只声明场景与接口的库可以单独依赖 `renderer-api`。Central 当前尚无 8.0.0 制品；源码开发联调见[本地构建](#local-build)。
 
 **Maven**
 
 ```xml
 <dependency>
     <groupId>top.ceroxe.rt</groupId>
-    <artifactId>renderer-rtxpt</artifactId>
+    <artifactId>renderer-rtxpt-adapter</artifactId>
     <version>8.0.0</version>
 </dependency>
 ```
@@ -54,7 +54,7 @@ repositories {
 }
 
 dependencies {
-    implementation("top.ceroxe.rt:renderer-rtxpt:8.0.0")
+    implementation("top.ceroxe.rt:renderer-rtxpt-adapter:8.0.0")
 }
 ```
 
@@ -88,7 +88,7 @@ void main() {
 
 ```text
 renderer-api/     场景、帧、光照租约和后端接口
-renderer-rtxpt/   Java 实现、JNI 桥、适配着色器与 Windows 运行时
+renderer-rtxpt-adapter/   Java 实现、JNI 桥、适配着色器与 Windows 运行时
 examples/         原生窗口和 OpenGL 接入示例
 tools/            SDK 准备、离线编译与有界构建工具
 ```

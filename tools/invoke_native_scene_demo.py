@@ -37,7 +37,7 @@ def main():
             raise RuntimeError(f'Missing classpath archive: {entry}')
     demo_class = Path(*MAIN_CLASS.split('.')).with_suffix('.class')
     if not any((entry / demo_class).is_file() for entry in entries):
-        raise RuntimeError('Demo classes are not prepared; run :renderer-rtxpt:rtxptReleaseValidationClasspath first')
+        raise RuntimeError('Demo classes are not prepared; run :renderer-rtxpt-adapter:rtxptReleaseValidationClasspath first')
     if args.check_paths:
         print(json.dumps(dict(Scene=args.scene, Transport=args.transport, Executable=str(host_exe),
                               Main=MAIN_CLASS, Hidden=args.hidden, FrameGeneration='demo default: preferred 2x',

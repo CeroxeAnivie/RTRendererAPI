@@ -220,7 +220,7 @@ public:
         // Compare just the effective alpha unless this material actually uses
         // vertex RGB in transmission. Baseline-only updates never enter here.
         if(!visibilityHistory.previous&&!visibilityHistory.pending&&!apertureField.available&&!apertureField.pending)return;
-        const auto invalidate=[&]{apertureField.Invalidate();visibilityHistory.Invalidate(RtrVisibilityTrace::Vertex);};
+        const auto invalidate=[&]{apertureField.Invalidate();visibilityHistory.VertexChanged(name);};
         if(!geometryTransmits||geometryTransmits(name)){invalidate();return;}
         const auto expanded=meshColors.find(name), end=meshColors.end();
         const auto source=meshReceivers.find(name);

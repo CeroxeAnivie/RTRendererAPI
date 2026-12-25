@@ -100,8 +100,8 @@ def _configuration_inputs():
         Path(__file__).with_name('RtxptOfflinePatch.cmake'),
         Path(__file__).with_name('RtxptPipelineCachePatch.cmake'),
         Path(__file__).with_name('assert_rtxpt_authorized_patches.py'),
-        Path('renderer-rtxpt/src/main/cpp/CMakeLists.txt'),
-        Path('renderer-rtxpt/src/main/cpp/rtxpt_d3d12_pipeline_cache.h'),
+        Path('renderer-rtxpt-adapter/src/main/cpp/CMakeLists.txt'),
+        Path('renderer-rtxpt-adapter/src/main/cpp/rtxpt_d3d12_pipeline_cache.h'),
     ]
     paths.extend(Path('tools/patches') / name for name in (
         'progress-noninteractive.patch', 'streamline-offline-preferences.patch',
@@ -166,7 +166,7 @@ def build_rtxpt_upstream(sdk_root=DEFAULT_SDK_ROOT, build_root=DEFAULT_BUILD_ROO
     }
     if with_bridge:
         hook = Path(__file__).with_name('RtxptBridgeProject.cmake').resolve()
-        bridge = _resolve('renderer-rtxpt/src/main/cpp')
+        bridge = _resolve('renderer-rtxpt-adapter/src/main/cpp')
         runtime = _resolve(runtime_directory)
         configure.extend([f'-DCMAKE_PROJECT_RTXPathTracing_INCLUDE={hook}', f'-DRTR_BRIDGE_SOURCE={bridge}',
                           f'-DRTR_RUNTIME_DIRECTORY={runtime}', '-DTRACY_ENABLE:BOOL=OFF'])

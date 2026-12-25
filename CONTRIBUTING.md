@@ -41,7 +41,7 @@ python tools/verify_published_consumer.py
 
 ## 发布流程
 
-当前源码版本为 `8.0.0`，正式 Maven Central 坐标已写入 README；但截至本说明更新时，Central 尚未提供 `renderer-rtxpt:8.0.0`。本地构建只发布到 Maven Local 或仓库内 staging。发布到 Central 的账号、签名和上传凭据属于发布环境配置，不能通过本地 staging 结果推断远端发布状态。
+当前源码版本为 `8.0.0`，正式 Maven Central 坐标已写入 README；但截至本说明更新时，Central 尚未提供 `renderer-rtxpt-adapter:8.0.0`。本地构建只发布到 Maven Local 或仓库内 staging。发布到 Central 的账号、签名和上传凭据属于发布环境配置，不能通过本地 staging 结果推断远端发布状态。
 
 每次正式发布前：
 

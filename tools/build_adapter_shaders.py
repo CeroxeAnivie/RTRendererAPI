@@ -127,7 +127,7 @@ def build_adapter_shaders(sdk_root=DEFAULT_SDK_ROOT, shader_make_executable=DEFA
             raise FileNotFoundError(f'DXC compiler does not exist: {compiler}')
         compiler = Path(install_dxc()['Compiler'])
     shader_make = (REPO_ROOT / shader_make_executable).resolve(strict=True)
-    source = (REPO_ROOT / 'renderer-rtxpt/src/main/cpp').resolve(strict=True)
+    source = (REPO_ROOT / 'renderer-rtxpt-adapter/src/main/cpp').resolve(strict=True)
     manifest = (source / 'AdapterShaders.cfg').resolve(strict=True)
     output = (REPO_ROOT / runtime_directory / 'AdapterShaders').resolve()
     if output.is_relative_to(sdk):

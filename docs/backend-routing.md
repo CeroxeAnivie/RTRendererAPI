@@ -1,6 +1,6 @@
 # provider 与接入边界
 
-8.0.0 使用 `renderer-api` 和 `renderer-rtxpt` 两个模块。消费者依赖 `top.ceroxe.rt:renderer-rtxpt:8.0.0`，由 provider 带入同版本 `renderer-api`。纯契约模块不隐式加载 provider。
+8.0.0 使用 `renderer-api` 和 `renderer-rtxpt-adapter` 两个模块。消费者依赖 `top.ceroxe.rt:renderer-rtxpt-adapter:8.0.0`，由 provider 带入同版本 `renderer-api`。纯契约模块不隐式加载 provider。
 
 ## 应用负责
 

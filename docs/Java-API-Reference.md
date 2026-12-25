@@ -13,9 +13,9 @@
 | NativeLightingControl | [独立光照计划、属性与输出租约](../renderer-api/src/main/java/top/ceroxe/rt/renderer/api/NativeLightingControl.java) |
 | SparseLightingControl | [已实现的稀疏源发布状态](../renderer-api/src/main/java/top/ceroxe/rt/renderer/api/SparseLightingControl.java) |
 | LightingFrameLease | [共享平面、帧身份及消费完成契约](../renderer-api/src/main/java/top/ceroxe/rt/renderer/api/LightingFrameLease.java) |
-| RtxptRenderers | [RTXPT 的显式执行入口](../renderer-rtxpt/src/main/java/top/ceroxe/rt/renderer/rtxpt/RtxptRenderers.java) |
-| RtxptRuntime | [校验／提取后的 bin 与 JVM 宿主路径](../renderer-rtxpt/src/main/java/top/ceroxe/rt/renderer/rtxpt/RtxptRuntime.java) |
-| RtxptAccess | [实际原生帧、场景、窗口与 capture 访问](../renderer-rtxpt/src/main/java/top/ceroxe/rt/renderer/rtxpt/RtxptAccess.java) |
-| RtxptDiagnosticAccess | [owner 线程上的外部边界采集](../renderer-rtxpt/src/main/java/top/ceroxe/rt/renderer/rtxpt/RtxptDiagnosticAccess.java) |
+| RtxptRenderers | [RTXPT 的显式执行入口](../renderer-rtxpt-adapter/src/main/java/top/ceroxe/rt/renderer/rtxpt/RtxptRenderers.java) |
+| RtxptRuntime | [校验／提取后的 bin 与 JVM 宿主路径](../renderer-rtxpt-adapter/src/main/java/top/ceroxe/rt/renderer/rtxpt/RtxptRuntime.java) |
+| RtxptAccess | [实际原生帧、场景、窗口与 capture 访问](../renderer-rtxpt-adapter/src/main/java/top/ceroxe/rt/renderer/rtxpt/RtxptAccess.java) |
+| RtxptDiagnosticAccess | [owner 线程上的外部边界采集](../renderer-rtxpt-adapter/src/main/java/top/ceroxe/rt/renderer/rtxpt/RtxptDiagnosticAccess.java) |
 
 调用顺序见[Java 指南](Java.md)，宿主启动见[运行时](runtime-distribution.md)，事件与计时说明见[诊断](rtxpt-diagnostics.md)。

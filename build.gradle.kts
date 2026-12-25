@@ -14,7 +14,7 @@ import org.gradle.api.tasks.compile.JavaCompile
 plugins { base }
 group = providers.gradleProperty("project_group").get()
 version = providers.gradleProperty("project_version").get()
-val publishedModules = listOf("renderer-api", "renderer-rtxpt")
+val publishedModules = listOf("renderer-api", "renderer-rtxpt-adapter")
 abstract class RendererHardwareGateLock : BuildService<BuildServiceParameters.None>
 val hardwareGate = gradle.sharedServices.registerIfAbsent("rendererHardwareGateLock", RendererHardwareGateLock::class) {
     maxParallelUsages.set(1)
@@ -83,7 +83,7 @@ tasks.register("verifyMajorReleaseContract") {
     inputs.file("gradle.properties")
     doLast {
         check(releaseVersion.matches(Regex("(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)")))
-        check(expectedProjectNames == publishedModules.toSet()) { "Only renderer-api and renderer-rtxpt belong to this runtime" }
+        check(expectedProjectNames == publishedModules.toSet()) { "Only renderer-api and renderer-rtxpt-adapter belong to this runtime" }
     }
 }
 tasks.register("publishAllToLocalStagingRepository") {
@@ -108,11 +108,11 @@ tasks.register("verifyPublishedMavenTopology") {
                 val dependency = dependencies.item(i) as org.w3c.dom.Element
                 fun field(name: String) = dependency.getElementsByTagName(name).item(0)?.textContent
                 if (field("groupId") == releaseGroup) {
-                    check(module == "renderer-rtxpt" && field("artifactId") == "renderer-api" && field("version") == releaseVersion && field("scope") == "compile") { "Unexpected renderer dependency in $module" }
+                    check(module == "renderer-rtxpt-adapter" && field("artifactId") == "renderer-api" && field("version") == releaseVersion && field("scope") == "compile") { "Unexpected renderer dependency in $module" }
                     rendererEdges++
                 }
             }
-            check(rendererEdges == if (module == "renderer-rtxpt") 1 else 0)
+            check(rendererEdges == if (module == "renderer-rtxpt-adapter") 1 else 0)
         }
     }
 }

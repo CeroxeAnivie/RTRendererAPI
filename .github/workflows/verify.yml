@@ -38,7 +38,7 @@ jobs:
           validate-wrappers: true
       - name: Verify deterministic contracts and Java artifacts
         shell: cmd
-        run: python -X utf8 tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list clean :check :renderer-api:assemble :renderer-rtxpt:javadoc :renderer-rtxpt:sourcesJar -Pjava_toolchain_version=${{ matrix.java }} --dependency-verification=strict --no-daemon --no-parallel --max-workers=1 --console=plain --stacktrace
+        run: python -X utf8 tools/invoke_bounded_build.py --file-path ./gradlew.bat --argument-list clean :check :renderer-api:assemble :renderer-rtxpt-adapter:javadoc :renderer-rtxpt-adapter:sourcesJar -Pjava_toolchain_version=${{ matrix.java }} --dependency-verification=strict --no-daemon --no-parallel --max-workers=1 --console=plain --stacktrace
 
       - name: Upload test reports
         if: always()
@@ -49,4 +49,4 @@ jobs:
           path: |
             renderer-api/build/reports/tests/**
             renderer-api/build/reports/abi/**
-            renderer-rtxpt/build/reports/tests/**
+            renderer-rtxpt-adapter/build/reports/tests/**

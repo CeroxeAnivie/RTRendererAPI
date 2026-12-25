@@ -48,6 +48,25 @@ struct RtrVisibilityHistory {
     // Only the opt-in sparse PSO can publish a previous frame. All sparse
     // permutations in this package share the same 208-byte b0 contract.
     bool TracksScopedEdits()const{return previous&&!pending&&(previous->queryFlags&64u);}
+    // Scope a whole transaction or none of it. A remapped triangle is local
+    // only if its own retained mesh already contributes both swept bounds.
+    static constexpr uint32_t ScopedReasons=Why::Transform|Why::Geometry|Why::Mapping;
+    template<class Changes> bool CanScope(uint32_t reasons,const Changes& changed)const{
+        if(!TracksScopedEdits()||!reasons||(reasons&~ScopedReasons))return false;
+        if((reasons&Why::Transform)&&changed.poseEdits.empty())return false;
+        if(reasons&Why::Geometry){
+            if(changed.visibilityEdits.empty())return false;
+            for(const auto& edit:changed.visibilityEdits)if(!edit.retainedRows)return false;
+        }
+        if(reasons&Why::Mapping){
+            if(!(reasons&Why::Geometry)||changed.surfaceGeometries.empty())return false;
+            for(const auto& row:changed.surfaceGeometries){
+                if(!row.ends_with(":0")||std::none_of(changed.visibilityEdits.begin(),changed.visibilityEdits.end(),
+                    [&](const auto& edit){return row.size()==edit.mesh.size()+2&&row.starts_with(edit.mesh);}))return false;
+            }
+        }
+        return true;
+    }
     bool TextureIndependent()const{
         // Forced non-opaque queries enumerate every shadow candidate. The sparse
         // shader refuses to publish evidence once a non-declared caster is visited,
@@ -65,6 +84,19 @@ struct RtrVisibilityHistory {
     std::vector<Edit> edits;
     RtrVisibilitySweeps sweeps;
     void Invalidate(uint32_t reason){trace.Note(reason);++generation;previous.reset();pending.reset();sweeps={};}
+    void VertexChanged(const std::string& row){
+        // Only the exact retained mesh may keep history. Shared meshes are
+        // represented by every user in edits; any missing prior bounds falls back.
+        bool covered=false;
+        if(TracksScopedEdits()&&row.ends_with(":0"))for(const auto& edit:edits){
+            if(edit.mesh.empty()||row.size()!=edit.mesh.size()+2||!row.starts_with(edit.mesh))continue;
+            if(!edit.scope||!edit.hadOld||!edit.hasNew||!edit.before||!edit.publishedAfter){
+                Invalidate(Why::Vertex);return;
+            }
+            covered=true;
+        }
+        if(!covered)Invalidate(Why::Vertex);
+    }
     static std::string FormatBox(const std::optional<RtrVisibilityBox>& box,bool exists){
         if(!box)return exists?"unknown":"absent";
         std::ostringstream s;s.precision(9);

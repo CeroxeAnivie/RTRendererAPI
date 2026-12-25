@@ -33,6 +33,7 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
     private List<OpticalTriangleEmitter> appliedOpticalEmitters=List.of();
     private RtxptOpticalEmitterPacket appliedOpticalEmitterPacket=RtxptOpticalEmitterPacket.pack(List.of());
     private long handle,revision,submitted=-1,completed=-1;
+    private final RtxptVisibleSurfaceShadow visibleSurfaceShadow=new RtxptVisibleSurfaceShadow();
     private boolean closed,scenePublished,fullReset=true,windowClosed;
     private boolean sessionRequiresStreamline;
     private int width,height;
@@ -140,6 +141,10 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
     private FrameSubmissionResult submit(RenderFrameRequest frame,boolean admitted,java.util.function.Consumer<LightingFrameLease> output,ConsumerScheduling scheduling){
         ready();Objects.requireNonNull(frame);long begin=recorder.clock();
         RtxptInputContract.validateFrame(frame,nativeLightingPlan!=null);
+        visibleSurfaceShadow.validateFrame(frame.sequence(),frame.width(),frame.height());
+        // A CPU raster snapshot is strictly single-frame input. Retire it before
+        // any native work so a later submit can never reuse these pixels.
+        visibleSurfaceShadow.retireFrame();
         if(frame.sequence()<=submitted||frame.minimumSceneRevision()>revision)throw new IllegalArgumentException("Frame sequence or resident revision mismatch");
         if(frame.width()>16384||frame.height()>16384)throw new IllegalArgumentException("Output extent exceeds the D3D12 limit");
         var opticalEmitters=nativeLightingPlan!=null&&nativeLightingPlan.signals().contains(NativeLightingPlan.Signal.INDIRECT_DIFFUSE)
@@ -370,6 +375,18 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
         if(publication.applicationData()!=null){applicationData.publish(publication.applicationData());lightingApplicationBytes=applicationData.capacity();}
         lightingAttributeGeneration=publication.generation();
     }
+    @Override public void writeVisibleSurfaceShadow(VisibleSurfaceShadowInput input){
+        ready();lightingPublicationPlan();Objects.requireNonNull(input);
+        // Clear first even when validation below fails: stale data is never retained.
+        clearVisibleSurfaceShadowState();
+        visibleSurfaceShadow.accept(input,submitted+1);
+        // The API contract exists, but this adapter has no native upload or shader
+        // consumer yet. Reject the write instead of silently claiming it was consumed.
+        clearVisibleSurfaceShadowState();
+        throw new UnsupportedOperationException("Visible-surface receiver upload is not wired to native lighting yet");
+    }
+    @Override public void clearVisibleSurfaceShadow(){ready();clearVisibleSurfaceShadowState();}
+    private void clearVisibleSurfaceShadowState(){visibleSurfaceShadow.clear();}
     @Override public void patchLightingApplicationData(NativeLightingApplicationPatch patch){
         ready();lightingPublicationPlan();Objects.requireNonNull(patch);
         var source=patch.data();int bytes=source.remaining();
@@ -548,6 +565,7 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
     @Override public void capture(Path png){ready();if(handle==0)throw new IllegalStateException("Submit first");RtxptNative.capture(handle,png.toAbsolutePath().toString());}
     @Override public void close(){
         if(closed)return;ready();
+        clearVisibleSurfaceShadowState();
         if(handle!=0&&nativeLightingPlan!=null&&!RtxptNative.nativeLightingConsumersRetired(handle))throw new IllegalStateException("Complete imported lighting consumers before closing");
         if(handle!=0)RtxptNative.close(handle);
         handle=0;closed=true;recorder.close();scene=new RtxptScene();residentScene=new RtxptScene();previous=List.of();memoryTextures.clear();memoryMaterialVariants.clear();memoryMeshVariants.clear();resourcePackets.close();

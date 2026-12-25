@@ -667,7 +667,7 @@ public:
                     m_ommBaker->UIData().TriggerRebuild=true;
                     dormantOmmInvalidated=true;
                 }
-            },transferred.get(),vis.previous.has_value()||traceMeshes||trackAperture,wantScoped||traceMeshes||trackAperture,vis.TextureIndependent(),trackAperture);
+            },transferred.get(),vis.previous.has_value()||traceMeshes||trackAperture,wantScoped||traceMeshes||trackAperture,vis.TextureIndependent(),wantScoped||trackAperture);
         using Why=RtrVisibilityTrace;
         uint32_t reasons=0;
         if(changed.topology)reasons|=Why::Topology;
@@ -686,7 +686,20 @@ public:
                 aperture.Track(p.before,p.owner,p.local);
             }
         }
-        bool bounded=wantScoped&&reasons==Why::Geometry&&!changed.visibilityEdits.empty();
+        bool bounded=vis.CanScope(reasons,changed);
+        // Keep a weak owner: the next TLAS pose is not published during staging.
+        if(bounded)for(const auto& p:changed.poseEdits){
+            const auto mask=lighting.TraversalRoles(p.name);
+            if(!(mask&3u))continue;
+            if(!p.before||p.owner.expired()){bounded=false;break;}
+            const auto attr=lighting.instanceAttributes.find(p.name);
+            const uint32_t roles=attr==lighting.instanceAttributes.end()?23u:uint32_t(attr->second.rolesVisibility.x);
+            vis.edits.push_back({"","",p.name,"pose",0u,roles,mask,reasons,true,true,true,p.before,
+                [weak=p.owner,local=p.local]()->std::optional<RtrVisibilityBox>{
+                    auto instance=weak.lock();if(!instance||!instance->publishedPoseValid)return {};
+                    return local.World(instance->publishedPose.data());
+                }});
+        }
         for(const auto& edit:changed.visibilityEdits){
             if(!edit.retainedRows)bounded=false;
             m_resources.VisitVisibilityUsers(edit,[&](const std::string& name,bool was,std::optional<RtrVisibilityBox> before,
@@ -711,7 +724,7 @@ public:
                     }});
             });
         }
-        if(bounded)reasons&=~uint32_t(Why::Geometry);
+        if(bounded)reasons&=~RtrVisibilityHistory::ScopedReasons;
         if(reasons)vis.Invalidate(reasons);
         if(changed.topology||changed.transforms||changed.materialDomainsChanged||changed.requiresCoverageRebuild
             ||!changed.deformedMeshes.empty()||!changed.reshapedMeshes.empty())m_directTlasDirty=true;

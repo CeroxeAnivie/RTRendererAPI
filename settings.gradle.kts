@@ -16,4 +16,4 @@ rootProject.name = "RTRendererAPI"
 
 // The public contracts and the external upstream bridge are the complete runtime.
 include("renderer-api")
-include("renderer-rtxpt")
+include("renderer-rtxpt-adapter")

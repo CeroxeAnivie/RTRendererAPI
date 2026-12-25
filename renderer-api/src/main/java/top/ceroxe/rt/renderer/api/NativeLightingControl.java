@@ -7,6 +7,20 @@ public interface NativeLightingControl {
     void nativeLightingPlan(NativeLightingPlan plan);
     /** Validate and accept one immutable attribute delta; it becomes GPU-visible at the next submit. */
     void publishLightingAttributes(NativeLightingPublication publication);
+    /**
+     * Replaces the CPU-visible raster surface snapshot used to seed native shadow receivers.
+     * The provider must accept only data matching the exact submitted frame sequence and current
+     * viewport generation. Every invocation first invalidates the previous snapshot; if validation,
+     * matching, or upload fails, no prior snapshot may remain usable. This input is independent of
+     * the coarse native-lighting grid and is not implicitly retained across frame generations.
+     *
+     * @param input validated, versioned tightly packed per-pixel data
+     */
+    default void writeVisibleSurfaceShadow(VisibleSurfaceShadowInput input) {
+        throw new UnsupportedOperationException("Visible-surface receiver input is not supported by this provider");
+    }
+    /** Explicitly discards any pending CPU-visible surface snapshot. */
+    default void clearVisibleSurfaceShadow() { }
     /** Patch an existing application byte range; capacity stays fixed and generations share the publication timeline. */
     void patchLightingApplicationData(NativeLightingApplicationPatch patch);
     /** Reconstruct the diffuse GI radiance at the lighting-grid extent. Gain and

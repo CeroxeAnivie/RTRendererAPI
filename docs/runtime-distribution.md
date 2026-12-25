@@ -4,11 +4,11 @@
 
 ## 两模块运行图
 
-应用依赖 `renderer-rtxpt`，它会带入同版本 `renderer-api`。只使用公开类型和接口的库可以单独依赖 `renderer-api`，由最终运行的应用选择并提供后端。
+应用依赖 `renderer-rtxpt-adapter`，它会带入同版本 `renderer-api`。只使用公开类型和接口的库可以单独依赖 `renderer-api`，由最终运行的应用选择并提供后端。
 
 目标坐标：
 
-    top.ceroxe.rt:renderer-rtxpt:8.0.0
+    top.ceroxe.rt:renderer-rtxpt-adapter:8.0.0
 
 当前平台是 Windows x86_64、Java 25、D3D12/DXR 与受支持的 NVIDIA GPU。普通 CPU 帧、旧 Vulkan presenter 和旧 RTXPT／Vulkan 组合器不是本版 provider 的输出承诺。
 
@@ -39,7 +39,7 @@ player 包不带 JVM 启动器、DXC、shader 源码或源文件清单。自有 
 
 嵌入 Minecraft 等消费者时，当前进程 EXE 是 Java，而不是 RTXPT runtime。API 会话将 runtime bin 以 UTF-8 临时传给上游资源定位入口；构建通过哈希锁定的单点生成变体提供此入口，官方导出文件保持原样。变量仅在原生会话期间设置并于关闭时恢复；查找只发生在初始化和资源路径解析，不在渲染帧循环中，也不增加 runtime 文件。
 
-需要运行官方示例时，显式执行 `:renderer-rtxpt:packageRtxptExampleAssets`，将生成的 `renderer-rtxpt/build/example-package/rtxpt-example-assets.zip` 解压到外部运行时根目录，使其 Assets 与 bin 同级；再通过 `top.ceroxe.rt.rtxpt.runtime` 指向该外部 bin。此可选任务不属于默认 jar 或 Maven 发布依赖。
+需要运行官方示例时，显式执行 `:renderer-rtxpt-adapter:packageRtxptExampleAssets`，将生成的 `renderer-rtxpt-adapter/build/example-package/rtxpt-example-assets.zip` 解压到外部运行时根目录，使其 Assets 与 bin 同级；再通过 `top.ceroxe.rt.rtxpt.runtime` 指向该外部 bin。此可选任务不属于默认 jar 或 Maven 发布依赖。
 
 运行时不调用源码编译器。`PrecompiledShaders` 包含构建期二进制、真实命令模板和配置摘要；DXIL 在构建时剥离调试路径。发行包只含运行时会用到的二进制 blob，不含 source checksum 清单、ShaderMake 签名缓存、开发工具或机器运行产生的 shader 缓存。首次加载会校验 blob 摘要，并按原版公开哈希函数重建安装路径对应的缓存键。源码与预编译二进制的匹配在构建期验证。
 

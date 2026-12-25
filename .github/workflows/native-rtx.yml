@@ -50,7 +50,7 @@ jobs:
               sys.exit('Missing CMake executable')
           sys.exit(subprocess.call([sys.executable, '-X', 'utf8', 'tools/invoke_bounded_build.py',
               '--file-path', './gradlew.bat', '--timeout-seconds', '5400', '--argument-list',
-              'assemble', 'check', ':renderer-rtxpt:rtxptReleaseValidationClasspath',
+              'assemble', 'check', ':renderer-rtxpt-adapter:rtxptReleaseValidationClasspath',
               '-PcmakeExecutable=' + cmake, '--dependency-verification=strict', '--no-daemon',
               '--no-parallel', '--max-workers=1', '--console=plain']))
       - name: Verify optical math contracts

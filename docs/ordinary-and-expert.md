@@ -1,6 +1,6 @@
 # 普通接入与专家控制
 
-普通消费者依赖 `renderer-rtxpt`，从[标准 JVM 宿主](runtime-distribution.md)启动，用场景事务和帧请求提交实际输入。资源、上传、加速结构与原生渲染生命周期交给 provider 和上游实现。
+普通消费者依赖 `renderer-rtxpt-adapter`，从[标准 JVM 宿主](runtime-distribution.md)启动，用场景事务和帧请求提交实际输入。资源、上传、加速结构与原生渲染生命周期交给 provider 和上游实现。
 
 ## 选择执行入口
 

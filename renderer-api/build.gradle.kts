@@ -47,7 +47,8 @@ tasks.withType<Test>().configureEach {
     failOnNoDiscoveredTests = false
 }
 
-listOf("NativeLightingApplicationPatchSelfTest", "OpticalTriangleEmitterSelfTest").forEach { name ->
+val lightingContractTests = listOf("NativeLightingApplicationPatchSelfTest", "VisibleSurfaceShadowInputSelfTest", "OpticalTriangleEmitterSelfTest")
+lightingContractTests.forEach { name ->
     val contract = tasks.register<JavaExec>(name.replaceFirstChar { it.lowercase() }) {
         group = "verification"; dependsOn(tasks.testClasses)
         classpath = sourceSets.test.get().output + sourceSets.main.get().output
@@ -275,4 +276,4 @@ tasks.named("check") {
     dependsOn("meshTopologySelfTest", "verifyRendererApiBoundary", "verifyRendererApiAbi")
 }
 
-sourceSets.named("test") { java.setIncludes(setOf("**/NativeLightingApplicationPatchSelfTest.java", "**/MeshTopologySelfTest.java", "**/OpticalTriangleEmitterSelfTest.java")) }
+sourceSets.named("test") { java.setIncludes((lightingContractTests + "MeshTopologySelfTest").map { "**/$it.java" }) }

@@ -173,8 +173,8 @@ def assert_rtxpt_authorized_patches(sdk_root='build/upstream-rtxpt/source', buil
             if (original_hash != original_digest or entry.get('officialSha256') != original_hash
                     or entry.get('variantSha256') != variant_hash or variant_hash != PIPELINE_VARIANTS[name]):
                 raise ValueError(f'D3D12 bridge variant hash differs: {name}')
-        same_path(manifest['files']['adapterHeader'], REPO_ROOT / 'renderer-rtxpt/src/main/cpp/rtxpt_d3d12_pipeline_cache.h')
-        same_path(manifest['files']['uploadMaintenance'], REPO_ROOT / 'renderer-rtxpt/src/main/cpp/rtxpt_d3d12_upload_maintenance.inl')
+        same_path(manifest['files']['adapterHeader'], REPO_ROOT / 'renderer-rtxpt-adapter/src/main/cpp/rtxpt_d3d12_pipeline_cache.h')
+        same_path(manifest['files']['uploadMaintenance'], REPO_ROOT / 'renderer-rtxpt-adapter/src/main/cpp/rtxpt_d3d12_upload_maintenance.inl')
     return dict(AuthorizedExceptions=5, AuthorizedVariants=len(results) + 3, SourceContractsVerified=True,
                 GeneratedVariantsVerified=require_generated, Variants=results, PlayerShaderVariants=PLAYER_SHADERS,
                 NetworkGuarantee='Disabled sessions bypass Streamline initialization and native entry imports; enabled sessions can retain mandatory Streamline updates.')

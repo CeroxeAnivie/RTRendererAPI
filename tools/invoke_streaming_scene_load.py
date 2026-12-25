@@ -10,7 +10,7 @@ from native_scene_tools import MEMORY_LIMIT_GIB, REPO, bounded_run, checked_boun
 from streaming_scene_contract import (CLASS_PATTERN, MAIN_CLASS, PACKAGE, Workload, add_workload_arguments,
                                      json_text, read_gpu_baseline, read_result, save_json, sha256, timestamp_utc)
 
-SOURCE = REPO / 'renderer-rtxpt/src/test/java' / PACKAGE / 'RtxptStreamingWorkload.java'
+SOURCE = REPO / 'renderer-rtxpt-adapter/src/test/java' / PACKAGE / 'RtxptStreamingWorkload.java'
 FIXED_SOURCES = 45000
 FIXED_MESHES = 3662
 IDLE_WAIT_SECONDS = 30
