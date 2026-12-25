@@ -7,17 +7,27 @@ final class RtxptLightingRoles {
     private static final int RECEIVER = 1;
     private static final int SHADOW = 2;
     private static final int BOUNCE = 4;
+    // A finite instance ray mask and a publication's surface flags are
+    // different namespaces: flag 8 already means receiver backface culling.
+    static final int SECONDARY_MASK = 8;
+    static final int SECONDARY_ATTRIBUTE = 128;
     private static final int DOUBLE_SIDED_SHADOW = 16;
     private static final int SURFACE_TRAVERSAL = RECEIVER | SHADOW | BOUNCE;
     static final int TRAVERSAL = SURFACE_TRAVERSAL | NativeLightingPublication.Instance.DIELECTRIC_BOUNDARY;
+    static final int INSTANCE_MASK = TRAVERSAL | SECONDARY_MASK;
     private static final int DEFAULT_ROLES = SURFACE_TRAVERSAL | DOUBLE_SIDED_SHADOW;
     private RtxptLightingRoles() { }
     static int restrict(int requested,int mask,boolean castsShadow) {
-        if(mask!=255&&(mask&~TRAVERSAL)!=0)throw new IllegalArgumentException("Unsupported native lighting ray mask");
+        if(mask!=255&&(mask&~INSTANCE_MASK)!=0)throw new IllegalArgumentException("Unsupported native lighting ray mask");
         if(mask==0)return 0;
         int allowed=mask==255?TRAVERSAL:mask;
         if(!castsShadow)allowed&=~SHADOW;
-        return requested&(allowed|~TRAVERSAL);
+        int flags=requested&(allowed|~TRAVERSAL);
+        // Opt in only on an explicit mask. A surface override must still permit
+        // receiver shading. In particular, mask 255 does not promote blockers.
+        if(mask!=255&&(mask&SECONDARY_MASK)!=0&&(requested&RECEIVER)!=0)
+            flags|=SECONDARY_ATTRIBUTE;
+        return flags;
     }
     static boolean same(PrimitiveInstance a,PrimitiveInstance b) {
         return a==b||a.visibilityMask()==b.visibilityMask()&&a.castsShadow()==b.castsShadow()

@@ -722,7 +722,7 @@ public final class MaterialAsset {
         }
 
         /**
-         * Independent lighting only. Normal texture is OpenGL XY, AO, height; the metal-rough
+         * Independent lighting only. Normal texture is tangent-space XY (+Y up), AO, height; the metal-rough
          * texture stores F0 code, perceptual roughness, metallic and porosity/scattering code.
          * Tangents are reconstructed from triangle UVs. Emission retains standard linear radiance.
          * @param value enable extended channels

@@ -188,7 +188,7 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptUpstreamProof_runNative(
 
 extern "C" JNIEXPORT jint JNICALL
 Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_bridgeAbiVersion(JNIEnv*, jclass) {
-    return 11;
+    return 13;
 }
 
 extern "C" JNIEXPORT jobjectArray JNICALL
@@ -316,6 +316,73 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_frameContext(JNIEnv* env, jclass, 
             app.Renderer().lighting.sceneRevision = uint64_t(revision);
         });
     } catch (const std::exception& error) { Throw(env, error); }
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_acquireVisibleSurface(JNIEnv* env,jclass,jlong handle,jlong sequence,jlong generation,jint width,jint height){
+    try {
+        if(sequence<0||generation<=0||width<=0||height<=0||width>16384||height>16384)
+            throw std::invalid_argument("Invalid visible-surface target extent or identity");
+        std::array<uint64_t,9> target{};
+        Get(handle)->session->Invoke([&](auto& app){
+            auto& surface=app.Renderer().lighting.visibleSurface;
+            target=surface.Acquire(app.DeviceManager().GetDevice(),sequence,generation,width,height);
+        });
+        auto result=env->NewLongArray(target[0]?jsize(target.size()):0);
+        if(result&&target[0]){
+            std::array<jlong,9> values{};
+            for(size_t i=0;i<target.size();++i)values[i]=jlong(target[i]);
+            env->SetLongArrayRegion(result,0,jsize(values.size()),values.data());
+        }
+        if(target[0]&&(!result||env->ExceptionCheck()))Get(handle)->session->Invoke([&](auto& app){
+            app.Renderer().lighting.visibleSurface.Abandon(target[0],target[5],false);
+        });
+        return result;
+    }catch(const std::exception& error){Throw(env,error);return nullptr;}
+}
+extern "C" JNIEXPORT jboolean JNICALL
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_publishVisibleSurface(JNIEnv* env,jclass,jlong handle,jlong identity,jlong ready,jlong sequence,jlong generation,jint width,jint height){
+    try{
+        if(identity<=0||ready<=0||(ready&1)==0||sequence<0||generation<=0||width<=0||height<=0||width>16384||height>16384)
+            throw std::invalid_argument("Invalid shared receiver publication");
+        auto renderer=Get(handle);
+        if(uint64_t(sequence)!=renderer->sequence)return JNI_FALSE;
+        // Attach in the exact frame action list, after queued scene reset,
+        // camera and resources. An immediate Invoke would run before them.
+        renderer->session->Enqueue([identity,ready,sequence,generation,width,height](auto& app){
+            auto& lighting=app.Renderer().lighting;
+            auto& s=lighting.visibleSurface;s.invalidate();
+            if(uint64_t(sequence)!=lighting.sequence||!s.Publish(identity,ready,sequence,generation,width,height))
+                s.Abandon(identity,ready,true);
+        });
+        return JNI_TRUE;
+    }catch(const std::exception& error){Throw(env,error);return JNI_FALSE;}
+}
+extern "C" JNIEXPORT void JNICALL
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_abandonVisibleSurface(JNIEnv* env,jclass,jlong handle,jlong identity,jlong ready,jboolean signaled){
+    try{Get(handle)->session->Invoke([&](auto& app){app.Renderer().lighting.visibleSurface.Abandon(identity,ready,signaled==JNI_TRUE);});}
+    catch(const std::exception& error){Throw(env,error);}
+}
+extern "C" JNIEXPORT void JNICALL
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_quarantineVisibleSurface(JNIEnv* env,jclass,jlong handle,jlong identity,jlong ready){
+    try{Get(handle)->session->Invoke([&](auto& app){app.Renderer().lighting.visibleSurface.Quarantine(identity,ready);});}
+    catch(const std::exception& error){Throw(env,error);}
+}
+extern "C" JNIEXPORT void JNICALL
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_uploadVisibleSurface(JNIEnv* env,jclass,jlong handle,jlong sequence,jlong generation,jint width,jint height,jfloatArray data){
+    try{
+        if(sequence<0||generation<=0||width<=0||height<=0||width>16384||height>16384||
+            !data||int64_t(width)*height*4!=env->GetArrayLength(data))throw std::invalid_argument("Invalid visible-surface upload layout");
+        auto packed=Floats(env,data);
+        Get(handle)->session->Enqueue([sequence,generation,width,height,packed=std::move(packed)](auto& app) mutable {
+            auto& s=app.Renderer().lighting.visibleSurface;s.invalidate();s.Upload(sequence,generation,width,height,std::move(packed));
+        });
+    }catch(const std::exception& error){Throw(env,error);}
+}
+extern "C" JNIEXPORT void JNICALL
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_invalidateVisibleSurface(JNIEnv* env,jclass,jlong handle){
+    try {Get(handle)->session->Invoke([](auto& app){app.Renderer().lighting.visibleSurface.invalidate();});}
+    catch(const std::exception& error){Throw(env,error);}
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -572,8 +639,11 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_nativeLightingAttributeRows(JNIEnv
             for(size_t i=0;i<keys.size();++i) {
                 if(!seen.insert(keys[i]).second || !renderer.HasInstance(keys[i])) throw std::invalid_argument("Unknown or duplicate instance attribute");
                 const auto* words=values.data()+i*stride;
-                constexpr uint32_t knownRoles=RtrNativeLightingPass::AllTraversalRoles|8u|16u;
-                if(!std::isfinite(words[0]) || words[0]<0 || words[0]>knownRoles || words[0]!=float(uint32_t(words[0])) || words[1]<0 || words[1]>1 || words[2]<0 || words[2]>1)
+                // 128 identifies secondary entity geometry to the shader. The
+                // native TLAS translates it to the dedicated hardware mask.
+                constexpr uint32_t knownRoles=RtrNativeLightingPass::AllAttributeTraversalRoles|8u|16u;
+                if(!std::isfinite(words[0]) || words[0]<0 || words[0]>knownRoles || words[0]!=float(uint32_t(words[0]))
+                        || (uint32_t(words[0])&~knownRoles)!=0 || words[1]<0 || words[1]>1 || words[2]<0 || words[2]>1)
                     throw std::invalid_argument("Invalid role or visibility attribute");
                 if(!std::isfinite(words[3])||words[3]<0||words[3]>3||words[3]!=float(uint32_t(words[3])))
                     throw std::invalid_argument("Invalid explicit previous-transform flags");

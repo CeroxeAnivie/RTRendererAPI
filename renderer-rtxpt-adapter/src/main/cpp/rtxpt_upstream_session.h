@@ -5,6 +5,7 @@
 #include "rtxpt_network_policy.h"
 #include "rtxpt_startup_progress.h"
 #include <optional>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
@@ -336,16 +337,37 @@ private:
                     m_statistics.updateNanoseconds += Nanoseconds(updateBegin);
                 }
             }, [&](auto&, auto) {
-                if (!active || !actionsApplied || !application.Renderer().IsSceneLoaded() ||
+                auto& renderer=application.Renderer();
+                auto& lighting=renderer.lighting;
+                const bool cancelled=m_stop.load(std::memory_order_relaxed);
+                if (cancelled || !active || !actionsApplied || !renderer.IsSceneLoaded() ||
                     application.Renderer().HasAsyncLoadingInProgress()) {
-                    auto& pass=application.Renderer().lighting;
-                    pass.visibilityHistory.Finish(frameSequence,pass.sequence,RtrVisibilityTrace::NotRendered);
-                    pass.apertureField.Finish(false);
+                    const auto* why=cancelled?"owner-cancelled":!active?"owner-inactive":!actionsApplied?"actions-not-applied":
+                        !renderer.IsSceneLoaded()?"scene-not-loaded":"async-loading";
+                    lighting.visibilityHistory.Finish(frameSequence,lighting.sequence,RtrVisibilityTrace::NotRendered);
+                    if(active&&actionsApplied)lighting.FinishDirect(frameSequence,false,why);
+                    lighting.directRegions.Invalidate(why);
+                    if(actionsApplied)lighting.visibleSurface.Finish(frameSequence,false);
+                    lighting.apertureField.Finish(false);
                     RtrGpuProfile::FrameBoundary();return;
                 }
-                if (m_afterRender) m_afterRender(application);
-                application.Renderer().lighting.visibilityHistory.Finish(frameSequence,application.Renderer().lighting.sequence);
-                application.Renderer().lighting.apertureField.Finish(true);
+                const bool directCompleted=lighting.active&&lighting.sequence==frameSequence;
+                if(lighting.active&&!directCompleted){
+                    lighting.FinishDirect(frameSequence,false,"frame-sequence-mismatch");
+                    throw std::runtime_error("Cannot publish lighting for a different frame sequence");
+                }
+                if (m_afterRender) {
+                    try{m_afterRender(application);}
+                    catch(...){
+                        if(lighting.active)lighting.TraceDirectPublish(frameSequence,"after-render",false,"output-publication-failed");
+                        lighting.FinishDirect(frameSequence,false,"output-publication-failed");throw;
+                    }
+                    if(lighting.active&&!renderer.LeanSignalPublished())
+                        lighting.TraceDirectPublish(frameSequence,"after-render",true,"output-callback-complete");
+                }
+                lighting.visibilityHistory.Finish(frameSequence,lighting.sequence);
+                lighting.visibleSurface.Finish(frameSequence,lighting.sequence==frameSequence);
+                lighting.apertureField.Finish(true);
                 RtrGpuProfile::FrameBoundary();
                 if(frameRequestBegin){
                     const auto ownerEnd=RtrDiagnostics::Now();
@@ -357,6 +379,9 @@ private:
                 }
                 {
                     std::lock_guard lock(m_mutex);
+                    const bool stopped=m_stop.load(std::memory_order_relaxed);
+                    lighting.FinishDirect(frameSequence,directCompleted&&!stopped,stopped?"owner-cancelled":"lighting-inactive");
+                    if(stopped)return;
                     ++m_statistics.requests;
                     m_statistics.renderedNanoseconds += Nanoseconds(renderBegin);
                     m_statistics.vsyncEnabled = application.DeviceManager().IsVsyncEnabled();
@@ -378,6 +403,8 @@ private:
             } catch (...) {
                 auto& pass=application.Renderer().lighting;
                 pass.visibilityHistory.Finish(frameSequence,pass.sequence,RtrVisibilityTrace::Failed);
+                pass.FinishDirect(frameSequence,false,"render-failed");
+                pass.directRegions.Invalidate("render-failed");pass.visibleSurface.invalidate();
                 RtrGpuProfile::Shutdown();
                 application.End();
                 throw;
@@ -410,7 +437,8 @@ private:
     const std::exception_ptr m_closedFailure = std::make_exception_ptr(ClosedError());
     uint64_t m_requested = 0, m_completed = 0;
     uint64_t m_frameRequestBegin=0,m_frameSequence=0,m_frameRevision=0;
-    bool m_initialized = false, m_stop = false, m_stopped = false;
+    std::atomic<bool> m_stop{false};
+    bool m_initialized = false, m_stopped = false;
 };
 
 } // namespace rtr::upstream

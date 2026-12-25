@@ -27,11 +27,11 @@ struct RtrNativeConstants
     float4 moon; // toward source, moonlight weight
     float4 gi; // distance,intensity,epsilon,reserved
     RtrLightingStyle style;
-    uint4 publication; // app-data bytes,generation low/high,diagnostic counts enabled
+    uint4 publication; // app-data bytes, generation low/high, flags
     uint4 clock; // time nanos low/high, whole seconds modulo 65536, fractional second as float bits
     float4 fogRanges; // spherical start/end, cylindrical start/end
     float4 fogControl; // opacity, tangent of sun angular radius, surface wetness, sky luminance
-    float4 skyOcclusion; // diffuse obscurance strength, finite reach, reserved
+    float4 skyOcclusion; // diffuse obscurance strength/reach; zw: optical sky RG, or store mask/packed origin in regional PSOs only
     float4 wetFilmResponse; // roughness transition start/end, wet-film reflection scale
     uint4 cameraMediumSlots; // 0 = unspecified; UINT_MAX = no volume; otherwise instance index + 1
     uint4 opticalViewport; // exact viewport width/height, allocated refinement jobs, reserved
@@ -214,6 +214,12 @@ void RtrFlushWork(){
 }
 uint RtrQueryFlags(){return g.style.limits.w>=2||(g.publication.w&32)!=0?RAY_FLAG_FORCE_NON_OPAQUE:((g.publication.w&4)!=0?RAY_FLAG_NONE:((g.publication.w&2)!=0||g.style.limits.w!=0?RAY_FLAG_FORCE_NON_OPAQUE:RAY_FLAG_NONE));}
 uint RtrQueryMask(uint role){return (g.publication.w&64)!=0?role:1;}
+// Explicit opt-in for surfaces seen through a reflected/refracted segment.
+// TLAS bit 8 selects those instances; the attribute table keeps bit 8 for
+// backface culling, and bit 128 grants the extra surface role instead.
+static const uint RtrSecondaryMask=8u;
+static const uint RtrSecondarySurfaces=1u|RtrSecondaryMask;
+static const uint RtrSecondaryAttribute=128u;
 float3 RtrPosition(ByteAddressBuffer vertices,GeometryData geometry,uint i){return asfloat(vertices.Load3(geometry.positionOffset+i*12));}
 float2 RtrUv(ByteAddressBuffer vertices,GeometryData geometry,uint i)
 {return geometry.texCoord1Offset==0xffffffff?0:asfloat(vertices.Load2(geometry.texCoord1Offset+i*8));}
@@ -651,12 +657,20 @@ bool RtrFullOpaqueCoverage(RtrInstance instance)
 bool RtrAcceptCandidate(uint instance,uint geometry,uint primitive,float2 attributes,bool frontFace,uint role)
 {
     RtrInstance data=t_InstanceAttributes[instance];uint roles=uint(data.rolesVisibility.x);
-    if((roles&role)==0||(role==1&&(roles&8)!=0&&!frontFace))return false;
-    if(RtrFullOpaqueCoverage(data))return true;
+    bool secondaryBack=!frontFace&&(roles&RtrSecondaryAttribute)!=0&&(role==RtrSecondarySurfaces||role==4u);
+    if(role==RtrSecondarySurfaces){
+        if((roles&(1u|RtrSecondaryAttribute))==0)return false;
+        role=1u; // same face policy, cutout and material evaluation as terrain
+    }else if((roles&role)==0)return false;
+    if(role==1u&&(roles&8u)!=0&&!frontFace)return false;
+    if(!secondaryBack&&RtrFullOpaqueCoverage(data))return true;
     uint index=t_Instances[instance].firstGeometryIndex+geometry;
     GeometryData geom=t_Geometry[index];RtrGeometryAttributes mapping=t_GeometryBaselines[index];
     float ior;uint alphaTestSource;
     MaterialConstants material=RtrMaterial(geom,primitive,mapping,ior,alphaTestSource);
+    // A shadow may be double-sided without its material returning radiance
+    // from the back. Use the actual primitive's surface override, not mesh 0.
+    if(secondaryBack&&(material.flags&MaterialFlags_DoubleSided)==0)return false;
     float3 transmission;bool opaque;
     return RtrAcceptCandidateSurface(data,primitive,attributes,role,geom,mapping,material,alphaTestSource,1,0,0,transmission,opaque);
 }
@@ -664,10 +678,32 @@ bool RtrAcceptCandidate(uint instance,uint geometry,uint primitive,float2 attrib
 #ifdef RTR_SPARSE_VISIBILITY
 #include "RtrNativeVisibilityHistory.hlsli"
 #endif
-bool RtrTrace(float3 origin,float3 direction,float distance,uint role,out RtrReceiver receiver,bool grassCoverageOnly=false)
+bool RtrTrace(float3 origin,float3 direction,float distance,uint role,out RtrReceiver receiver,bool grassCoverageOnly=false
+#ifdef RTR_VISIBLE_SURFACE_INPUT
+    ,float4 visibleSurface=0
+#endif
+)
 {
+#ifdef RTR_VISIBLE_SURFACE_INPUT
+    // A current raster plane is only a search hint, never a substitute for a
+    // native primary hit. Query the entire prefix from the ordinary TMin: a
+    // strict interior hit is already the closest, irrespective of the tail.
+    // In particular, don't start near the hinted plane and miss thin foreground geometry.
+    float depth=visibleSurface.x;
+    float3 normal=visibleSurface.yzw;
+    float normalLengthSquared=dot(normal,normal);
+    bool hasNormal=any(normal!=0);
+    float depthError=max(1e-4,depth*(16*1.192092896e-7)); // search slack, not a proof of surface identity
+    float prefixEnd=depth+4*depthError;
+    bool usePrefix=role==1 && all(isfinite(visibleSurface)) && depth>g.gi.z+depthError
+        && prefixEnd<distance && (!hasNormal || abs(normalLengthSquared-1)<.02);
+    [loop]while(true){
+    float traceEnd=usePrefix?prefixEnd:distance;
+#else
+    float traceEnd=distance;
+#endif
     RTR_TIME_BEGIN(traverse,rtrTimingLane)
-    RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=g.gi.z;ray.TMax=distance;
+    RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=g.gi.z;ray.TMax=traceEnd;
     RayQuery<RAY_FLAG_NONE> query;query.TraceRayInline(t_Scene,RtrQueryFlags(),RtrQueryMask(role),ray);
     uint candidateIndex=0;
     while(query.Proceed())if(query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE)
@@ -681,10 +717,36 @@ bool RtrTrace(float3 origin,float3 direction,float distance,uint role,out RtrRec
     RTR_TIME_END(traverse,RTR_DETAIL(TraceTraversal))
     receiver=(RtrReceiver)0;
     RtrPhoton(58,float3(query.CommittedStatus()==COMMITTED_TRIANGLE_HIT,query.CommittedInstanceIndex(),query.CommittedGeometryIndex()));
-    if(query.CommittedStatus()!=COMMITTED_TRIANGLE_HIT)return false;
+    bool hit=query.CommittedStatus()==COMMITTED_TRIANGLE_HIT;
+#ifdef RTR_VISIBLE_SURFACE_INPUT
+    if(usePrefix){
+        // A miss (including raster-only surfaces) never establishes native sky.
+        // Reject a different foreground hit before doing any receiver shading.
+        if(!hit || !(abs(query.CommittedRayT()-depth)<=depthError && query.CommittedRayT()<prefixEnd)){
+            usePrefix=false;
+            continue;
+        }
+    }
+#endif
+    if(!hit)return false;
     RtrPhoton(59,float3(query.CommittedPrimitiveIndex(),query.CommittedRayT(),query.CommittedTriangleBarycentrics().x));
     RTR_TIME_BEGIN(load,rtrTimingLane) receiver=RtrLoad(query.CommittedInstanceIndex(),query.CommittedGeometryIndex(),query.CommittedPrimitiveIndex(),
-        query.CommittedTriangleBarycentrics(),origin,direction,query.CommittedRayT(),query.CommittedWorldToObject3x4(),grassCoverageOnly); RTR_TIME_END(load,RTR_DETAIL(ReceiverLoad)) return true;
+        query.CommittedTriangleBarycentrics(),origin,direction,query.CommittedRayT(),query.CommittedWorldToObject3x4(),grassCoverageOnly); RTR_TIME_END(load,RTR_DETAIL(ReceiverLoad))
+#ifdef RTR_VISIBLE_SURFACE_INPUT
+    if(usePrefix && hasNormal){
+        normal*=rsqrt(normalLengthSquared);
+        if(dot(normal,direction)>0)normal=-normal;
+        float planeResidual=dot(normal,(receiver.position-origin)-direction*depth);
+        if(!(dot(normal,receiver.geometricNormal)>.999 && abs(planeResidual)<=depthError)){
+            usePrefix=false;
+            continue;
+        }
+    }
+#endif
+    return true;
+#ifdef RTR_VISIBLE_SURFACE_INPUT
+    }
+#endif
 }
 #include "RtrLocalShadowEvidence.hlsli"
 #ifdef RTR_SHADOW_RECTANGLE
@@ -1824,6 +1886,20 @@ float3 RtrIncident(RtrReceiver receiver)
     if(g.moon.w*cosine>0)local+=g.style.moonAndMode.rgb*g.moon.w*cosine*RtrShadow(receiver,g.moon.xyz,1e20);
     return local;
 }
+float3 RtrSurfaceEmission(MaterialConstants material,RtrGeometryAttributes mapping,float2 uv)
+{
+    float3 emission=material.emissiveColor;
+    if((material.flags&MaterialFlags_UseEmissiveTexture)!=0)
+        emission*=RtrSampleTexture(material.emissiveTextureIndex,uv,mapping.emissivePolicy).rgb;
+    return emission;
+}
+float3 RtrSurfaceEmission(RtrReceiver hit)
+{
+    uint index=t_Instances[hit.instance].firstGeometryIndex+hit.geometry;
+    RtrGeometryAttributes mapping=t_GeometryBaselines[index];
+    MaterialConstants material=RtrMaterial(t_Geometry[index],hit.primitive,mapping);
+    return RtrSurfaceEmission(material,mapping,hit.uv);
+}
 float3 RtrOneBounce(RtrReceiver receiver)
 {
     if(g.grid.w==0||receiver.diffuseWeight<=0)return 0;
@@ -1834,10 +1910,16 @@ float3 RtrOneBounce(RtrReceiver receiver)
         float radius=sqrt((float(i)+.5)/g.grid.w),angle=(float(i)+.5)*2.39996323;
         float3 direction=tangent*(radius*cos(angle))+bitangent*(radius*sin(angle))+receiver.normal*sqrt(max(0,1-radius*radius));
         RtrCount(3);RtrReceiver bounce;
-        if(RtrTrace(receiver.position+receiver.geometricNormal*g.gi.z,direction,g.gi.x,4,bounce))
-            sum+=bounce.albedo*bounce.diffuseWeight*RtrIncident(bounce);
+        if(RtrTrace(receiver.position+receiver.geometricNormal*g.gi.z,direction,g.gi.x,4,bounce)){
+            float3 outgoing=RtrSurfaceEmission(bounce);
+            if(bounce.diffuseWeight>0)outgoing+=bounce.albedo*bounce.diffuseWeight*RtrIncident(bounce);
+            sum+=outgoing*bounce.opacity*bounce.visibility;
+        }
     }
-    return receiver.albedo*receiver.diffuseWeight*sum*(g.gi.y/g.grid.w)*receiver.visibility*(1-receiver.fog);
+    // Unit-albedo packets are composited against the current high-resolution
+    // raster. Only omit the primary albedo, never the bounce material.
+    float3 primaryAlbedo=(g.publication.w&0x08000000u)!=0?float3(1,1,1):receiver.albedo;
+    return primaryAlbedo*receiver.diffuseWeight*sum*(g.gi.y/g.grid.w)*receiver.visibility*(1-receiver.fog);
 }
 #ifndef RTR_LIGHTING_EXTENSION
 static float3 rtrDirectionalSpecular;
@@ -1848,14 +1930,21 @@ bool RtrSunIsPrimary()
     return g.sun.w>0 && (g.moon.w<=0 || g.sun.w*g.style.correction.z>=g.moon.w*g.style.correction.w);
 }
 
+#ifdef RTR_REGIONAL_DIRECT
+void RtrStoreSunEvidence(uint2 pixel,bool valid,RtrReceiver receiver,uint writeMask)
+#else
 void RtrStoreSunEvidence(uint2 pixel,bool valid,RtrReceiver receiver)
+#endif
 {
+#ifndef RTR_REGIONAL_DIRECT
+    const uint writeMask=g.grid.z;
+#endif
     // Keep zero-depth relief texels eligible: they can sit immediately beside
     // a deep intersection. Negative means no eligible receiver, not a hole.
-    if((g.grid.z&512)!=0)
+    if((writeMask&512)!=0)
         u_ReliefDepth[pixel]=valid&&receiver.reliefTexture>=0&&receiver.distance<24&&receiver.opacity>=.99
             &&receiver.transmission<.01&&receiver.diffuseWeight>0?receiver.reliefDepth:-1;
-    if((g.grid.z&(32|256))!=0){
+    if((writeMask&(32|256))!=0){
         float4 evidence=valid&&rtrSunClass!=0?float4(receiver.distance*rtrSunClass,receiver.geometricNormal):0;
         if(valid&&rtrEmitterFace.x!=0)evidence=float4(0,rtrEmitterFace);
         u_SunEvidence[pixel]=evidence;
@@ -1961,20 +2050,15 @@ float3 RtrReflectedLight(RtrReceiver hit,bool resolveLighting)
 
 float3 RtrReflectedSurface(RtrReceiver hit,bool resolveLighting)
 {
-    float3 reflected=hit.albedo*RtrReflectedLight(hit,resolveLighting);
-    if(hit.porosity>=0){
-        GeometryData geom=t_Geometry[t_Instances[hit.instance].firstGeometryIndex+hit.geometry];
-        RtrGeometryAttributes mapping=t_GeometryBaselines[t_Instances[hit.instance].firstGeometryIndex+hit.geometry];
-        MaterialConstants mat=RtrMaterial(geom,hit.primitive,mapping);
-        if((mat.flags&MaterialFlags_UseEmissiveTexture)!=0)reflected+=mat.emissiveColor*RtrSampleTexture(mat.emissiveTextureIndex,hit.uv,mapping.emissivePolicy).rgb;
-    }
+    float3 reflected=RtrSurfaceEmission(hit);
+    if(hit.diffuseWeight>0)reflected+=hit.albedo*hit.diffuseWeight*RtrReflectedLight(hit,resolveLighting);
     return reflected;
 }
 
 float3 RtrFilmScene(float3 origin,float3 direction,float reach,float sky,bool resolveLighting)
 {
     RtrReceiver hit;
-    if(!RtrTrace(origin,direction,reach,1,hit))return sky;
+    if(!RtrTrace(origin,direction,reach,RtrSecondarySurfaces,hit))return sky;
     float3 surface=RtrReflectedSurface(hit,resolveLighting);
     float coverage=(1-smoothstep(reach*.7,reach,hit.distance))*hit.opacity*hit.visibility;
     return lerp(sky,surface,coverage);

@@ -7,7 +7,7 @@ import top.ceroxe.rt.renderer.api.*;
 
 /** Retained input conversion and ownership at the original RTXPT call boundary. */
 final class RtxptRenderer implements Renderer, RtxptAccess,
-        SparseLightingControl, NativeLightingControl {
+        SparseLightingControl, NativeLightingControl, RtxptVisibleSurfaceAccess {
     private final Thread owner=Thread.currentThread();
     private final boolean externalPresentation;
     private final boolean officialOnly;
@@ -34,6 +34,10 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
     private RtxptOpticalEmitterPacket appliedOpticalEmitterPacket=RtxptOpticalEmitterPacket.pack(List.of());
     private long handle,revision,submitted=-1,completed=-1;
     private final RtxptVisibleSurfaceShadow visibleSurfaceShadow=new RtxptVisibleSurfaceShadow();
+    private VisibleSurfaceShadowTarget sharedVisibleSurface;
+    private final Map<Long,VisibleSurfaceShadowTarget> borrowedVisibleSurfaces=new HashMap<>();
+    private long sharedVisibleGeneration;
+    private int sharedVisibleWidth,sharedVisibleHeight,sharedVisibleGridWidth,sharedVisibleGridHeight;
     private boolean closed,scenePublished,fullReset=true,windowClosed;
     private boolean sessionRequiresStreamline;
     private int width,height;
@@ -90,7 +94,7 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
     @Override public RtxptDiagnostics.NativeMonitor nativeDiagnosticMonitor(){ready();if(handle==0)throw new IllegalStateException("Submit before acquiring native diagnostics");return RtxptDiagnostics.nativeMonitor(handle);}
     @Override public <T> Optional<T> extension(Class<T> type){
         Objects.requireNonNull(type);
-        if(officialOnly&&(type==NativeLightingControl.class||type==SparseLightingControl.class))return Optional.empty();
+        if(officialOnly&&(type==NativeLightingControl.class||type==SparseLightingControl.class||type==RtxptVisibleSurfaceAccess.class))return Optional.empty();
         return type.isInstance(this)?Optional.of(type.cast(this)):Optional.empty();
     }
     @Override public SceneUpdateResult apply(SceneTransaction tx){return apply(tx,List.of(),LongBuffer.allocate(0));}
@@ -141,10 +145,14 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
     private FrameSubmissionResult submit(RenderFrameRequest frame,boolean admitted,java.util.function.Consumer<LightingFrameLease> output,ConsumerScheduling scheduling){
         ready();Objects.requireNonNull(frame);long begin=recorder.clock();
         RtxptInputContract.validateFrame(frame,nativeLightingPlan!=null);
-        visibleSurfaceShadow.validateFrame(frame.sequence(),frame.width(),frame.height());
-        // A CPU raster snapshot is strictly single-frame input. Retire it before
-        // any native work so a later submit can never reuse these pixels.
-        visibleSurfaceShadow.retireFrame();
+        var projection=frame.camera().hasExactProjection()?frame.camera().exactProjection():null;
+        int viewportWidth=projection==null?frame.width():projection.viewportWidth();
+        int viewportHeight=projection==null?frame.height():projection.viewportHeight();
+        var rasterInput=visibleSurfaceShadow.pending();
+        try{visibleSurfaceShadow.validateFrame(frame.sequence(),viewportWidth,viewportHeight);}
+        finally{visibleSurfaceShadow.retireFrame();}
+        boolean submittedVisibleSurface=sharedVisibleSurface!=null||rasterInput!=null;
+        var reservedSurface=sharedVisibleSurface;
         if(frame.sequence()<=submitted||frame.minimumSceneRevision()>revision)throw new IllegalArgumentException("Frame sequence or resident revision mismatch");
         if(frame.width()>16384||frame.height()>16384)throw new IllegalArgumentException("Output extent exceeds the D3D12 limit");
         var opticalEmitters=nativeLightingPlan!=null&&nativeLightingPlan.signals().contains(NativeLightingPlan.Signal.INDIRECT_DIFFUSE)
@@ -278,6 +286,30 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
             if(opticalChanged||(reset&&!opticalEmitters.isEmpty()))
                 RtxptNative.nativeOpticalTriangleEmitters(handle,opticalPacket.records(),opticalPacket.volumes());
             if(!frame.temporalHistoryResets().isEmpty())RtxptNative.resetHistory(handle);
+            if(sharedVisibleSurface!=null){
+                var target=sharedVisibleSurface;sharedVisibleSurface=null;
+                boolean attached=false;
+                try{
+                    if(target.frameSequence()==frame.sequence()&&target.viewportWidth()==viewportWidth&&target.viewportHeight()==viewportHeight
+                            &&target.gridWidth()==nativeWidth&&target.gridHeight()==nativeHeight
+                            &&target.viewportGeneration()==sharedVisibleGeneration
+                            &&projection!=null&&projection.jitterConvention()==ExactProjectionState.JitterConvention.NONE){
+                        attached=RtxptNative.publishVisibleSurface(handle,target.identity(),target.readyValue(),target.frameSequence(),
+                                target.viewportGeneration(),target.gridWidth(),target.gridHeight());
+                        if(attached)borrowedVisibleSurfaces.remove(target.identity());
+                    }
+                }catch(RuntimeException|LinkageError rejected){
+                    // Optional hint transport failure must not replace the current
+                    // frame's ordinary lighting. Device errors still fail in frame().
+                    System.getLogger(RtxptRenderer.class.getName()).log(System.Logger.Level.DEBUG,
+                            "Shared visible-surface hint was not attached",rejected);
+                }finally{if(!attached)try{abandonVisibleSurfaceShadowTarget(target,true);}
+                    catch(RuntimeException|LinkageError cleanup){System.getLogger(RtxptRenderer.class.getName()).log(
+                            System.Logger.Level.DEBUG,"Could not return the shared visible-surface target",cleanup);}}
+            }else if(rasterInput!=null){
+                float[] packed=RtxptVisibleSurfaceShadow.pack(rasterInput,frame,nativeWidth,nativeHeight);
+                if(packed!=null)RtxptNative.uploadVisibleSurface(handle,frame.sequence(),rasterInput.viewportGeneration(),nativeWidth,nativeHeight,packed);
+            }
             begin=recorder.clock();failed=true;
             try{
                 if(RtxptNative.frame(handle)==0){windowClosed=true;throw new IllegalStateException("RTXPT window closed before frame completion");}
@@ -299,6 +331,14 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
             for(var reason:frame.temporalHistoryResets())reasons.add(HistoryInvalidationReason.valueOf(reason.name()));
             result=FrameSubmissionResult.accepted(submitted,revision,reasons);
         }catch(RuntimeException|Error failure){
+            if(submittedVisibleSurface&&handle!=0)try{
+                clearVisibleSurfaceShadowState();RtxptNative.invalidateVisibleSurface(handle);
+                if(reservedSurface!=null){
+                    borrowedVisibleSurfaces.remove(reservedSurface.identity());
+                    RtxptNative.abandonVisibleSurface(handle,reservedSurface.identity(),reservedSurface.readyValue(),true);
+                }
+            }
+                catch(RuntimeException|Error cleanup){failure.addSuppressed(cleanup);}
             if(reserved)try{RtxptNative.abortLightingOutput(handle,frame.sequence());}catch(RuntimeException|Error cleanup){failure.addSuppressed(cleanup);}
             if(resourceBorrow!=null){RtxptNative.waitResources(handle);resourceBorrow.close();}
             resourcePackets.releaseMeshTransfer();
@@ -376,17 +416,73 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
         lightingAttributeGeneration=publication.generation();
     }
     @Override public void writeVisibleSurfaceShadow(VisibleSurfaceShadowInput input){
-        ready();lightingPublicationPlan();Objects.requireNonNull(input);
+        ready();
         // Clear first even when validation below fails: stale data is never retained.
         clearVisibleSurfaceShadowState();
-        visibleSurfaceShadow.accept(input,submitted+1);
-        // The API contract exists, but this adapter has no native upload or shader
-        // consumer yet. Reject the write instead of silently claiming it was consumed.
-        clearVisibleSurfaceShadowState();
-        throw new UnsupportedOperationException("Visible-surface receiver upload is not wired to native lighting yet");
+        if(officialOnly)throw new UnsupportedOperationException("Official RTXPT has no raster receiver input");
+        lightingPublicationPlan();visibleSurfaceShadow.accept(Objects.requireNonNull(input),submitted+1);
     }
     @Override public void clearVisibleSurfaceShadow(){ready();clearVisibleSurfaceShadowState();}
-    private void clearVisibleSurfaceShadowState(){visibleSurfaceShadow.clear();}
+    private void clearVisibleSurfaceShadowState(){
+        visibleSurfaceShadow.clear();
+        if(sharedVisibleSurface!=null)abandonVisibleSurfaceShadowTarget(sharedVisibleSurface,true);
+    }
+    @Override public Optional<VisibleSurfaceShadowTarget> acquireVisibleSurfaceShadowTarget(long sequence,long generation,
+            int viewportWidth,int viewportHeight,int gridWidth,int gridHeight){
+        ready();
+        if(officialOnly||handle==0||nativeLightingPlan==null||sequence<=submitted||generation<=0
+                ||viewportWidth<=0||viewportHeight<=0||viewportWidth>16384||viewportHeight>16384
+                ||gridWidth<=0||gridHeight<=0||gridWidth>viewportWidth||gridHeight>viewportHeight)return Optional.empty();
+        boolean resized=viewportWidth!=sharedVisibleWidth||viewportHeight!=sharedVisibleHeight
+                ||gridWidth!=sharedVisibleGridWidth||gridHeight!=sharedVisibleGridHeight;
+        if(generation<sharedVisibleGeneration||(resized&&generation==sharedVisibleGeneration))return Optional.empty();
+        sharedVisibleGeneration=generation;sharedVisibleWidth=viewportWidth;sharedVisibleHeight=viewportHeight;
+        sharedVisibleGridWidth=gridWidth;sharedVisibleGridHeight=gridHeight;
+        var d=RtxptNative.acquireVisibleSurface(handle,sequence,generation,gridWidth,gridHeight);
+        if(d.length==0)return Optional.empty();
+        if(d.length!=9||d[6]!=gridWidth||d[7]!=gridHeight||d[8]!=generation){
+            if(d.length>=6)RtxptNative.abandonVisibleSurface(handle,d[0],d[5],false);
+            throw new IllegalStateException("Invalid shared visible-surface ABI");
+        }
+        VisibleSurfaceShadowTarget target;
+        try{target=new VisibleSurfaceShadowTarget(d[0],d[1],d[2],d[3],d[4],d[5],sequence,generation,
+                viewportWidth,viewportHeight,gridWidth,gridHeight);}
+        catch(IllegalArgumentException invalid){
+            RtxptNative.abandonVisibleSurface(handle,d[0],d[5],false);
+            throw invalid;
+        }
+        borrowedVisibleSurfaces.put(target.identity(),target);
+        return Optional.of(target);
+    }
+    @Override public void publishVisibleSurfaceShadowTarget(VisibleSurfaceShadowTarget target){
+        ready();
+        if(sharedVisibleSurface==target&&target!=null)return;
+        clearVisibleSurfaceShadowState();
+        if(officialOnly||handle==0||nativeLightingPlan==null)throw new UnsupportedOperationException("Shared raster receiver input is unavailable");
+        if(borrowedVisibleSurfaces.get(Objects.requireNonNull(target).identity())!=target
+                ||target.frameSequence()<=submitted||target.viewportGeneration()!=sharedVisibleGeneration
+                ||target.viewportWidth()!=sharedVisibleWidth||target.viewportHeight()!=sharedVisibleHeight
+                ||target.gridWidth()!=sharedVisibleGridWidth||target.gridHeight()!=sharedVisibleGridHeight)
+            throw new IllegalArgumentException("Stale visible-surface target");
+        sharedVisibleSurface=target;
+    }
+    @Override public void abandonVisibleSurfaceShadowTarget(VisibleSurfaceShadowTarget target,boolean signaled){
+        ready();
+        if(handle!=0&&borrowedVisibleSurfaces.get(target.identity())==target){
+            boolean published=sharedVisibleSurface==target;
+            RtxptNative.abandonVisibleSurface(handle,target.identity(),target.readyValue(),signaled||published);
+            borrowedVisibleSurfaces.remove(target.identity());
+            if(published)sharedVisibleSurface=null;
+        }
+    }
+    @Override public void quarantineVisibleSurfaceShadowTarget(VisibleSurfaceShadowTarget target){
+        ready();
+        if(handle!=0&&borrowedVisibleSurfaces.get(target.identity())==target){
+            if(sharedVisibleSurface==target)throw new IllegalStateException("A published reservation must be retired normally");
+            RtxptNative.quarantineVisibleSurface(handle,target.identity(),target.readyValue());
+            borrowedVisibleSurfaces.remove(target.identity());
+        }
+    }
     @Override public void patchLightingApplicationData(NativeLightingApplicationPatch patch){
         ready();lightingPublicationPlan();Objects.requireNonNull(patch);
         var source=patch.data();int bytes=source.remaining();
@@ -568,6 +664,7 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
         clearVisibleSurfaceShadowState();
         if(handle!=0&&nativeLightingPlan!=null&&!RtxptNative.nativeLightingConsumersRetired(handle))throw new IllegalStateException("Complete imported lighting consumers before closing");
         if(handle!=0)RtxptNative.close(handle);
+        borrowedVisibleSurfaces.clear();
         handle=0;closed=true;recorder.close();scene=new RtxptScene();residentScene=new RtxptScene();previous=List.of();memoryTextures.clear();memoryMaterialVariants.clear();memoryMeshVariants.clear();resourcePackets.close();
         appliedOpticalEmitters=List.of();appliedOpticalEmitterPacket=RtxptOpticalEmitterPacket.pack(List.of());
         lightingInstances.clear();lightingBaselines.clear();pendingLightingInstances.clear();pendingLightingBaselines.clear();pendingLightingColors.clear();pendingGeometryVariants=List.of();

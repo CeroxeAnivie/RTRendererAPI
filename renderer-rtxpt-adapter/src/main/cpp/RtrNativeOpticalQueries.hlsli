@@ -23,7 +23,8 @@ struct RtrOpticalHit {
 
 bool RtrOpticalAcceptTerminal(uint instance,uint geometry,uint primitive,float2 barycentrics,bool frontFace,uint roles)
 {
-    if((roles&RtrReceiverRole)!=0&&RtrAcceptCandidate(instance,geometry,primitive,barycentrics,frontFace,RtrReceiverRole))
+    uint surfaceRoles=roles&RtrSecondarySurfaces;
+    if((surfaceRoles&RtrReceiverRole)!=0&&RtrAcceptCandidate(instance,geometry,primitive,barycentrics,frontFace,surfaceRoles))
         return true;
     if((roles&RtrOpticalBlockerRole)==0)return false;
     RtrInstance attributes=t_InstanceAttributes[instance];

@@ -13,6 +13,12 @@
 #endif
 #include "RtrNativeLighting.hlsl"
 
+#ifdef RTR_VISIBLE_SURFACE_INPUT
+// Adapter ABI: actual RT grid, top-left, RGBA32_FLOAT. R holds the camera-ray
+// distance; optional GBA hold a world geometric normal (zero if unspecified).
+// Zero/invalid R means no hint. Depth alone never establishes surface identity.
+Texture2D<float4> t_VisibleSurface : register(t0,space5);
+#endif
 
 [numthreads(8,8,1)]
 void main(uint2 pixel:SV_DispatchThreadID
@@ -21,6 +27,17 @@ void main(uint2 pixel:SV_DispatchThreadID
 #endif
 )
 {
+#ifdef RTR_REGIONAL_DIRECT
+    // The regional PSO is bound only with the regional constants. Dense
+    // variants do not load this lane or execute an origin-dependent branch.
+    uint offset=asuint(g.skyOcclusion.w);
+    pixel+=uint2(offset&0xffffu,offset>>16);
+    // The original signal mask selects shared shading inputs. This separate
+    // value suppresses only stores to planes outside the dependency set.
+    const uint writeMask=asuint(g.skyOcclusion.z);
+#else
+    const uint writeMask=g.grid.z;
+#endif
     if(any(pixel>=g.grid.xy))return;
 #ifdef RTR_INTERNAL_GPU_TIMING
     RtrTimingSelect(group,lane);
@@ -54,7 +71,13 @@ void main(uint2 pixel:SV_DispatchThreadID
     float3 direction=RtrNormalize(mul((float3x3)g.cameraToWorld,farView.xyz/farView.w-nearView.xyz/nearView.w));
     RTR_TIME_END(camera,LightingCamera)
     RtrReceiver receiver;
-    RTR_TIME_BEGIN(trace,rtrTimingLane) bool valid=RtrTrace(g.cameraNear.xyz,direction,1e20,1,receiver); RTR_TIME_END(trace,LightingTrace)
+    RTR_TIME_BEGIN(trace,rtrTimingLane)
+#ifdef RTR_VISIBLE_SURFACE_INPUT
+    bool valid=RtrTrace(g.cameraNear.xyz,direction,1e20,1,receiver,false,t_VisibleSurface.Load(int3(pixel,0)));
+#else
+    bool valid=RtrTrace(g.cameraNear.xyz,direction,1e20,1,receiver);
+#endif
+    RTR_TIME_END(trace,LightingTrace)
     RtrPhoton(2,direction);
     RtrPhoton(3,float3(receiver.instance,receiver.geometry,receiver.primitive));
     RtrPhoton(4,receiver.position-g.cameraNear.xyz);
@@ -66,7 +89,7 @@ void main(uint2 pixel:SV_DispatchThreadID
     RtrBeginVisibility(pixel,receiver);
 #endif
 #ifndef RTR_RECEIVER_SIGNALS_ONLY
-    if((g.grid.z&1)!=0){
+    if((writeMask&1)!=0){
         float3 gain=1;
         if(valid){RTR_TIME_BEGIN(coverage,rtrTimingLane) RtrPrepareCoverage(receiver,pixel); RTR_TIME_END(coverage,LightingCoverage) RTR_TIME_BEGIN(gainTime,rtrTimingLane) gain=RtrDirectGain(receiver); RTR_TIME_END(gainTime,LightingGain)}
         RTR_TIME_BEGIN(directOut,rtrTimingLane)
@@ -85,15 +108,26 @@ void main(uint2 pixel:SV_DispatchThreadID
         }
         RTR_TIME_END(directOut,LightingDirectOutput)
     }
-    RTR_TIME_BEGIN(specularOut,rtrTimingLane) RtrStoreDirectionalSpecular(pixel,valid,receiver.opacity); RTR_TIME_END(specularOut,LightingDirectionalSpecularOutput)
-    RTR_TIME_BEGIN(evidenceOut,rtrTimingLane) RtrStoreSunEvidence(pixel,valid,receiver); RTR_TIME_END(evidenceOut,LightingSunEvidence)
+    RTR_TIME_BEGIN(specularOut,rtrTimingLane)
+#ifdef RTR_REGIONAL_DIRECT
+    if((writeMask&16)!=0)
+#endif
+        RtrStoreDirectionalSpecular(pixel,valid,receiver.opacity);
+    RTR_TIME_END(specularOut,LightingDirectionalSpecularOutput)
+    RTR_TIME_BEGIN(evidenceOut,rtrTimingLane)
+#ifdef RTR_REGIONAL_DIRECT
+    RtrStoreSunEvidence(pixel,valid,receiver,writeMask);
+#else
+    RtrStoreSunEvidence(pixel,valid,receiver);
+#endif
+    RTR_TIME_END(evidenceOut,LightingSunEvidence)
 #ifdef RTR_SPARSE_VISIBILITY
     RtrPublishVisibility(pixel,receiver);
 #endif
 #endif
     RTR_TIME_BEGIN(other,rtrTimingLane)
-    if((g.grid.z&2)!=0)u_Indirect[pixel]=float4(0,0,0,valid?receiver.opacity:0);
-    if((g.grid.z&4)!=0)u_Geometry[pixel]=valid?float4(receiver.normal,receiver.distance):0;
-    if((g.grid.z&8)!=0)u_Identity[pixel]=valid?uint4(receiver.instance,receiver.geometry,receiver.primitive,1):uint4(0xffffffff,0xffffffff,0xffffffff,0);
+    if((writeMask&2)!=0)u_Indirect[pixel]=float4(0,0,0,valid?receiver.opacity:0);
+    if((writeMask&4)!=0)u_Geometry[pixel]=valid?float4(receiver.normal,receiver.distance):0;
+    if((writeMask&8)!=0)u_Identity[pixel]=valid?uint4(receiver.instance,receiver.geometry,receiver.primitive,1):uint4(0xffffffff,0xffffffff,0xffffffff,0);
     RTR_TIME_END(other,LightingOtherOutputs) RTR_TIME_END(frame,LightingTotal)
 }

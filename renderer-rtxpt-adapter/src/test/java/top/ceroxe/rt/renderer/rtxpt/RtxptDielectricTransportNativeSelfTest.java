@@ -158,9 +158,28 @@ public final class RtxptDielectricTransportNativeSelfTest {
                     near("blue transmission" + pixel, pixels[i + 2], EMITTER_RADIANCE * twiceTransmitted, .002);
                 }
             }
+            // Both terminals now use the host feature mask. A single-sided
+            // green sheet faces the eye between it and the glass. It must
+            // neither hide the *primary* interface nor emit from the back
+            // into the reflected lobe. Shadow sidedness is independent.
+            long decoy=SLAB+1;
+            var secondary=SceneTransaction.builder(2)
+                    .upsert(SceneInstance.builder(RED_TARGET,RED_TARGET).visibilityMask(14).build())
+                    .upsert(SceneInstance.builder(BLUE_TARGET,BLUE_TARGET).visibilityMask(14).build())
+                    .upsert(MaterialAsset.builder(decoy).baseColorRgba8(0xff000000).doubleSided(false)
+                            .emissive(new Rgb(0,EMITTER_RADIANCE,0)).build())
+                    .upsert(target(decoy,-64,64,2,-64,64))
+                    .upsert(SceneInstance.builder(decoy,decoy).visibilityMask(14).build());
+            roles.add(NativeLightingPublication.Instance.receiver(decoy));
+            var isolated=fixture.capture("fresnel-secondary-only",secondary.build(),roles,List.of());
+            fixture.expectDistance("fresnel-secondary-only",CAMERA_Z-1);
+            for(int y=SIZE/2-6;y<SIZE/2+6;y++)for(int x=SIZE/2-6;x<SIZE/2+6;x++){
+                int i=(y*SIZE+x)*3;
+                for(int c=0;c<3;c++)near("secondary mask channel "+c+" at "+x+","+y,isolated[i+c],pixels[i+c],.002);
+            }
             // Let the diagnostic read back without forcing the optical frame to wait for the CPU.
-            fixture.submit(2, 1, List.of());
-            fixture.checkLease(2, Set.of(signal));
+            fixture.submit(3, 2, List.of());
+            fixture.checkLease(3, Set.of(signal));
         }
         System.out.printf("DIELECTRIC_BRIDGE_FRESNEL_NATIVE PASS rays=144 output=%s%n", output);
     }

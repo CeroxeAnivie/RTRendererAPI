@@ -55,9 +55,10 @@ public record NativeLightingPlan(int width,int height,Set<Signal> signals,int gi
     public enum DiffuseOutput {
         /** Diffuse radiance with receiver albedo applied by the renderer. */
         MATERIAL_APPLIED,
-        /** Transmitted diffuse radiance for unit RGB albedo. Reconstruct the signal, then multiply
+        /** Diffuse radiance for unit receiver RGB albedo. Reconstruct the signal, then multiply
          * by the final receiver's linear diffuse albedo. Opacity and encoding are unchanged.
-         * Requires INDIRECT_DIFFUSE, zero GI samples and reconstruction NONE. */
+         * Requires INDIRECT_DIFFUSE and reconstruction NONE. Nonzero bounce samples also
+         * require NORMAL_DISTANCE for correspondence. The bounce surface retains its material. */
         MATERIAL_INDEPENDENT
     }
     /** Toward-source normalized direction, style weight in [0,1], and linear RGB. */
@@ -89,8 +90,9 @@ public record NativeLightingPlan(int width,int height,Set<Signal> signals,int gi
         Objects.requireNonNull(wetFilmRoughnessResponse);
         Objects.requireNonNull(diffuseOutput);
         signals=Set.copyOf(Objects.requireNonNull(signals));Objects.requireNonNull(style);Objects.requireNonNull(encoding);Objects.requireNonNull(directAlphaMode);
-        if(diffuseOutput==DiffuseOutput.MATERIAL_INDEPENDENT&&(!signals.contains(Signal.INDIRECT_DIFFUSE)||giSamples!=0))
-            throw new IllegalArgumentException("Material-independent diffuse output requires INDIRECT_DIFFUSE and zero GI samples");
+        if(diffuseOutput==DiffuseOutput.MATERIAL_INDEPENDENT&&(!signals.contains(Signal.INDIRECT_DIFFUSE)
+                ||giSamples!=0&&!signals.contains(Signal.NORMAL_DISTANCE)))
+            throw new IllegalArgumentException("Material-independent diffuse requires INDIRECT_DIFFUSE and a receiver guide for bounce samples");
         if(style.maximumGain()>65504)throw new IllegalArgumentException("Native gain must fit the declared RGBA16_FLOAT output range");
         if(encoding==Encoding.COMPACT_UNORM8&&style.maximumGain()>15.65f)
             throw new IllegalArgumentException("Compact gain supports a declared maximum of 15.65");

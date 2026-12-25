@@ -100,9 +100,8 @@ bool FitEdge(int2 cell,int2 tileOrigin,uint candidates,out float2 axis,out float
 #include "RtrSunSegment.hlsli"
 
 // Own only the +X and +Y links. Adjacent cells read the same crossing even
-// across work groups. Eight subdivisions, stored as nine exact binary bits.
-// Binary search each transition unless foreshortening can hide a full block
-// between taps: then sample the interior, including gaps next to the edge.
+// across work groups. Negative profiles encode a single bracket, positive
+// profiles retain the nine actual visibility bits for long, multi-run links.
 float4 SegmentEvidence(uint2 pixel,int2 cell,float4 center)
 {
     if(center.x==0)return center;
@@ -129,21 +128,23 @@ float4 SegmentEvidence(uint2 pixel,int2 cell,float4 center)
         float3 forward=mul((float3x3)g.cameraToWorld,float3(0,0,-1));
         float z0=dot(position,forward),z1=dot(end,forward);
         uint mask=other.x>0?256:0;
-        uint lo=0,hi=8;
+        const uint divisions=multiple?8u:128u;
+        uint lo=0,hi=divisions;
         float blocker=0;
-        [loop]for(uint i=1;i<=(multiple?7:3);i++){
+        [loop]for(uint i=1;i<=7;i++){
             uint k=multiple?i:(lo+hi)/2;
-            float t=k*z0/((8-k)*z1+k*z0);
+            float t=k*z0/((divisions-k)*z1+k*z0);
             float3 p=g.cameraNear.xyz+position+delta*t;
             float hit=NearestOpaqueBlocker(p,center.yzw,light);
             if(hit>0)blocker=hit;
             if(multiple){if(hit==0)mask|=1u<<k;}
             else if((hit==0)==(side>0))lo=k;else hi=k;
         }
-        if(!multiple)mask=side>0?(1u<<hi)-1u:512u-(1u<<hi);
-        if(side>0)mask|=1u;
-        if(mask==0||mask==511)continue;
-        profiles[axis]=float(mask);
+        if(multiple){
+            if(side>0)mask|=1u;
+            if(mask==0||mask==511)continue;
+            profiles[axis]=float(mask);
+        }else profiles[axis]=-float(hi);
         if(blocker>0)radius=max(radius,blocker*g.fogControl.y/max(span,1e-6));
     }
     if(all(profiles==0))return float4(side,0,0,0);
@@ -173,8 +174,9 @@ float4 RtrSunContour(uint2 pixel,uint2 local,uint lane,uint2 group)
     if(lane==0)selected=0xffffffff;
     GroupMemoryBarrierWithGroupSync();
     RTR_TIME_END(evidenceLoad,EdgeEvidence)
-    // Keep the existing 3x3 cutout packet producer on its native grid.
-    if((g.grid.z&256)!=0&&all(g.opticalViewport.xy>g.grid.xy)&&any((g.opticalViewport.xy+2)/3!=g.grid.xy)){
+    // The packed cutout owner can still replace an empty interior packet.
+    // Its wire dimensions must not choose the ordinary shadow algorithm.
+    if((g.grid.z&256)!=0&&all(g.opticalViewport.xy>=g.grid.xy)&&any(g.opticalViewport.xy>g.grid.xy)){
         int2 sampleCell=int2(local)+4;
         return inside?SegmentEvidence(pixel,sampleCell,Evidence(sampleCell)):0;
     }

@@ -22,6 +22,10 @@ public final class RtxptVisibleSurfaceShadowSelfTest {
         state.clear();
         if(state.pending()!=null)throw new AssertionError("explicit clear retained a snapshot");
         expectFailure(()->state.accept(input(7,1,3,2),7));
+        var shared=new VisibleSurfaceShadowTarget(1,2,3,256,4,3,7,2,4,4,2,2);
+        if(shared.acquireValue()!=2)throw new AssertionError("GL did not inherit the previous native completion value");
+        expectFailure(()->new VisibleSurfaceShadowTarget(1,2,3,256,4,2,7,2,4,4,2,2));
+        expectFailure(()->new VisibleSurfaceShadowTarget(1,2,3,63,4,3,7,2,4,4,2,2));
         System.out.println("VISIBLE_SURFACE_CONTRACT PASS frameMatch=true viewportGeneration=true clearBeforeValidation=true retirement=true");
     }
     private static VisibleSurfaceShadowInput input(long sequence,long generation,int width,int height){

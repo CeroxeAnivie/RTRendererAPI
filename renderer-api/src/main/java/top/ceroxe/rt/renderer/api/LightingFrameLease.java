@@ -12,7 +12,12 @@ import java.util.List;
  * neutral gain or zero indirect. NORMAL_DISTANCE uses RGBA32_FLOAT, with world
  * normal in xyz and ray distance in w. Identity is only valid when its w is 1.
  * Interpret INDIRECT_DIFFUSE using the packet's {@link Frame#diffuseOutput()}.
- * DIRECT_SHADOW_CONTOURS can carry actual direct gains at display pixel centers on a matching
+ * DIRECT_SHADOW_CONTOURS: abs(R)=1.5 denotes outgoing links toward +X (B) and +Y (A).
+ * R's sign gives lit (+) or shadow (-), G the projected penumbra radius. Negative
+ * integer -k (1..128) brackets a single crossing in [(k-1)/128,k/128] with opposite
+ * endpoint signs. Positive values are nine visibility bits at i/8; zero is absent.
+ * Only combine signed links and gains from independently verified receiver endpoints.
+ * DIRECT_SHADOW_CONTOURS can also carry actual direct gains at display pixel centers on a matching
  * receiver. Point-read the containing cell; never filter packed channels or use them across a
  * depth discontinuity. This layout applies for grid = ceil(exact viewport / 3), top-down Y.
  * For each axis, cell=floor((pixel+0.5)*grid/viewport), first=ceil(cell*viewport/grid-0.5).

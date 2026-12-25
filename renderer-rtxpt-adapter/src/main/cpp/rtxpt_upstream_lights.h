@@ -1,5 +1,6 @@
 #pragma once
 #include "rtxpt_retained_light_tree.h"
+#include "rtxpt_direct_regions.h"
 #include <unordered_map>
 #include <unordered_set>
 #include <cstring>
@@ -23,13 +24,14 @@ public:
     }
     bool Apply(const std::vector<int64_t>& ids,const std::vector<float>& values,
         const std::vector<int64_t>& removals,const std::vector<float>& sun,
-        donut::engine::Scene& scene,bool adapterLighting) {
+        donut::engine::Scene& scene,bool adapterLighting,rtr::direct::LightChanges* changes=nullptr) {
         if(values.size()!=ids.size()*16 || sun.size()!=16)throw std::invalid_argument("Invalid analytic light publication");
         Validate(sun.data(),true,adapterLighting);
         std::unordered_set<int64_t> touched;
         for(auto id:removals)if(id<0||!m_slots.count(id)||!touched.insert(id).second)throw std::invalid_argument("Unknown or duplicate analytic removal");
         for(size_t i=0;i<ids.size();++i){if(ids[i]<0||!touched.insert(ids[i]).second)throw std::invalid_argument("Duplicate analytic identity");Validate(values.data()+i*16,false,adapterLighting);}
         const auto graph=scene.GetSceneGraph();bool structural=false;
+        if(changes&&ids.size()+removals.size()>64)changes->unknown=true;
         if(!m_root){
             m_root=std::make_shared<donut::engine::SceneGraphNode>();m_root->SetName("AdapterLights");graph->Attach(graph->GetRootNode(),m_root);
             Record initial{};std::memcpy(&initial,sun.data(),64);records.push_back(initial);m_ids.push_back(-1);
@@ -41,12 +43,17 @@ public:
         if(std::memcmp(&records[0],&sunRecord,64)!=0){records[0]=sunRecord;Update(*m_objects.at(-1),sunRecord);tree.Refit(records,0,1,m_treeDirty);m_recordDirty.push_back(0);}
         for(auto id:removals){
             const auto slot=m_slots.at(id),last=uint32_t(records.size()-1);
+            if(changes){changes->Analytic(records[slot]);if(slot!=last)changes->Analytic(records[last]);}
             graph->Detach(m_objects.at(id)->GetNode()->shared_from_this());m_objects.erase(id);m_slots.erase(id);tree.Remove(slot,m_treeDirty);
             if(slot!=last){records[slot]=records[last];m_ids[slot]=m_ids[last];m_slots.at(m_ids[slot])=slot;m_recordDirty.push_back(slot);}
             records.pop_back();m_ids.pop_back();structural=true;
         }
         for(size_t i=0;i<ids.size();++i){
             Record value;std::memcpy(&value,values.data()+i*16,64);const auto id=ids[i];auto found=m_slots.find(id);
+            if(changes){
+                if(found!=m_slots.end())changes->Analytic(records[found->second]);
+                changes->Analytic(value);
+            }
             if(found==m_slots.end()){
                 const auto slot=uint32_t(records.size());m_slots.emplace(id,slot);records.push_back(value);m_ids.push_back(id);
                 auto object=Make(value);auto node=std::make_shared<donut::engine::SceneGraphNode>();node->SetName("AdapterLight"+std::to_string(id));node->SetLeaf(object);graph->Attach(m_root,node);Update(*object,value);m_objects.emplace(id,std::move(object));

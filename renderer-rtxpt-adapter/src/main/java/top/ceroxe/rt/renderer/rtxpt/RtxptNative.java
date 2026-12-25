@@ -5,7 +5,7 @@ import java.nio.file.Path;
 
 /** Runtime loading and the external adapter JNI boundary. */
 final class RtxptNative {
-    private static final int BRIDGE_ABI_VERSION = 11;
+    private static final int BRIDGE_ABI_VERSION = 13;
     private static boolean loaded;
     static synchronized boolean loaded(){return loaded;}
     static synchronized void load(){ load(RtxptRuntime.binDirectory()); }
@@ -29,6 +29,12 @@ final class RtxptNative {
     static native long[] boundaryDiagnostics(long handle,long generation,long nextOrdinal);
     static native long boundaryDiagnosticCursor(long handle,long generation);
     static native void frameContext(long handle,long sequence,long revision);
+    static native long[] acquireVisibleSurface(long handle,long sequence,long generation,int width,int height);
+    static native boolean publishVisibleSurface(long handle,long identity,long ready,long sequence,long generation,int width,int height);
+    static native void abandonVisibleSurface(long handle,long identity,long ready,boolean signaled);
+    static native void quarantineVisibleSurface(long handle,long identity,long ready);
+    static native void uploadVisibleSurface(long handle,long sequence,long generation,int width,int height,float[] data);
+    static native void invalidateVisibleSurface(long handle);
     static native void presentation(long handle,int maxBounces,int diffuseBounces,boolean reflex,int generatedFrames);
     static native long[] presentationState(long handle);
     static native void exposure(long handle,float compensation);

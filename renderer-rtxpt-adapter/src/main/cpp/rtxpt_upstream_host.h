@@ -192,7 +192,7 @@ public:
         if(m_ui.NRDMethod==method)return;
         m_ui.NRDMethod=method;m_ui.NRDModeChanged=true;ResetHistory();
     }
-    void ResetHistory(){m_ui.ResetAccumulation=true;m_ui.ResetRealtimeCaches=true;lighting.reconstruction.reset=true;++lighting.reconstruction.resets;lighting.visibilityHistory.Invalidate(RtrVisibilityTrace::Reset);}
+    void ResetHistory(){m_ui.ResetAccumulation=true;m_ui.ResetRealtimeCaches=true;lighting.reconstruction.reset=true;++lighting.reconstruction.resets;lighting.visibilityHistory.Invalidate(RtrVisibilityTrace::Reset);lighting.directRegions.Invalidate("history-reset");}
     void ConfigurePresentation(int maxBounces,int diffuseBounces,bool reflex,int generatedFrames) {
         if(maxBounces<1||maxBounces>64||diffuseBounces<0||diffuseBounces>maxBounces
                 ||generatedFrames<0||generatedFrames>3)throw std::invalid_argument("Invalid presentation configuration");
@@ -211,6 +211,7 @@ public:
         m_exposure=compensation;m_exposureConfigured=true;ApplyExposure();
     }
     void SceneUnloading() override {
+        lighting.directRegions.Invalidate("scene-unload");lighting.visibleSurface.invalidate();
         lighting.visibilityHistory.Invalidate(RtrVisibilityTrace::Unload);
         m_pendingDirectPreparation.clear();m_pendingDirectGraphRefresh=false;
         if(m_managedScene&&m_scene)static_cast<ManagedScene&>(*m_scene).ResetRowChanges();
@@ -314,7 +315,8 @@ public:
         }
         for(auto value:sky)if(!std::isfinite(value)||value<0)throw std::invalid_argument("Invalid sky color");
         const bool adapterLighting=lighting.active||(m_qualityConfigured&&m_quality.beautyTransport==1);
-        const bool structural=analytic.Apply(ids,records,removals,sun,*m_scene,adapterLighting);
+        const bool structural=analytic.Apply(ids,records,removals,sun,*m_scene,adapterLighting,
+            rtr::direct::Enabled()?&sparse.directChanges:nullptr);
         if(lighting.active&&!sky.empty())lighting.SetDielectricSky(std::move(sky));
         if(lighting.active&&!m_ommBaker){
             // Analytic leaves participate in the same final native graph walk as
@@ -328,7 +330,9 @@ public:
         }
         m_lights=m_scene->GetSceneGraph()->GetLights();
         if(structural&&m_lightsBaker)m_lightsBaker->SceneReloaded();
-        ++lighting.analyticGeneration;
+        // Slot zero belongs to the beauty scene. Direct sun/moon arrive in
+        // the frame constants, and changing the optical sky is not a lamp edit.
+        if(!ids.empty()||!removals.empty())++lighting.analyticGeneration;
         m_ui.ResetAccumulation=true;
     }
     bool HasInstance(const std::string& name) const {
@@ -357,8 +361,6 @@ public:
             m_ommBaker->UIData().Enable=false;
             m_ommBaker.reset();
         }
-        // All direct requests are freshly evaluated on the original frame.
-        lighting.retainSignalsAllowed = false;
         m_resources.SetExternalTextureSampling(true);
         if(m_managedScene&&m_scene){
             auto& scene=static_cast<ManagedScene&>(*m_scene);
@@ -402,6 +404,7 @@ public:
     void RecordWindowOutput(nvrhi::ITexture* texture) { m_windowOutput=texture; }
     nvrhi::TextureHandle WindowOutput() const { return m_windowOutput; }
     void BackBufferResizing() override {
+        lighting.directRegions.Invalidate("backbuffer-resize");
         FlushPendingDirectPreparation();
         m_windowOutput=nullptr;
         AdvancedPathTracer::BackBufferResizing();
@@ -410,6 +413,7 @@ public:
         std::function<void()> publish){m_recordLeanSignal=std::move(record);m_publishLeanSignal=std::move(publish);}
     void ArmLeanSignal(){m_leanSignalArmed=true;m_leanSignalPublished=false;}
     bool FinishLeanSignal(){m_leanSignalArmed=false;return m_leanSignalPublished;}
+    bool LeanSignalPublished() const {return m_leanSignalPublished;}
     void Render(nvrhi::IFramebuffer* framebuffer) override {
         lighting.visibilityHistory.BeginFrame();
         m_leanSignalPublished=false;
@@ -478,6 +482,7 @@ public:
     void ClearResources() {
         if (!m_managedScene || !m_scene) throw std::logic_error("No managed scene");
         lighting.visibilityHistory.Invalidate(RtrVisibilityTrace::ClearScene);
+        lighting.directRegions.Invalidate("scene-clear");
         DrainResourceRetirement("scene-clear-idle",RtrDiagnostics::Removal);
         m_pendingDirectPreparation.clear();m_pendingDirectGraphRefresh=false;
         m_directFrameInputs.Reset();
@@ -572,6 +577,7 @@ public:
             analytic.Upload(GetDevice(),commands);
         }
         if (!m_scene || m_scene->GetSceneGraph()->GetMeshInstances().empty()) {
+            lighting.directRegions.Invalidate("empty-scene");
             lighting.ResetDirectionalBounds();
             if (lighting.direct) commands->clearTextureFloat(lighting.direct, nvrhi::AllSubresources, nvrhi::Color(1,1,1,0));
             if (lighting.indirect) commands->clearTextureFloat(lighting.indirect, nvrhi::AllSubresources, nvrhi::Color(0));
@@ -586,13 +592,16 @@ public:
             if (lighting.geometry) commands->clearTextureFloat(lighting.geometry, nvrhi::AllSubresources, nvrhi::Color(0));
             if (lighting.identity) commands->clearTextureUInt(lighting.identity, nvrhi::AllSubresources, 0);
             lighting.EncodeOutputs(GetDevice(), commands);
+            const uint32_t cleared=(lighting.direct?1u:0u)|(lighting.indirect?2u:0u)|(lighting.geometry?4u:0u)|
+                (lighting.identity?8u:0u)|(lighting.directionalSpecular?16u:0u)|(lighting.sunPenumbra?32u:0u);
+            lighting.TraceDirect("empty-clear","empty-scene",cleared);
             if(m_scene)AcknowledgeLightingRows();
             ++lighting.executedFrames;
         } else {
             const auto& rows=LightingRowChanges();
-            lighting.Dispatch(GetDevice(), commands, m_scene, rows, m_managedScene, m_topLevelAS, sparse,
+            lighting.Dispatch(GetDevice(), *m_adapterShaders, m_bindlessLayout, commands, m_scene, rows, m_managedScene, m_topLevelAS, sparse,
                 m_CommonPasses->m_LinearWrapSampler, analytic.buffer, uint32_t(analytic.records.size()),
-                analytic.tree.root==rtr::RetainedLightTree::None?0:analytic.tree.root,analytic.treeBase,m_CommonPasses->m_BlackTexture.Get());
+                 analytic.tree.root==rtr::RetainedLightTree::None?0:analytic.tree.root,analytic.treeBase,m_CommonPasses->m_BlackTexture.Get(),analytic.records);
             AcknowledgeLightingRows();
         }
         // Compact adapter signals are separate resources. Initialized direct
@@ -648,6 +657,7 @@ public:
         auto& vis=lighting.visibilityHistory;
         auto& aperture=lighting.apertureField;
         const bool trackAperture=aperture.available&&!aperture.pending;
+        const bool trackDirect=lighting.directRegions.Tracking();
         const bool wantScoped=vis.TracksScopedEdits();
         const bool traceMeshes=vis.trace.enabled&&lighting.SparseVisibilityOpted();
         auto changed = m_resources.Apply(packet.data(), packet.size(),
@@ -667,7 +677,7 @@ public:
                     m_ommBaker->UIData().TriggerRebuild=true;
                     dormantOmmInvalidated=true;
                 }
-            },transferred.get(),vis.previous.has_value()||traceMeshes||trackAperture,wantScoped||traceMeshes||trackAperture,vis.TextureIndependent(),wantScoped||trackAperture);
+            },transferred.get(),vis.previous.has_value()||traceMeshes||trackAperture||trackDirect,wantScoped||traceMeshes||trackAperture||trackDirect,vis.TextureIndependent(),wantScoped||trackAperture||trackDirect);
         using Why=RtrVisibilityTrace;
         uint32_t reasons=0;
         if(changed.topology)reasons|=Why::Topology;
@@ -836,7 +846,10 @@ public:
             if (changed.topology || !changed.reshapedMeshes.empty()) lighting.metadataDirty = true;
             lighting.InvalidateMaterialMetadata(changed.materialPolicyChanges,changed.materialOpacityChanges);
             if(changed.materials||changed.textures)++lighting.apertureMaterialRevision;
-            if (changed.topology || changed.transforms || changed.attributes) ++lighting.geometryGeneration;
+            if (changed.topology || changed.transforms || changed.attributes || changed.visibilityGeometry) ++lighting.geometryGeneration;
+            if(trackDirect)lighting.directRegions.SceneChanges(changed,lighting.geometryGeneration,
+                [&](const std::string& name){return lighting.TraversalRoles(name);},
+                [&](const auto& edit,const auto& visit){m_resources.VisitVisibilityUsers(edit,visit);});
             if(changed.topology||changed.materials||changed.textures||changed.transforms||changed.attributes)
                 m_ui.ResetAccumulation = true;
             if(changed.pendingTopologyRefresh)m_pendingDirectPreparation.Add(changed);
@@ -1023,7 +1036,8 @@ private:
             nvrhi::AllSubresources,nvrhi::Color(0));
         if(m_leanSignalArmed&&m_recordLeanSignal){
             RtrDiagnostics::Scope phase(RtrDiagnostics::SharedPublish,1,0,2,0,HostDiagnosticIdentity("native-record-shared-output"));
-            m_recordLeanSignal(m_commandList);
+            try{m_recordLeanSignal(m_commandList);}
+            catch(...){lighting.TraceDirectPublish(lighting.sequence,"lean",false,"output-record-failed");throw;}
         }
         GpuProfiler::End(m_commandList);
         {RtrDiagnostics::Scope phase(RtrDiagnostics::CommandSubmit,1,0,1,0,HostDiagnosticIdentity("native-frame-submit"));
@@ -1032,7 +1046,10 @@ private:
             m_lastGraphicsSubmit=GetDevice()->executeCommandList(m_commandList);}
         if(m_leanSignalArmed&&m_publishLeanSignal){
             RtrDiagnostics::Scope publish(RtrDiagnostics::SharedPublish,1,0,2,0,HostDiagnosticIdentity("native-signal-ready"));
-            m_publishLeanSignal();m_leanSignalPublished=true;m_leanSignalArmed=false;
+            try{m_publishLeanSignal();}
+            catch(...){lighting.TraceDirectPublish(lighting.sequence,"lean",false,"output-signal-failed");throw;}
+            m_leanSignalPublished=true;m_leanSignalArmed=false;
+            lighting.TraceDirectPublish(lighting.sequence,"lean",true,"ready-signaled");
         }
         m_directTlasDirty=false;m_directTlasIdentity=m_topLevelAS.Get();m_directTlasPolicy=tlasPolicy;
         if(retainedDirectInputs)lighting.traversalMaskChanges.clear();

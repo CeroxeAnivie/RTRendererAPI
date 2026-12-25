@@ -2,6 +2,7 @@
 #include "rtxpt_retained_light_tree.h"
 #include "rtxpt_sparse_regions.h"
 #include "rtxpt_sparse_region_scatter.h"
+#include "rtxpt_direct_regions.h"
 #include "rtxpt_upload_ranges.h"
 #include <array>
 #include <cstring>
@@ -25,6 +26,7 @@ public:
     std::vector<rtr::LightTreeNode> queryNodes;
     RtrSparseRegions regions;
     RtrSparseRegionScatter regionScatter;
+    rtr::direct::LightChanges directChanges;
     double normalization=1;
     std::vector<uint32_t> dirtyRecords,dirtyNodes;
     bool full=true,headerDirty=true;
@@ -88,13 +90,27 @@ public:
         size_t count=(reset?0:records.size())+added-removed.size();if(count>Maximum)throw std::invalid_argument("Sparse source capacity exceeded");
         size_t capacity=std::max<size_t>(64,records.capacity());while(capacity<count)capacity*=2;
         records.reserve(capacity);proxies.reserve(capacity);ids.reserve(capacity);slots.reserve(capacity);
+        const bool journal=rtr::direct::Enabled();
+        if(journal){
+            if(reset||removed.size()+changed.size()>64)directChanges.unknown=true;
+            if(!directChanges.unknown){
+                for(auto id:removed)directChanges.Include(records[slots.at(id)]);
+                for(size_t i=0;i<changed.size();++i){
+                    auto old=slots.find(changed[i]);
+                    if(old!=slots.end())directChanges.Include(records[old->second]);
+                    directChanges.Include(prepared[i]);
+                }
+            }
+        }
         // Bulk reset builds its spatial tree once after all records are present.
         // Incremental ancestor logs and a soon-replaced tree reserve are unused.
         if(!reset){tree.Reserve(capacity);tree.BeginChanges();dirtyRecords.reserve(dirtyRecords.size()+changed.size()+removed.size());dirtyNodes.reserve(tree.nodes.capacity());}
         if(reset){records.clear();proxies.clear();ids.clear();slots.clear();dirtyRecords.clear();dirtyNodes.clear();groupCounts.fill(0);groupMask=0;visibleMaxCount=channelMaxCount=dynamicCount=linearCount=0;regions.Clear();full=true;}
         uint64_t visited=tree.visited;
         for(auto id:removed){uint32_t slot=slots.at(id),last=uint32_t(records.size()-1);Group(records[slot],false);tree.Remove(slot,dirtyNodes);slots.erase(id);
-            if(slot!=last){records[slot]=records[last];proxies[slot]=proxies[last];ids[slot]=ids[last];slots.at(ids[slot])=slot;dirtyRecords.push_back(slot);}
+            if(slot!=last){
+                if(journal)directChanges.Include(records[last]);
+                records[slot]=records[last];proxies[slot]=proxies[last];ids[slot]=ids[last];slots.at(ids[slot])=slot;dirtyRecords.push_back(slot);}
             records.pop_back();proxies.pop_back();ids.pop_back();}
         for(size_t i=0;i<changed.size();i++){
             auto old=slots.find(changed[i]);uint32_t slot=old==slots.end()?uint32_t(records.size()):old->second;

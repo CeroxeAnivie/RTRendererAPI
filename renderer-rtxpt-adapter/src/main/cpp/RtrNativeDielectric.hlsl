@@ -174,9 +174,7 @@ float3 RtrOpticalTerminal(RayDesc ray,RtrOpticalHit hit,uint path,uint depth,out
     uint index=t_Instances[hit.instance].firstGeometryIndex+hit.geometry;
     RtrGeometryAttributes mapping=t_GeometryBaselines[index];
     MaterialConstants material=RtrMaterial(t_Geometry[index],hit.primitive,mapping);
-    float3 emission=material.emissiveColor;
-    if((material.flags&MaterialFlags_UseEmissiveTexture)!=0)
-        emission*=RtrSampleTexture(material.emissiveTextureIndex,receiver.uv,mapping.emissivePolicy).rgb;
+    float3 emission=RtrSurfaceEmission(material,mapping,receiver.uv);
 #if RTR_DIELECTRIC_PROBE
     rtrTerminalProbePath=uint2(path,depth);
 #else
@@ -376,7 +374,11 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent,float2 subpixel)
                 // Match the ray used to identify the boundary. Rebasing the
                 // short contact interval can round past an opaque face at a seam.
                 RTR_PROBE_INCREMENT(rtrProbeContacts);
-                if(!RtrOpticalGather(ray,hit,(immersed||depth>0)?RtrReceiverRole:0,event,contact,true)){
+                // A seam with identical media can increment depth while the
+                // segment is still the unbent camera ray. Only the first real
+                // interface admits surfaces owned by MC's entity pass.
+                uint contactRoles=firstDistance>0&&depth>0?RtrSecondarySurfaces:(immersed?RtrReceiverRole:0u);
+                if(!RtrOpticalGather(ray,hit,contactRoles,event,contact,true)){
                     RTR_PROBE(14,uint3(path,depth,5),float4(power,stack.count));
                     break;
                 }
@@ -534,7 +536,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent,float2 subpixel)
                 RTR_PROBE(9,uint3(path,deferredPath,reflect),float4(power,depth));
                 if(!reflect)stack=crossed;
             }else stack=crossed;
-            hasHit=RtrFindOpticalHit(ray,RtrReceiverRole|RtrMediumRole,hit,previousBoundary);
+            hasHit=RtrFindOpticalHit(ray,RtrSecondarySurfaces|RtrMediumRole,hit,previousBoundary);
         }
         if(deferredCount==0||work>=RtrWorkLimit)break;
         RTR_PROBE_INCREMENT(rtrProbeResumedBranches);
@@ -549,7 +551,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent,float2 subpixel)
         path=next.path;
         RTR_PROBE(15,uint3(path,depth,stack.count),float4(power,0));
 #endif
-        hasHit=RtrFindOpticalHit(ray,RtrReceiverRole|RtrMediumRole,hit,next.previousBoundary);
+        hasHit=RtrFindOpticalHit(ray,RtrSecondarySurfaces|RtrMediumRole,hit,next.previousBoundary);
     }
     if(work>=RtrWorkLimit||depth>=RtrPathLimit){
         RTR_PROBE(14,uint3(path,depth,8),float4(power,work));

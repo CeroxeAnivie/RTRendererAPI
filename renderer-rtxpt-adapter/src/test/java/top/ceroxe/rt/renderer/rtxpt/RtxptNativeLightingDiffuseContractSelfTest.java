@@ -34,6 +34,11 @@ public final class RtxptNativeLightingDiffuseContractSelfTest {
         require(defaultWords.length == 98 && optInWords.length == 99 && optInWords[98] == 1
             && Arrays.equals(defaultWords,Arrays.copyOf(optInWords,98)), "Opt-in must leave the legacy parameter words intact");
         reject(IllegalArgumentException.class, () -> NativeLightingPlan.defaults(48,32).withDiffuseOutput(SEPARATE));
+        var guided=new NativeLightingPlan(48,32,Set.of(direct,diffuse,NativeLightingPlan.Signal.NORMAL_DISTANCE),
+                2,6,.35f,NativeLightingStyle.defaults()).withDiffuseOutput(SEPARATE);
+        var guidedWords=RtxptNativeLightingParameters.pack(guided,request);
+        require(guidedWords[43]==2&&guidedWords[98]==1,"Guided bounce must preserve the primary's unit-albedo contract");
+        reject(IllegalArgumentException.class,()->RtxptRenderer.validateDiffuseReconstruction(guided,NativeLightingReconstruction.DLSS_RR));
         reject(IllegalArgumentException.class, () -> new NativeLightingPlan(48,32,Set.of(direct),0,1,0,
             NativeLightingStyle.defaults()).withDiffuseOutput(SEPARATE));
         RtxptRenderer.validateDiffuseReconstruction(separate, NativeLightingReconstruction.NONE);

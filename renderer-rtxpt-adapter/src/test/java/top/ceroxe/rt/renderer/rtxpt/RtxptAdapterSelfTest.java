@@ -190,7 +190,16 @@ public final class RtxptAdapterSelfTest {
         var row=new float[24];var value=new NativeLightingPublication.Instance(1,23,.4f,.3f,1,1,0,0);
         RtxptLightingRoles.pack(row,0,value,2,true);
         require(row[0]==18&&row[1]==.4f&&row[2]==.3f,"Ray mask restriction preserves visibility and fog");
-        rejected(()->source.items(frame.toBuilder().primitiveBatch(FramePrimitiveBatch.of(List.of(primitive.toBuilder().visibilityMask(8).build()))).build()),"Unsupported finite-signal masks fail explicitly");
+        var reflected=primitive.toBuilder().visibilityMask(14).build();
+        var secondary=frame.toBuilder().primitiveBatch(FramePrimitiveBatch.of(List.of(reflected))).build();
+        require(RtxptScene.sameStructure(items,source.items(secondary))&&!RtxptLightingRoles.same(primitive,reflected),
+                "An optical mask edit updates traversal without rebuilding mesh topology");
+        require(RtxptLightingRoles.restrict(23,14,true)==(128|16|4|2),"Secondary surfaces must not enter primary rays");
+        require(RtxptLightingRoles.restrict(23,14,false)==(128|16|4),"Disabling cast does not hide a reflection");
+        require(RtxptLightingRoles.restrict(8|1,8,false)==(128|8),"Face flags cannot alias a traversal grant");
+        require(RtxptLightingRoles.restrict(2,14,true)==2&&RtxptLightingRoles.restrict(0,14,true)==0,
+                "Shadow-only overrides and deactivated rows must not become optical surfaces");
+        rejected(()->source.items(frame.toBuilder().primitiveBatch(FramePrimitiveBatch.of(List.of(primitive.toBuilder().visibilityMask(16).build()))).build()),"Unsupported finite-signal masks fail explicitly");
     }
     private static void inputContractRejectsIgnoredControls() {
         RtxptInputContract.validateFrame(frame(0));

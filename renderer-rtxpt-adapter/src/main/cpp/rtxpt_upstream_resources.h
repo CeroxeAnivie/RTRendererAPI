@@ -965,6 +965,7 @@ public:
         bool materialDomainsChanged = false;
         bool coverageChanged = false;
         bool visibilityGeometry = false,visibilityMaterial = false,visibilityTexture = false;
+        bool unscopedRegionalAttributes = false;
         bool requiresCoverageRebuild = false;
         std::unordered_set<std::string> materialPolicyChanges;
         std::unordered_set<std::string> materialOpacityChanges;
@@ -1466,6 +1467,7 @@ public:
                 }
             }
             if(edit.kind==MeshEdit::Attributes){
+                if(captureVisibilityBounds&&edit.channels)changes.unscopedRegionalAttributes=true;
                 attributeMeshes.insert(name);
                 meshDirtyChannels.emplace(name,edit.channels);
                 if(!edit.channels)unchangedMeshes.insert(name);
