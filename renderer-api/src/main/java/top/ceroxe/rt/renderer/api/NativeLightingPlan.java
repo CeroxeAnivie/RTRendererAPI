@@ -33,7 +33,9 @@ public record NativeLightingPlan(int width,int height,Set<Signal> signals,int gi
         OPACITY,
         /**
          * Alpha is reconstruction metadata: ordinary=255, integrated coverage=64,
-         * unresolved coverage=0, and non-reusable dynamic coverage=128.
+         * unresolved coverage=0, and current-frame-only lighting=128. The latter
+         * includes dynamic coverage and correlated shadow samples on a proven
+         * solid receiver point; it does not establish coverage of nearby holes.
          * Every masked texture with multiple mips must publish coverage bounds:
          * every level stores coverage at the material cutoff in R, binary-alpha
          * validity in G, and the layout-valid marker in B; level zero retains

@@ -158,6 +158,8 @@ float3 RtrHostResponseSampleRgb(float2 levels)
 static const uint RtrCoverageMoving = 1u;
 static const uint RtrCoverageTexturedMask = 2u;
 static const uint RtrPointEdgeReceiver = 8u;
+// The accepted point is solid, not necessarily the surrounding footprint.
+static const uint RtrSolidMaskHit = 32u;
 #ifdef RTR_RECEIVER_LATTICE
 static bool rtrNonSolidCaster;
 #endif
@@ -512,6 +514,11 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
 #endif
     r.coverageTraits=(masked||data.rolesVisibility.w!=0?RtrCoverageMoving:0u)
         |(masked&&(mat.flags&MaterialFlags_UseBaseOrDiffuseTexture)!=0?RtrCoverageTexturedMask:0u);
+    // Use the sampled texel and all three authored corner alphas. Even three
+    // identical solid corners can interpolate to a value just below one.
+    if(mat.domain==MaterialDomain_AlphaTested && mat.transmissionFactor==0 &&
+        surfaceAlphaBeforeCorners==1 && (commonCornerBits>>24)==255u)
+        r.coverageTraits|=RtrSolidMaskHit;
 #ifdef RTR_SECONDARY_GRASS_GAIN
     // Carry the resolved material classification into the contour pass.
     if(RtrGrassReceiverMaterial(mat,alphaTestSource))
