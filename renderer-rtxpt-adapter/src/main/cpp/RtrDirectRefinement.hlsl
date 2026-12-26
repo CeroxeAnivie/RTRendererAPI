@@ -35,6 +35,57 @@ uint TileOffset(uint tile){return 4*(4+g.opticalViewport.z+PriorityBins*tile);}
 
 #if RTR_RELIEF_PASS == 0
 groupshared uint tileHistogram[PriorityBins];
+// A discontinuity can leave a display centre with no representative on its
+// sheet, or with only the opposite side of a shadow. Do not extend a profile
+// through that gap. Rank the affected footprints in the existing job budget.
+float3 GridDirection(int2 cell){
+    float2 scale=float2(g.opticalViewport.xy)/float2(g.grid.xy);
+    return RtrCameraDirection((float2(cell)+.5)*scale);
+}
+uint ReceiverBreakPriority(int2 cell){
+    if((g.grid.z&256u)==0)return 0;
+    float4 a=t_Receiver.Load(int3(cell,0));
+    if(!(a.w>0))return 0;
+    float side=t_Contours.Load(int3(cell,0)).x;
+    if(abs(side)>1.5)return 0;
+    float3 ray=GridDirection(cell);
+    float3 p=ray*a.w;
+    float3 center=t_Gain.Load(int3(cell,0)).rgb;
+    float3 low=center,high=center;
+    bool split=false,profile=abs(side)==1.5,shadow=side<0;
+    float footprint=0;
+    // A centre belongs to four bilinear quads. A diagonal receiver can
+    // invalidate a link even when both axial neighbours are on the sheet.
+    [unroll]for(int i=0;i<9;i++){
+        if(i==4)continue;
+        int2 q=cell+int2(i%3-1,i/3-1);
+        if(any(q<0)||any(q>=int2(g.grid.xy)))continue;
+        float4 b=t_Receiver.Load(int3(q,0));
+        if(!(b.w>0))continue;
+        float other=t_Contours.Load(int3(q,0)).x;
+        if(abs(other)>1.5)continue;
+        shadow=shadow||other<0;
+        profile=profile||abs(other)==1.5;
+        float3 value=t_Gain.Load(int3(q,0)).rgb;
+        low=min(low,value);high=max(high,value);
+        float3 next=GridDirection(q);
+        float3 delta=next*b.w-p;
+        split=split||dot(a.xyz,b.xyz)<.995||abs(dot(delta,a.xyz))>.045*length(delta)+1e-5;
+        // Project the angular step onto each receiver, not the jump in
+        // depth between them. A foreground silhouette is not a huge cell.
+        float step=length(next-ray);
+        float grazingA=max(step,abs(dot(a.xyz,ray)));
+        float grazingB=max(step,abs(dot(b.xyz,next)));
+        footprint=max(footprint,step*max(a.w/grazingA,b.w/grazingB));
+    }
+    if(!(split||profile)||(!shadow&&!profile))return 0;
+    float3 contrast=(high-low)/max(high,.25);
+    float loss=max(contrast.x,max(contrast.y,contrast.z));
+    // One world unit is the segment producer's multi-run span. Rank
+    // unresolved area, not peak RGB alone. No distance or scale cutoff.
+    float risk=loss*footprint;
+    return 1+uint((risk/(1.+risk))*float(PriorityBins-1));
+}
 bool HasInteriorShadow(int2 cell){
     if((g.grid.z&256u)==0)return false;
     // Links are owned by their lower-index endpoint. Both endpoint cells
@@ -94,7 +145,9 @@ void main(uint2 thread:SV_DispatchThreadID,uint lane:SV_GroupIndex){
             if(index>=g.grid.x*g.grid.y)break;
             int2 cell=int2(AtlasPosition(index));
             bool shadow=HasInteriorShadow(cell);
-            uint priority=shadow?PriorityBins:DirectPriority(cell);
+            uint gap=shadow?0:ReceiverBreakPriority(cell);
+            uint priority=shadow?PriorityBins:max(gap,DirectPriority(cell));
+            shadow=shadow||gap!=0;
             // Negative scratch entries retain the reason through quota selection.
             if(priority){flags[k]=shadow?-float(priority):float(priority);InterlockedAdd(tileHistogram[priority-1],1);}
         }
