@@ -517,7 +517,9 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
     if(RtrGrassReceiverMaterial(mat,alphaTestSource))
         r.coverageTraits|=RtrGrassGainMaterial;
 #endif
-    if((g.grid.z&256)!=0&&RtrPointOpaqueReceiver(alphaTestSource==0&&mat.domain==MaterialDomain_Opaque&&mat.transmissionFactor==0&&
+    // Authored receiver coverage is a material fact, independent of which
+    // auxiliary outputs (in particular coarse-grid contours) were requested.
+    if(RtrPointOpaqueReceiver(alphaTestSource==0&&mat.domain==MaterialDomain_Opaque&&mat.transmissionFactor==0&&
         data.rolesVisibility.w==0&&data.surfaceVisibility.x==1,mat.opacity,(mat.flags&MaterialFlags_UseOpacityTexture)!=0,
         data.surfaceVisibility.w==1,commonCornerBits,surfaceAlphaBeforeCorners))r.coverageTraits|=RtrPointEdgeReceiver;
 #ifdef RTR_SPARSE_VISIBILITY
@@ -1548,8 +1550,8 @@ void RtrTraverseSparse(RtrReceiver receiver,uint root,uint count,bool separateDy
 #else
     while(next!=0xffffffff){
 #endif
-        // A losing shadow can still classify direct alpha. Keep the original visits until
-        // filtering is off or alpha is permanently zero for this receiver.
+        // A losing shadow can still classify direct alpha. Once fallback is
+        // required, the receiver alone determines the final coverage code.
         bool trackDynamic=separateDynamic && !(hostChannelMax &&
             (!rtrCoverageFiltering || (rtrComplexCoverage && rtrUnresolvedCoverage)));
         uint slot = count;
@@ -2123,17 +2125,7 @@ float3 RtrDirectVisibility(RtrReceiver receiver,float3 direction,uint light)
     [branch]if(RtrReadVisibility(light,receiver.position,direction,1e20,visibility))return visibility;
     rtrCacheableShadow=true;
 #endif
-    bool unresolvedBefore=rtrUnresolvedCoverage;
     visibility=RtrShadow(receiver,direction,1e20);
-    // A directional centre requesting fallback is not a missing receiver.
-    // At infinite range both traversal variants finish four unfiltered rays.
-    // Use that measurement only on proven opaque receivers and only this frame.
-    // Never erase an unresolved local light or promote a cutout receiver.
-    if(!unresolvedBefore && rtrUnresolvedCoverage && (receiver.coverageTraits&RtrPointEdgeReceiver)!=0){
-        rtrUnresolvedCoverage=false;
-        rtrComplexCoverage=false;
-        rtrMovingCoverage=true;
-    }
 #ifdef RTR_SPARSE_VISIBILITY
     RtrRecordVisibility(light,visibility);
 #endif
@@ -2155,7 +2147,7 @@ void RtrResetDirectEvidence()
 }
 void RtrBeginLocalLighting(RtrReceiver receiver)
 {
-    rtrWatchLocal=(receiver.coverageTraits&RtrPointEdgeReceiver)!=0&&dot(receiver.normal,receiver.geometricNormal)>.99999;
+    rtrWatchLocal=(g.grid.z&256)!=0&&(receiver.coverageTraits&RtrPointEdgeReceiver)!=0&&dot(receiver.normal,receiver.geometricNormal)>.99999;
 #ifdef RTR_POINT_SOURCE_TRACE
     rtrTagEnabled=rtrWatchLocal;
 #endif

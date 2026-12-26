@@ -1,6 +1,9 @@
 // Opt-in coverage hierarchy and reconstruction metadata. Default opacity output
 // and the existing physical transmission path do not use this hierarchy.
+// Unresolved describes the analytic centre, not the completed ray integral.
+// Keep it sticky across all lights for conservative traversal and cache guards.
 static bool rtrComplexCoverage=false,rtrUnresolvedCoverage=false,rtrMovingCoverage=false;
+static bool rtrOpaqueReceiver=false;
 static bool rtrCoverageFiltering=false;
 static bool rtrGrassMaskReceiver=false;
 static float rtrKnownCoverage=0;
@@ -133,6 +136,7 @@ float RtrCandidateCoverage(RayDesc ray,float hitDistance,float lightDistance,Rtr
     return coverage.r<=.001?0:coverage.r>=.999?1:coverage.r;
 }
 void RtrPrepareCoverageAt(RtrReceiver receiver,float2 center,float2 pixelStep){
+    rtrOpaqueReceiver=(receiver.coverageTraits&RtrPointEdgeReceiver)!=0;
     rtrComplexCoverage=false;rtrUnresolvedCoverage=false;rtrMovingCoverage=false;rtrReceiverDx=0;rtrReceiverDy=0;
     rtrCoverageFiltering=RtrCoverageEnabled();
     float3 n=abs(receiver.geometricNormal);
@@ -158,6 +162,11 @@ void RtrPrepareCoverageAt(RtrReceiver receiver,float2 center,float2 pixelStep){
 }
 void RtrPrepareCoverage(RtrReceiver receiver,uint2 pixel){RtrPrepareCoverageAt(receiver,float2(pixel)+.5,1);}
 float RtrDirectAlpha(bool valid,float opacity){
-    if(!RtrCoverageEnabled())return valid?opacity:0;
-    return rtrComplexCoverage?(rtrUnresolvedCoverage?0:64.0/255):(rtrMovingCoverage?128.0/255:1);
+    if(!valid)return 0;
+    if(!RtrCoverageEnabled())return opacity;
+    // Both shadow traversals have finished their correlated child rays by
+    // publication. The fallback measures illumination, not receiver coverage:
+    // only an independently proven opaque hit can use it, and only this frame.
+    if(rtrUnresolvedCoverage)return rtrOpaqueReceiver?128.0/255:0;
+    return rtrComplexCoverage?64.0/255:(rtrMovingCoverage?128.0/255:1);
 }
