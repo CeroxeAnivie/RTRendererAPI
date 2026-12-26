@@ -1411,7 +1411,9 @@ public:
                 std::vector<donut::engine::ShaderMacro> macros{{"RTR_LIGHT_GROUP_CAPACITY",std::to_string(instrumentedCapacity)},
                     {"RTR_ANALYTIC_LIGHTS",analytic?"1":"0"},{"RTR_WORK_STATISTICS","1"},{"RTR_MAX_COMPOSITION","0"}};
                 nvrhi::ComputePipelineDesc pso;pso.bindingLayouts={layout,bindlessLayout};
-                pso.CS=factory.CreateShader(instrumentedCapacity==1?"app/ProcessingPasses/RtrSingleGroupLighting.hlsl":"app/ProcessingPasses/RtrNativeLighting.hlsl","main",&macros,nvrhi::ShaderType::Compute);
+                // SingleGroupLighting is direct CHANNEL_MAX only. Sum (including GI)
+                // uses NativeLighting's capacity-one variants just like larger groups.
+                pso.CS=factory.CreateShader("app/ProcessingPasses/RtrNativeLighting.hlsl","main",&macros,nvrhi::ShaderType::Compute);
                 target=CreateLightingPipeline(device,pso,"counted-sum",instrumentedCapacity*2+analytic);if(!target)throw std::runtime_error("Diagnostic lighting pipeline unavailable");
             }
         }
@@ -1424,7 +1426,7 @@ public:
             std::vector<donut::engine::ShaderMacro> macros{{"RTR_LIGHT_GROUP_CAPACITY",i>=6?"2":i>=4?"4":(i&1)?"1":"32"},
                 {"RTR_ANALYTIC_LIGHTS",(i>=4?(i&1)!=0:(i&2)!=0)?"0":"1"},{"RTR_WORK_STATISTICS","0"},{"RTR_MAX_COMPOSITION","0"}};
             nvrhi::ComputePipelineDesc pso;pso.bindingLayouts={layout,bindlessLayout};
-            pso.CS=factory.CreateShader(directOnly?directShader:(instrumentedCapacity==1?"app/ProcessingPasses/RtrSingleGroupLighting.hlsl":"app/ProcessingPasses/RtrNativeLighting.hlsl"),"main",&macros,nvrhi::ShaderType::Compute);
+            pso.CS=factory.CreateShader(directOnly?directShader:"app/ProcessingPasses/RtrNativeLighting.hlsl","main",&macros,nvrhi::ShaderType::Compute);
             productionPipelines[i]=CreateLightingPipeline(device,pso,directOnly?"direct-sum":"sum",i);
             if(!productionPipelines[i])throw std::runtime_error("Production lighting pipeline unavailable");
         }

@@ -2123,7 +2123,17 @@ float3 RtrDirectVisibility(RtrReceiver receiver,float3 direction,uint light)
     [branch]if(RtrReadVisibility(light,receiver.position,direction,1e20,visibility))return visibility;
     rtrCacheableShadow=true;
 #endif
+    bool unresolvedBefore=rtrUnresolvedCoverage;
     visibility=RtrShadow(receiver,direction,1e20);
+    // A directional centre requesting fallback is not a missing receiver.
+    // At infinite range both traversal variants finish four unfiltered rays.
+    // Use that measurement only on proven opaque receivers and only this frame.
+    // Never erase an unresolved local light or promote a cutout receiver.
+    if(!unresolvedBefore && rtrUnresolvedCoverage && (receiver.coverageTraits&RtrPointEdgeReceiver)!=0){
+        rtrUnresolvedCoverage=false;
+        rtrComplexCoverage=false;
+        rtrMovingCoverage=true;
+    }
 #ifdef RTR_SPARSE_VISIBILITY
     RtrRecordVisibility(light,visibility);
 #endif
