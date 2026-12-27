@@ -42,16 +42,42 @@ float3 GridDirection(int2 cell){
     float2 scale=float2(g.opticalViewport.xy)/float2(g.grid.xy);
     return RtrCameraDirection((float2(cell)+.5)*scale);
 }
+float Peak(float3 value){return max(value.x,max(value.y,value.z));}
+float DisplayFootprint(int2 cell,float3 direction,float4 receiver){
+    float2 shift=.5*float2(g.grid.xy)/float2(g.opticalViewport.xy);
+    float3 position=direction*receiver.w;
+    float plane=dot(position,receiver.xyz),span=0.;
+    [unroll]for(uint axis=0;axis<2;axis++){
+        float2 step=axis==0?float2(shift.x,0):float2(0,shift.y);
+        float2 scale=float2(g.opticalViewport.xy)/float2(g.grid.xy);
+        float3 a=RtrCameraDirection((float2(cell)+.5-step)*scale);
+        float3 b=RtrCameraDirection((float2(cell)+.5+step)*scale);
+        float da=dot(a,receiver.xyz),db=dot(b,receiver.xyz);
+        if(da*plane>0&&db*plane>0&&min(abs(da),abs(db))>1e-6)
+            span=max(span,length(b*(plane/db)-a*(plane/da)));
+    }
+    return span;
+}
+bool SameSheet(float4 a,float4 b,float3 delta){
+    return dot(a.xyz,b.xyz)>=.995&&max(abs(dot(delta,a.xyz)),abs(dot(delta,b.xyz)))<=.045*length(delta)+1e-5;
+}
+uint ContributionPriority(float risk){
+    return 1+min(PriorityBins-3,uint(saturate(risk/(1.+risk))*float(PriorityBins-2)));
+}
+float4 Geometry(int2 cell){return RtrUnpackRefinementGeometry(t_Depth.Load(int3(cell,0)));}
 uint ReceiverBreakPriority(int2 cell){
     if((g.grid.z&256u)==0)return 0;
     float4 a=t_Receiver.Load(int3(cell,0));
-    if(!(a.w>0))return 0;
+    a.xyz=Geometry(cell).xyz;
+    if(!(a.w>0)||dot(a.xyz,a.xyz)<.5)return 0;
     float side=t_Contours.Load(int3(cell,0)).x;
     if(abs(side)>1.5)return 0;
     float3 ray=GridDirection(cell);
     float3 p=ray*a.w;
-    float3 center=t_Gain.Load(int3(cell,0)).rgb;
-    float3 low=center,high=center;
+    float4 base=t_Gain.Load(int3(cell,0));
+    bool usable=!RtrCoverageEnabled()||RtrDirectEvidenceUsable(base.a,false);
+    float3 low=usable?base.rgb:float3(65504.,65504.,65504.);
+    float3 high=usable?base.rgb:float3(0.,0.,0.);
     bool split=false,profile=abs(side)==1.5,shadow=side<0;
     float footprint=0;
     // A centre belongs to four bilinear quads. A diagonal receiver can
@@ -61,16 +87,19 @@ uint ReceiverBreakPriority(int2 cell){
         int2 q=cell+int2(i%3-1,i/3-1);
         if(any(q<0)||any(q>=int2(g.grid.xy)))continue;
         float4 b=t_Receiver.Load(int3(q,0));
-        if(!(b.w>0))continue;
+        b.xyz=Geometry(q).xyz;
+        if(!(b.w>0)||dot(b.xyz,b.xyz)<.5)continue;
         float other=t_Contours.Load(int3(q,0)).x;
         if(abs(other)>1.5)continue;
         shadow=shadow||other<0;
         profile=profile||abs(other)==1.5;
-        float3 value=t_Gain.Load(int3(q,0)).rgb;
-        low=min(low,value);high=max(high,value);
         float3 next=GridDirection(q);
         float3 delta=next*b.w-p;
-        split=split||dot(a.xyz,b.xyz)<.995||abs(dot(delta,a.xyz))>.045*length(delta)+1e-5;
+        split=split||!SameSheet(a,b,delta);
+        float4 neighbour=t_Gain.Load(int3(q,0));
+        if(!RtrCoverageEnabled()||RtrDirectEvidenceUsable(neighbour.a,false)){
+            low=min(low,neighbour.rgb);high=max(high,neighbour.rgb);
+        }
         // Project the angular step onto each receiver, not the jump in
         // depth between them. A foreground silhouette is not a huge cell.
         float step=length(next-ray);
@@ -79,12 +108,15 @@ uint ReceiverBreakPriority(int2 cell){
         footprint=max(footprint,step*max(a.w/grazingA,b.w/grazingB));
     }
     if(!(split||profile)||(!shadow&&!profile))return 0;
-    float3 contrast=(high-low)/max(high,.25);
-    float loss=max(contrast.x,max(contrast.y,contrast.z));
-    // One world unit is the segment producer's multi-run span. Rank
-    // unresolved area, not peak RGB alone. No distance or scale cutoff.
-    float risk=loss*footprint;
-    return 1+uint((risk/(1.+risk))*float(PriorityBins-1));
+    float loss=max(0.,Peak(high-low));
+    // Corroborated contrast and projected footprint, not camera distance.
+    // An actual receiver break stays eligible even when a single coarse tap
+    // cannot estimate the gain hidden behind the silhouette.
+    // A known geometry break adjacent to an actual shadow gets the second
+    // reserved bin; quality budget may lower only its extra refinement, not
+    // the basic receiver/visibility validation in the display resolver.
+    if(split&&shadow)return PriorityBins-1;
+    return ContributionPriority(4.*(loss+(split?.125:0.))*footprint);
 }
 bool HasInteriorShadow(int2 cell){
     if((g.grid.z&256u)==0)return false;
@@ -103,33 +135,40 @@ bool HasInteriorShadow(int2 cell){
     return false;
 }
 uint DirectPriority(int2 cell){
-    float depth=t_Depth.Load(int3(cell,0));
+    float4 geometry=Geometry(cell);
+    float depth=geometry.w;
     if(depth<0)return 0;
-    float distance=t_Receiver.Load(int3(cell,0)).w;
-    if(distance<=0)return 0;
-    float surfaceBand=max(.18,.12*distance);
+    float4 a=t_Receiver.Load(int3(cell,0));
+    a.xyz=geometry.xyz;
+    if(a.w<=0)return 0;
+    float4 center=t_Gain.Load(int3(cell,0));
+    if(RtrCoverageEnabled()&&!RtrDirectEvidenceDetailEligible(center.a))return 0;
+    float3 ray=GridDirection(cell),p=ray*a.w;
     // A 3x3 reconstruction footprint alone can miss the opposite side of a
     // relief shadow after even a subpixel move. Pool over adjacent footprints
-    // but exclude sky, non-relief hits and separated depth layers.
-    float3 lo=t_Gain.Load(int3(cell,0)).rgb,hi=lo;
+    // but exclude sky, non-relief hits and separated surfaces. This ranking
+    // competition supplies neither surface membership nor display gain.
+    float3 lo=center.rgb,hi=lo;
     float deepest=depth;
     [loop]for(int y=-3;y<=3;y++)[loop]for(int x=-3;x<=3;x++){
         if(x==0&&y==0)continue;
-        int2 q=clamp(cell+int2(x,y),0,int2(g.grid.xy)-1);
-        float d=t_Depth.Load(int3(q,0));
-        if(d<0||abs(t_Receiver.Load(int3(q,0)).w-distance)>surfaceBand)continue;
+        int2 q=cell+int2(x,y);
+        if(any(q<0)||any(q>=int2(g.grid.xy)))continue;
+        float4 candidate=Geometry(q);
+        float d=candidate.w;
+        if(d<0)continue;
+        float4 b=t_Receiver.Load(int3(q,0));
+        b.xyz=candidate.xyz;
+        if(b.w<=0||!SameSheet(a,b,GridDirection(q)*b.w-p))continue;
+        float4 gain=t_Gain.Load(int3(q,0));
+        if(RtrCoverageEnabled()&&!RtrDirectEvidenceDetailEligible(gain.a))continue;
         deepest=max(deepest,d);
-        float3 gain=t_Gain.Load(int3(q,0)).rgb;
-        lo=min(lo,gain);hi=max(hi,gain);
+        lo=min(lo,gain.rgb);hi=max(hi,gain.rgb);
     }
     float3 contrast=hi-lo;
-    float range=max(contrast.x,max(contrast.y,contrast.z));
-    if(deepest<.008||range<=.12)return 0;
-    // After the absolute floor, rank the proportional shading loss, not how
-    // bright the lit texel happened to be. Reserve bins for strong variation.
-    float3 relative=contrast/max(hi,.25);
-    float risk=max(relative.x,max(relative.y,relative.z))*min(1.,6./max(distance,6.));
-    return 1+min(PriorityBins-1,uint(max(0.,risk-.5)*40.));
+    float span=DisplayFootprint(cell,ray,a);
+    float importance=Peak(contrast)*deepest/max(deepest+span,1e-6);
+    return importance>1./255.?ContributionPriority(4.*importance):0;
 }
 
 [numthreads(64,1,1)]
@@ -146,7 +185,7 @@ void main(uint2 thread:SV_DispatchThreadID,uint lane:SV_GroupIndex){
             int2 cell=int2(AtlasPosition(index));
             bool shadow=HasInteriorShadow(cell);
             uint gap=shadow?0:ReceiverBreakPriority(cell);
-            uint priority=shadow?PriorityBins:max(gap,DirectPriority(cell));
+            uint priority=shadow?PriorityBins:gap!=0?gap:(g.opticalViewport.w!=0?DirectPriority(cell):0);
             shadow=shadow||gap!=0;
             // Negative scratch entries retain the reason through quota selection.
             if(priority){flags[k]=shadow?-float(priority):float(priority);InterlockedAdd(tileHistogram[priority-1],1);}
@@ -178,10 +217,15 @@ void main(uint lane:SV_GroupIndex){
     GroupMemoryBarrierWithGroupSync();
     if(lane==0){
         uint jobs=0,cutoff=1,count=0,admitted=0;
+        // A measured shadow disappearing between the base taps is an actual
+        // coverage ambiguity. Admit those first, even if they need more than
+        // the optional budget. The fixed atlas/legacy capacity stays hard.
+        uint required=totals[PriorityBins-1]+totals[PriorityBins-2];
+        uint limit=min(g.opticalViewport.z,required+g.opticalViewport.w);
         for(int i=int(PriorityBins)-1;i>=0;--i){
             if(!totals[i])continue;
-            cutoff=i+1;count=totals[i];admitted=min(count,g.opticalViewport.z-jobs);jobs+=admitted;
-            if(jobs==g.opticalViewport.z)break;
+            cutoff=i+1;count=totals[i];admitted=min(count,limit-jobs);jobs+=admitted;
+            if(jobs==limit)break;
         }
         u_Jobs.Store4(0,uint4(jobs,cutoff,count,admitted));
         uint2 stride=(g.opticalViewport.xy+g.grid.xy-1)/g.grid.xy;
@@ -208,6 +252,10 @@ void main(uint2 thread:SV_DispatchThreadID,uint lane:SV_GroupIndex){
     uint header=thread.x+thread.y*65536u,tile=header>>6;
     if(tile>=TileCount())return;
     uint4 quota=u_Jobs.Load4(0);
+    if(quota.x==0){
+        if(header<HeaderCount())u_Refinement[AtlasPosition(header)]=0;
+        return;
+    }
     uint cutoff=quota.y,bin=cutoff-1;
     uint first=u_Jobs.Load(TileOffset(tile)+4*bin),end=u_Jobs.Load(TileOffset(tile+1)+4*bin);
     uint tiedBegin=CutoffPrefix(first,quota.w,quota.z),tiedEnd=CutoffPrefix(end,quota.w,quota.z);
@@ -233,7 +281,9 @@ void main(uint2 thread:SV_DispatchThreadID,uint lane:SV_GroupIndex){
         uint4 pointers=0;
         [unroll]for(uint k=0;k<4;++k)if(admitted[k]){
             uint job=begin+rank++;
-            u_Jobs.Store(4*(4+job),(header*4+k)|(flags[k]<0?ShadowJob:0u));pointers[k]=job+1;
+            bool coverage=flags[k]<0.;
+            u_Jobs.Store(4*(4+job),(header*4+k)|(coverage?ShadowJob:0u));
+            pointers[k]=job+1;
         }
         u_Refinement[AtlasPosition(header)]=float4(pointers);
     }
@@ -257,7 +307,7 @@ void main(uint group:SV_GroupID,uint lane:SV_GroupIndex){
         float3 ray=RtrCameraDirection(float2(pixel)+.5);
         RtrReceiver hit;
         if(RtrTrace(g.cameraNear.xyz,ray,1e20,1,hit)
-            &&((entry&ShadowJob)!=0||(hit.reliefTexture>=0&&hit.distance<24))
+            &&((entry&ShadowJob)!=0||hit.reliefTexture>=0)
             &&hit.opacity>=.99&&hit.transmission<.01&&hit.diffuseWeight>0){
             RtrSetSourcePixel(pixel);
             RtrPrepareCoverage(hit,pixel);

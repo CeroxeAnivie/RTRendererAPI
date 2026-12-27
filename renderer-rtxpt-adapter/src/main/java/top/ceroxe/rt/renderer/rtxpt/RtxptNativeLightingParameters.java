@@ -18,11 +18,9 @@ final class RtxptNativeLightingParameters {
         if(separateAlbedo)values[98]=1;
         if(camera.hasExactProjection()) {
             var exact=camera.exactProjection();
-            if(plan.signals().contains(NativeLightingPlan.Signal.DIELECTRIC_REFINEMENT)
-                    ||plan.signals().contains(NativeLightingPlan.Signal.DIRECT_GAIN_REFINEMENT)
-                    ||plan.signals().contains(NativeLightingPlan.Signal.DIRECT_SHADOW_CONTOURS)){
-                values[96]=exact.viewportWidth();values[97]=exact.viewportHeight();
-            }
+            // Surface footprints are needed by the base evaluator even when
+            // neither refinement atlas was requested or admitted.
+            values[96]=exact.viewportWidth();values[97]=exact.viewportHeight();
             if(!exact.hasPerspectiveProjection())
                 throw new IllegalArgumentException("Native lighting currently requires a perspective exact projection");
             var inverse=exact.inverseClipFromView();var toWorld=exact.cameraToWorld();

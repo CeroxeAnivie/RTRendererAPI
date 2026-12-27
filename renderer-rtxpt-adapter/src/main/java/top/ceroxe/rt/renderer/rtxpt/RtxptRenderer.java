@@ -288,14 +288,17 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
             if(!frame.temporalHistoryResets().isEmpty())RtxptNative.resetHistory(handle);
             if(sharedVisibleSurface!=null){
                 var target=sharedVisibleSurface;sharedVisibleSurface=null;
+                var owners=sharedRasterOwners;sharedRasterOwners=null;
                 boolean attached=false;
                 try{
                     if(target.frameSequence()==frame.sequence()&&target.viewportWidth()==viewportWidth&&target.viewportHeight()==viewportHeight
                             &&target.gridWidth()==nativeWidth&&target.gridHeight()==nativeHeight
                             &&target.viewportGeneration()==sharedVisibleGeneration
                             &&projection!=null&&projection.jitterConvention()==ExactProjectionState.JitterConvention.NONE){
-                        attached=RtxptNative.publishVisibleSurface(handle,target.identity(),target.readyValue(),target.frameSequence(),
-                                target.viewportGeneration(),target.gridWidth(),target.gridHeight());
+                        attached=owners==null?RtxptNative.publishVisibleSurface(handle,target.identity(),target.readyValue(),target.frameSequence(),
+                                target.viewportGeneration(),target.gridWidth(),target.gridHeight()):
+                                RtxptNative.publishRasterReceivers(handle,target.identity(),target.readyValue(),target.frameSequence(),
+                                        target.viewportGeneration(),target.gridWidth(),target.gridHeight(),owners);
                         if(attached)borrowedVisibleSurfaces.remove(target.identity());
                     }
                 }catch(RuntimeException|LinkageError rejected){
@@ -423,7 +426,9 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
         lightingPublicationPlan();visibleSurfaceShadow.accept(Objects.requireNonNull(input),submitted+1);
     }
     @Override public void clearVisibleSurfaceShadow(){ready();clearVisibleSurfaceShadowState();}
+    private long[] sharedRasterOwners;
     private void clearVisibleSurfaceShadowState(){
+        sharedRasterOwners=null;
         visibleSurfaceShadow.clear();
         if(sharedVisibleSurface!=null)abandonVisibleSurfaceShadowTarget(sharedVisibleSurface,true);
     }
@@ -454,6 +459,13 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
         borrowedVisibleSurfaces.put(target.identity(),target);
         return Optional.of(target);
     }
+    @Override public void publishRasterReceivers(VisibleSurfaceShadowTarget target,long[] instanceIds){
+        if(instanceIds.length==0||instanceIds.length>16383)throw new IllegalArgumentException("Invalid raster owner count");
+        var owned=instanceIds.clone();
+        for(long id:owned)if(id<0)throw new IllegalArgumentException("Invalid receiver instance ID");
+        publishVisibleSurfaceShadowTarget(target);
+        sharedRasterOwners=owned;
+    }
     @Override public void publishVisibleSurfaceShadowTarget(VisibleSurfaceShadowTarget target){
         ready();
         if(sharedVisibleSurface==target&&target!=null)return;
@@ -472,7 +484,7 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
             boolean published=sharedVisibleSurface==target;
             RtxptNative.abandonVisibleSurface(handle,target.identity(),target.readyValue(),signaled||published);
             borrowedVisibleSurfaces.remove(target.identity());
-            if(published)sharedVisibleSurface=null;
+            if(published){sharedVisibleSurface=null;sharedRasterOwners=null;}
         }
     }
     @Override public void quarantineVisibleSurfaceShadowTarget(VisibleSurfaceShadowTarget target){

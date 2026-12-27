@@ -6,7 +6,29 @@
 #include "rtxpt_gpu_profile.h"
 
 // Lighting packets share one fence pair across all published signal planes.
+// Signal indices and wire formats are append-only; see Java NativeLightingPlan and LightingFrameLease.
 inline constexpr size_t RtrLightingSignalCount=10;
+enum class RtrLightingWireFormat : int { Invalid=0,Float16=1,Uint32=2,Float32=3,Unorm8=4 };
+
+inline RtrLightingWireFormat RtrLightingPlaneFormat(nvrhi::Format format){
+    switch(format){
+        case nvrhi::Format::RGBA16_FLOAT:return RtrLightingWireFormat::Float16;
+        case nvrhi::Format::RGBA32_UINT:return RtrLightingWireFormat::Uint32;
+        case nvrhi::Format::RGBA32_FLOAT:return RtrLightingWireFormat::Float32;
+        case nvrhi::Format::RGBA8_UNORM:return RtrLightingWireFormat::Unorm8;
+        default:return RtrLightingWireFormat::Invalid;
+    }
+}
+
+inline RtrLightingWireFormat RtrExpectedLightingPlaneFormat(unsigned signal,uint32_t encoding){
+    switch(signal){
+        case 0: case 1:return encoding==0?RtrLightingWireFormat::Float16:RtrLightingWireFormat::Unorm8;
+        case 2: case 6: case 7: case 9:return RtrLightingWireFormat::Float32;
+        case 3:return RtrLightingWireFormat::Uint32;
+        case 4: case 5: case 8:return RtrLightingWireFormat::Float16;
+        default:return RtrLightingWireFormat::Invalid;
+    }
+}
 
 class RtrSignalFrameRing {
     struct FrameMetadata {
@@ -110,6 +132,8 @@ public:
         bool formatsChanged=false;
         for(unsigned i=0;i<RtrLightingSignalCount;i++)if(sources[i]){
             if(sources[i]->getDesc().width!=width||sources[i]->getDesc().height!=height)throw std::invalid_argument("All output planes must have one atomic packet extent");
+            if(encoding>2||RtrLightingPlaneFormat(sources[i]->getDesc().format)!=RtrExpectedLightingPlaneFormat(i,encoding))
+                throw std::invalid_argument("Source texture does not match its lighting signal ABI");
             if(slot.textures[i]&&slot.textures[i]->getDesc().format!=sources[i]->getDesc().format)formatsChanged=true;
         }
         const bool differentLayout=slot.width!=width||slot.height!=height||slot.mask!=mask||formatsChanged;
@@ -136,9 +160,7 @@ public:
                 auto handle=prepared[i]->getNativeObject(nvrhi::ObjectTypes::SharedHandle).pointer;
                 if(!handle)throw std::runtime_error("Shared signal resource has no Win32 handle");
                 handles[i]=jlong(reinterpret_cast<uintptr_t>(handle));
-                const auto format=desc.format;
-                formats[i]=format==nvrhi::Format::RGBA16_FLOAT?1:format==nvrhi::Format::RGBA32_UINT?2:format==nvrhi::Format::RGBA32_FLOAT?3:format==nvrhi::Format::RGBA8_UNORM?4:0;
-                if(!formats[i])throw std::runtime_error("Unsupported shared HDR plane format");
+                formats[i]=int(RtrLightingPlaneFormat(desc.format));
             }
             // This slot has no in-flight consumer; the previous producer copy is
             // ordered before its completion fence. Other slots remain untouched.

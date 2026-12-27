@@ -3,11 +3,21 @@ package top.ceroxe.rt.renderer.api;
 import java.util.Objects;
 import java.util.Set;
 
-/** Requested independent receiver grid and style signal budget. Grid extent never changes camera projection. */
+/** Requested independent receiver grid and style signal budget. Grid extent never changes camera projection.
+ * Grid samples are top-down texel centers of the submitted camera, not viewport-edge rays.
+ * A world-space ray is camera position plus normalized camera-to-sample direction times ray distance.
+ */
 public record NativeLightingPlan(int width,int height,Set<Signal> signals,int giSamples,float giDistance,
         float giStrength,NativeLightingStyle style,Directional sun,Directional moon,boolean opaqueFastPath,Encoding encoding,DirectAlphaMode directAlphaMode,float sunAngularRadius,float surfaceWetness,SkyOcclusion skyOcclusion,WetFilmRoughnessResponse wetFilmRoughnessResponse,DiffuseOutput diffuseOutput) {
     public enum Signal {
-        DIRECT_GAIN, INDIRECT_DIFFUSE, NORMAL_DISTANCE, RECEIVER_IDENTITY,
+        /** Scene-linear multiplicative response; independent of additive diffuse, specular and media. */
+        DIRECT_GAIN,
+        /** Scene-linear additive diffuse, interpreted using {@link DiffuseOutput}. */
+        INDIRECT_DIFFUSE,
+        /** World shading normal and distance along the normalized camera ray (not raster depth). */
+        NORMAL_DISTANCE,
+        /** Frame-local native receiver identity; not a persistent world surface identifier. */
+        RECEIVER_IDENTITY,
         /** Scene-linear directional highlights and optional wet-surface sky sheen; alpha is receiver opacity. RGBA16_FLOAT. */
         DIRECTIONAL_SPECULAR,
         /** Dominant directional light: R=-1 blocked/+1 visible/0 unclassified. In grid texels, G=positive fitted half-width,
@@ -32,8 +42,9 @@ public record NativeLightingPlan(int width,int height,Set<Signal> signals,int gi
         /** Alpha is receiver opacity, zero for a missing receiver. */
         OPACITY,
         /**
-         * Alpha is reconstruction metadata: ordinary=255, integrated coverage=64,
-         * unresolved coverage=0, and current-frame-only lighting=128. The latter
+         * Alpha is categorical reconstruction metadata; see {@link LightingEvidence.Direct}.
+         * It cannot authorize surface correspondence or describe material opacity.
+         * The current-frame-only state
          * includes dynamic coverage and correlated shadow samples on a proven
          * solid receiver point; it does not establish coverage of nearby holes.
          * Every masked texture with multiple mips must publish coverage bounds:
@@ -189,5 +200,6 @@ public record NativeLightingPlan(int width,int height,Set<Signal> signals,int gi
     public static NativeLightingPlan defaults(int width,int height) {
         return new NativeLightingPlan(width,height,Set.of(Signal.DIRECT_GAIN,Signal.INDIRECT_DIFFUSE),2,6,.35f,NativeLightingStyle.defaults());
     }
+    /** Signal order is a wire ABI shared with the native producer. Append only. */
     public int signalMask(){int mask=0;for(var signal:signals)mask|=1<<signal.ordinal();return mask;}
 }

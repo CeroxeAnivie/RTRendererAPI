@@ -83,6 +83,13 @@ static void regional(){
     auto shared=begin(11);
     expect(!shared.full&&shared.count==2&&shared.writes==signals,"shared deformation did not update separated primary regions");
     Projection projection{{},w.data(),161,113};expect(projection.Init(),"fixture inverse projection rejected");
+    {
+        Box rear{{-.25f,-.25f,2.f},{.25f,.25f,3.f}};
+        Plan culled;
+        expect(projection.Include(culled,rear,signals)&&!culled.count,"disjoint finite support needlessly dirtied the screen");
+        const float sourceBehind[]={0,0,1};
+        expect(!projection.Include(culled,rear,signals,sourceBehind),"rear caster extrusion intersecting the eye was discarded");
+    }
     for(const auto& owner:{a,b})for(const Box& local:{before,later}){
         Plan probe;expect(projection.Include(probe,*local.World(owner->publishedPose.data()),signals)&&probe.count==1,"fixture receiver missing");
         const auto wanted=probe.regions[0];bool enclosed=false;
@@ -120,6 +127,10 @@ static void regional(){
     key.geometry=cache.poseGeneration=key.geometry+1;
     auto optical=begin(18);
     expect(!optical.full&&!optical.count&&!optical.writes&&!optical.unchanged,"non-direct motion is not an unchanged frame");
+    Derivatives<Constants> noRectangles;
+    Plan retained;retained.full=false;retained.unchanged=true;
+    noRectangles.Begin(retained,key.parameters,6,8,2,false,false);
+    expect(!noRectangles.Begin(optical,key.parameters,6,8,2,false,true),"zero rectangles alone cannot retain derivative evidence");
     cache.Finish(18,false,"cancelled");
     expect(begin(19).full,"cancelled owner became reusable");cache.Finish(19,true);
     for(unsigned i=0;i<129;i++)lights.Analytic(Analytic{{0,0,-3,1},{0,0,0,.01f}});
@@ -147,6 +158,35 @@ static void regional(){
         "disjoint rectangles expanded each other's store masks");
     expect(planes.Add({2,1,3,2,32})&&planes.count==2&&planes.regions[1].writes==(1|16|32),
         "merged rectangle did not preserve both sets of stores");
+
+    // Raster proof eligibility is independent of an unchanged scene/BVH.
+    Cache ownership; Cache::Key ownerKey{};LightChanges ownerLights;
+    ownerKey.parameters=key.parameters;ownerKey.parameters.words[43]=0;ownerKey.parameters.words[71]=0;
+    auto next=[&](uint64_t frame){return ownership.Begin(frame,ownerKey,161,113,signals,ownerLights,1,0,false,noLights);};
+    expect(next(1).full,"cold owner cache fell through");ownership.Finish(1,true);
+    ownerKey.rasterGeneration=1;
+    auto raster=next(2);
+    expect(raster.full&&std::strcmp(raster.reason,"raster-ownership")==0,"changed raster generation reused owner evidence");ownership.Finish(2,true);
+    expect(next(3).unchanged,"unchanged raster ownership was not reusable");ownership.Finish(3,true);
+    ownerKey.settingsGeneration=1;
+    auto settings=next(4);
+    expect(settings.full&&std::strcmp(settings.reason,"sampling-settings")==0,"settings generation must invalidate even with identical dimensions");ownership.Finish(4,true);
+    ownerKey.rasterGeneration=2;
+    expect(next(5).full,"raster allocation transition must clear retained evidence");ownership.Finish(5,true);
+
+    auto unchanged=next(6);ownership.Finish(6,true);
+    expect(unchanged.unchanged,"direct already lost its clean frame");
+    Derivatives<Constants> derivatives;
+    expect(!derivatives.Begin(unchanged,ownerKey.parameters,5,7,1,false,false),"cold derived planes must be built");
+    expect(derivatives.Begin(unchanged,ownerKey.parameters,5,7,1,false,true),"settled derived planes should be reusable");
+    expect(!derivatives.Begin(unchanged,ownerKey.parameters,6,7,1,false,true),"optical edit with same direct planes must recompute transport");
+    expect(!derivatives.Begin(unchanged,ownerKey.parameters,6,8,1,false,true),"medium edit must not reuse old optical planes");
+    expect(!derivatives.Begin(unchanged,ownerKey.parameters,6,8,2,false,true),"variant change must not reuse incompatible storage");
+    auto opticalParameters=ownerKey.parameters;opticalParameters.words[95]=1;
+    expect(!derivatives.Begin(unchanged,opticalParameters,6,8,2,false,true),"late optical parameters cannot be ignored with static direct coverage");
+    auto animated=opticalParameters;animated.words[76]=1;
+    expect(!derivatives.Begin(unchanged,animated,6,8,2,true,true),"current optical animation is independent of unchanged direct coverage");
+    expect(!derivatives.Begin(unchanged,animated,6,8,2,true,false),"failed/non-contiguous publication may not promote derived planes");
 }
 int main(){
     regional();

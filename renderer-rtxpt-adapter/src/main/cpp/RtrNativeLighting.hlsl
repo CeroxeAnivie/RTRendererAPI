@@ -34,7 +34,7 @@ struct RtrNativeConstants
     float4 skyOcclusion; // diffuse obscurance strength/reach; zw: optical sky RG, or store mask/packed origin in regional PSOs only
     float4 wetFilmResponse; // roughness transition start/end, wet-film reflection scale
     uint4 cameraMediumSlots; // 0 = unspecified; UINT_MAX = no volume; otherwise instance index + 1
-    uint4 opticalViewport; // exact viewport width/height, allocated refinement jobs, reserved
+    uint4 opticalViewport; // exact viewport width/height; zw are pass-specific refinement capacities
 #ifdef RTR_NATIVE_EXTERIOR_MEDIUM
     float4 exteriorMedium; // Only the optical pass consumes the optional constant-buffer tail.
 #endif
@@ -449,7 +449,6 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
         base*=RtrVertexColor(va.color)*bary.x+RtrVertexColor(vb.color)*bary.y+RtrVertexColor(vc.color)*bary.z;
         coordinates=va.baseline*bary.x+vb.baseline*bary.y+vc.baseline*bary.z;
     }
-    r.opacity=saturate(base.a);
     if(g.fogControl.z>0||(g.grid.z&16)!=0||((geometryAttributes.ormPolicy|geometryAttributes.normalPolicy)&8)!=0)r.albedo=max(base.rgb,0);
     // A material with zero diffuse reflectance and authored emission is an
     // emissive-only receiver. Its host emission must not be relit or shadowed.
@@ -459,8 +458,12 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
         uint ca=t_Baselines[first].color,cb=t_Baselines[first+1].color,cc=t_Baselines[first+2].color;
         commonCornerBits=ca&cb&cc;
         base*=RtrVertexColor(ca)*bary.x+RtrVertexColor(cb)*bary.y+RtrVertexColor(cc)*bary.z;}
-    r.albedo=max(base.rgb,0);r.opacity=saturate(base.a);
+    r.albedo=max(base.rgb,0);
 #endif
+    // Three 255 corner alphas are an exact identity multiplier. Summing
+    // rounded ray/triangle weights can otherwise lose one FP16 step. Keep
+    // material, texture and instance opacity, including fractional values.
+    r.opacity=saturate((commonCornerBits>>24)==255u ? surfaceAlphaBeforeCorners : base.a);
     r.porosity=-1;
 #ifdef RTR_DIRECT_ONLY
     if((g.grid.z&16)!=0||(geometryAttributes.ormPolicy&8)!=0){
@@ -1028,10 +1031,20 @@ float3 RtrShadowRay(RayDesc ray,float lightDistance=0,float3 potential=0,float3 
     // still supplies an upper bound on the fraction of light transmitted.
     bool subdivide=lightDistance>0 && rtrGrassMaskReceiver && rtrCoverageFiltering;
     float upper=subdivide?1-rtrKnownCoverage:1;
-#if defined(RTR_SECONDARY_GRASS_GAIN) && !defined(RTR_SPARSE_VISIBILITY) && !defined(RTR_PHOTON_X)
-    // This RGB-only pass publishes no coverage metadata. A proven zero cap
-    // fixes min(sum/4, upper) for every possible set of child visibilities.
-    [branch]if(upper==0)return 0;
+#if !defined(RTR_SPARSE_VISIBILITY) && !defined(RTR_PHOTON_X)
+    // A proven zero cap fixes min(sum/4, upper) for every possible set of
+    // child visibilities. For coarse primary lighting the centre has already
+    // recorded unresolved coverage; don't create a stronger reuse certificate
+    // by skipping child rays. 1x keeps its existing branch and metadata.
+#if defined(RTR_SECONDARY_GRASS_GAIN)
+    const bool adaptiveCap=true;
+#elif defined(RTR_DISPLAY_RECEIVER) || defined(RTR_NATIVE_EXTERIOR_MEDIUM) || defined(RTR_OPTICAL_TERMINAL_SHADOWS)
+    const bool adaptiveCap=false;
+#else
+    const bool adaptiveCap=partial>=2 && all(g.opticalViewport.xy>=g.grid.xy)
+        && any(g.opticalViewport.xy>g.grid.xy) && !rtrWatchLocal;
+#endif
+    [branch]if(adaptiveCap&&upper==0)return 0;
 #endif
 #ifdef RTR_GRASS_SHADOW_WINNER_BOUND
     // The centre may establish a positive coverage cap as well. If even
@@ -1062,10 +1075,11 @@ float3 RtrShadowRay(RayDesc ray,float lightDistance=0,float3 potential=0,float3 
         }
         RtrPhoton(53,v);
         sum+=v;
-#if defined(RTR_SECONDARY_GRASS_GAIN) && !defined(RTR_SPARSE_VISIBILITY) && !defined(RTR_PHOTON_X)
+#if !defined(RTR_SPARSE_VISIBILITY) && !defined(RTR_PHOTON_X)
         // Visibility is nonnegative. Once every channel hits the clamp,
-        // the unvisited quadrants cannot change the packet's RGB.
-        if(i<3&&all(sum*.25>=upper))break;
+        // the unvisited quadrants cannot change the packet's RGB. At a
+        // coarse primary we only do this after its current-only flag is set.
+        if(adaptiveCap&&i<3&&all(sum*.25>=upper))break;
 #endif
 #ifdef RTR_GRASS_SHADOW_WINNER_BOUND
         // After three taps only one value in [0,1] can still be added.
@@ -1933,6 +1947,7 @@ float3 RtrOneBounce(RtrReceiver receiver)
 #ifndef RTR_LIGHTING_EXTENSION
 static float3 rtrDirectionalSpecular;
 static float rtrSunClass;
+#include "RtrRefinementGeometry.hlsli"
 
 bool RtrSunIsPrimary()
 {
@@ -1949,10 +1964,12 @@ void RtrStoreSunEvidence(uint2 pixel,bool valid,RtrReceiver receiver)
     const uint writeMask=g.grid.z;
 #endif
     // Keep zero-depth relief texels eligible: they can sit immediately beside
-    // a deep intersection. Negative means no eligible receiver, not a hole.
+    // a deep intersection. Store geometric normals even on other receivers so
+    // the classifier cannot mistake a material micro-normal for a sheet break.
     if((writeMask&512)!=0)
-        u_ReliefDepth[pixel]=valid&&receiver.reliefTexture>=0&&receiver.distance<24&&receiver.opacity>=.99
-            &&receiver.transmission<.01&&receiver.diffuseWeight>0?receiver.reliefDepth:-1;
+        u_ReliefDepth[pixel]=valid?RtrPackRefinementGeometry(receiver.geometricNormal,
+            receiver.reliefTexture>=0&&receiver.opacity>=.99&&receiver.transmission<.01&&receiver.diffuseWeight>0
+            ?receiver.reliefDepth:-1.):-1.;
     if((writeMask&(32|256))!=0){
         float4 evidence=valid&&rtrSunClass!=0?float4(receiver.distance*rtrSunClass,receiver.geometricNormal):0;
         if(valid&&rtrEmitterFace.x!=0)evidence=float4(0,rtrEmitterFace);

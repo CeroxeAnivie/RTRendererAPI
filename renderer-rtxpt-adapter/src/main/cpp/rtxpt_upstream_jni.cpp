@@ -340,8 +340,7 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_acquireVisibleSurface(JNIEnv* env,
         return result;
     }catch(const std::exception& error){Throw(env,error);return nullptr;}
 }
-extern "C" JNIEXPORT jboolean JNICALL
-Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_publishVisibleSurface(JNIEnv* env,jclass,jlong handle,jlong identity,jlong ready,jlong sequence,jlong generation,jint width,jint height){
+static jboolean PublishReceiverFrame(JNIEnv* env,jlong handle,jlong identity,jlong ready,jlong sequence,jlong generation,jint width,jint height,jlongArray owners){
     try{
         if(identity<=0||ready<=0||(ready&1)==0||sequence<0||generation<=0||width<=0||height<=0||width>16384||height>16384)
             throw std::invalid_argument("Invalid shared receiver publication");
@@ -349,14 +348,30 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_publishVisibleSurface(JNIEnv* env,
         if(uint64_t(sequence)!=renderer->sequence)return JNI_FALSE;
         // Attach in the exact frame action list, after queued scene reset,
         // camera and resources. An immediate Invoke would run before them.
-        renderer->session->Enqueue([identity,ready,sequence,generation,width,height](auto& app){
+        std::vector<uint64_t> rows;
+        if(owners){
+            const auto count=env->GetArrayLength(owners);
+            if(count<=0||count>16383)throw std::invalid_argument("Invalid visible-surface owner table");
+            std::vector<jlong> ids(count);env->GetLongArrayRegion(owners,0,count,ids.data());
+            if(env->ExceptionCheck())return JNI_FALSE;
+            rows.assign(ids.begin(),ids.end());
+        }
+        renderer->session->Enqueue([identity,ready,sequence,generation,width,height,rows=std::move(rows)](auto& app) mutable {
             auto& lighting=app.Renderer().lighting;
             auto& s=lighting.visibleSurface;s.invalidate();
-            if(uint64_t(sequence)!=lighting.sequence||!s.Publish(identity,ready,sequence,generation,width,height))
+            if(uint64_t(sequence)!=lighting.sequence||!s.Publish(identity,ready,sequence,generation,width,height,std::move(rows)))
                 s.Abandon(identity,ready,true);
         });
         return JNI_TRUE;
     }catch(const std::exception& error){Throw(env,error);return JNI_FALSE;}
+}
+extern "C" JNIEXPORT jboolean JNICALL
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_publishVisibleSurface(JNIEnv* env,jclass,jlong handle,jlong identity,jlong ready,jlong sequence,jlong generation,jint width,jint height){
+    return PublishReceiverFrame(env,handle,identity,ready,sequence,generation,width,height,nullptr);
+}
+extern "C" JNIEXPORT jboolean JNICALL
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_publishRasterReceivers(JNIEnv* env,jclass,jlong handle,jlong identity,jlong ready,jlong sequence,jlong generation,jint width,jint height,jlongArray owners){
+    return PublishReceiverFrame(env,handle,identity,ready,sequence,generation,width,height,owners);
 }
 extern "C" JNIEXPORT void JNICALL
 Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_abandonVisibleSurface(JNIEnv* env,jclass,jlong handle,jlong identity,jlong ready,jboolean signaled){

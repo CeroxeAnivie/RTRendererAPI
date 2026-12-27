@@ -5,6 +5,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -87,6 +88,32 @@ struct Plan {
     }
 };
 
+// Private post-direct planes have a stronger dependency set than base direct:
+// camera-medium membership, emitter ownership, sky texture and sampling layout.
+// A zero-rectangle edit is NOT a proof of unchanged derived channels.
+template<class Constants> struct Derivatives {
+    Constants prior{};
+    uint64_t optical=0,medium=0;
+    uint32_t variant=0;
+    bool initialized=false;
+    // accepted means the PRIOR recording completed. Save this candidate even
+    // after a cold start; FinishDirect gates its use on actual publication.
+    bool Begin(const Plan& direct,Constants current,uint64_t opticalRevision,uint64_t mediumRevision,
+               uint32_t currentVariant,bool animated,bool accepted){
+        // Normalize only bookkeeping lanes. Keep actual medium, viewport,
+        // dielectric sky, source structure, output mask and receiver policy.
+        current.words[73]=current.words[74]=0;
+        uint32_t flags;std::memcpy(&flags,&current.words[75],4);flags&=~16u;
+        std::memcpy(&current.words[75],&flags,4);
+        if(!animated)std::fill_n(current.words.begin()+76,4,0.f);
+        const bool keep=initialized&&accepted&&direct.unchanged&&!direct.full&&direct.count==0&&
+            variant==currentVariant&&optical==opticalRevision&&medium==mediumRevision&&
+            std::memcmp(&prior,&current,sizeof(Constants))==0;
+        prior=current;optical=opticalRevision;medium=mediumRevision;variant=currentVariant;initialized=true;
+        return keep;
+    }
+};
+
 // Invert the exact ray pencil used by the direct shader. Camera translation
 // comes from cameraNear, NOT the rounded translation in the view transform.
 struct Projection {
@@ -121,19 +148,31 @@ struct Projection {
         if(!writes)return true;
         if(!box.Valid())return false;
         double x0=std::numeric_limits<double>::infinity(),y0=x0,x1=-x0,y1=-x0;
-        // The directional shadow is a convex extrusion to infinity. Project
-        // its vanishing point too; crossing the eye plane requires full work.
+        // Intersect the outside-plane masks of every homogeneous generator.
+        // Only reject an entire support if ONE separating plane excludes the
+        // whole extrusion, including its direction at infinity. A caster behind
+        // the camera can still cast a shadow onto an on-screen receiver.
+        unsigned excluded=31u;
+        bool crossesEye=false;
         for(unsigned i=0;i<(shadow?9u:8u);++i){
             double q[3]{};
             for(int k=0;k<3;++k){
                 const double delta=i==8?-double(shadow[k]):double((i&(1u<<k))?box.hi[k]:box.lo[k])-w[32+k];
                 for(int j=0;j<3;++j)q[j]+=inv[j][k]*delta;
             }
-            if(!(q[2]>1e-8))return false;
+            const double z=q[2],u=q[0]-w[37]*z,v=q[1]-w[38]*z;
+            if(!std::isfinite(z)||!std::isfinite(u)||!std::isfinite(v))return false;
+            const double guard=1.e-5*(1.+std::abs(u)+std::abs(v)+std::abs(z));
+            const double xLimit=z+std::abs(z)*4./width+guard,yLimit=z+std::abs(z)*4./height+guard;
+            excluded&=(z< -guard?1u:0u)|(u>xLimit?2u:0u)|(-u>xLimit?4u:0u)|
+                      (v>yLimit?8u:0u)|(-v>yLimit?16u:0u);
+            if(!(z>1e-8)){crossesEye=true;continue;}
             double x=(1+q[0]/q[2]-w[37])*.5*width,y=(1-q[1]/q[2]+w[38])*.5*height;
             if(!std::isfinite(x)||!std::isfinite(y))return false;
             x0=std::min(x0,x);y0=std::min(y0,y);x1=std::max(x1,x);y1=std::max(y1,y);
         }
+        if(excluded)return true;
+        if(crossesEye)return false;
         if(x1< -2||y1< -2||x0>width+2||y0>height+2)return true;
         auto begin=[](double v){return uint32_t(std::max(0.,v-2))/8;};
         auto end=[](double v,uint32_t size){return uint32_t(std::ceil(std::min(double(size),v+2)/8));};
@@ -147,8 +186,10 @@ template<class Constants> struct Regions {
         uint64_t geometry,materials,metadata,analytic,sources,viewport;
         uint32_t policy;
         unsigned sparseCount=0,analyticCount=0;
+        uint64_t rasterGeneration=0,settingsGeneration=0;
         bool SameInputs(const Key& b)const{
             return materials==b.materials&&metadata==b.metadata&&viewport==b.viewport&&policy==b.policy
+                &&rasterGeneration==b.rasterGeneration&&settingsGeneration==b.settingsGeneration
                 &&std::memcmp(&parameters,&b.parameters,sizeof(Constants))==0;
         }
     };
@@ -225,6 +266,8 @@ template<class Constants> struct Regions {
         auto* w=next.parameters.words.data();
         uint32_t giSamples;std::memcpy(&giSamples,&w[43],4);
         if(giSamples)return Plan::Full("indirect-ray-dependencies");
+        if(key.rasterGeneration!=next.rasterGeneration)return Plan::Full("raster-ownership");
+        if(key.settingsGeneration!=next.settingsGeneration)return Plan::Full("sampling-settings");
         if(!key.SameInputs(next))return Plan::Full(key.metadata!=next.metadata?"receiver-metadata":key.policy!=next.policy?"pipeline":
             key.materials!=next.materials?"materials":key.viewport!=next.viewport?"surface-generation":"frame-input");
         if(lights.unknown)return Plan::Full("unbounded-light-change");

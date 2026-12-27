@@ -1,6 +1,7 @@
 package top.ceroxe.rt.renderer.api;
 
 import java.util.List;
+import java.util.Objects;
 
 /**
  * One atomic GPU-only signal packet. Handles are borrowed Win32 D3D12-resource
@@ -10,7 +11,15 @@ import java.util.List;
  * ready wait; after every read enqueue completionValue on that same fence.
  * Half-float lighting is clamped to [0,65504]; nonfinite extension output becomes
  * neutral gain or zero indirect. NORMAL_DISTANCE uses RGBA32_FLOAT, with world
- * normal in xyz and ray distance in w. Identity is only valid when its w is 1.
+ * shading normal in xyz and distance along the normalized camera-to-hit ray
+ * in w, in world units. Zero distance is invalid. Reconstruct with the same
+ * submitted camera and projection, never a current-camera reinterpretation.
+ * A shading normal alone does not prove a geometric plane or receiver ownership.
+ * Identity is only valid when its w is 1 and is meaningful within this packet.
+ * Rows of ordinary planes are top-down, with normalized UV measured from the
+ * top-left edge and texel (x,y) centered at ((x+.5)/width,(y+.5)/height).
+ * Copying to GL preserves the physical row order. An atlas uses the same row
+ * order but must use its own pixel/pointer addressing, not filtered UV reads.
  * Interpret INDIRECT_DIFFUSE using the packet's {@link Frame#diffuseOutput()}.
  * DIRECT_SHADOW_CONTOURS: abs(R)=1.5 denotes outgoing links toward +X (B) and +Y (A).
  * R's sign gives lit (+) or shadow (-), G the projected penumbra radius. Negative
@@ -44,7 +53,7 @@ import java.util.List;
  * at offset 3*i divided by seven interpolate their DIRECT_GAIN. Bit ranges here are
  * half-open. These payloads replace direct gain only, not indirect or specular light.
  * DIELECTRIC_RADIANCE is RGBA32_FLOAT regardless of the frame encoding. Its
- * Positive alpha is the first dielectric interface's camera-ray distance in
+ * positive alpha is the first dielectric interface's camera-ray distance in
  * world units; RGB is then scene-linear radiance. Negative alpha encodes the
  * negated distance to a straight-ray opaque receiver in the camera medium;
  * RGB is then linear transmittance for that segment, to multiply only the
@@ -82,13 +91,57 @@ import java.util.List;
  * atlas and depth matching, without any additional contour payload.
  */
 public interface LightingFrameLease extends AutoCloseable {
-    enum Format { RGBA16_FLOAT, RGBA32_UINT, RGBA32_FLOAT,RGBA8_UNORM }
-    record Plane(NativeLightingPlan.Signal signal,Format format,long allocationBytes,long memoryHandle) { }
+    enum Format {
+        RGBA16_FLOAT(1,8), RGBA32_UINT(2,16), RGBA32_FLOAT(3,16), RGBA8_UNORM(4,4);
+
+        private final int wireCode,bytesPerTexel;
+        Format(int wireCode,int bytesPerTexel){this.wireCode=wireCode;this.bytesPerTexel=bytesPerTexel;}
+        public int wireCode(){return wireCode;}
+        public int bytesPerTexel(){return bytesPerTexel;}
+        public static Format fromWireCode(int code){
+            return switch(code){
+                case 1 -> RGBA16_FLOAT;
+                case 2 -> RGBA32_UINT;
+                case 3 -> RGBA32_FLOAT;
+                case 4 -> RGBA8_UNORM;
+                default -> throw new IllegalArgumentException("Unknown lighting plane format "+code);
+            };
+        }
+    }
+
+    static Format formatFor(NativeLightingPlan.Signal signal,NativeLightingPlan.Encoding encoding){
+        Objects.requireNonNull(encoding);
+        return switch(signal){
+            case DIRECT_GAIN,INDIRECT_DIFFUSE -> encoding==NativeLightingPlan.Encoding.HDR_FLOAT16
+                    ? Format.RGBA16_FLOAT : Format.RGBA8_UNORM;
+            case RECEIVER_IDENTITY -> Format.RGBA32_UINT;
+            case NORMAL_DISTANCE,DIELECTRIC_RADIANCE,DIELECTRIC_REFINEMENT,DIRECT_GAIN_REFINEMENT -> Format.RGBA32_FLOAT;
+            case DIRECT_SHADOW_CONTOURS,SUN_SHADOW_PENUMBRA,DIRECTIONAL_SPECULAR -> Format.RGBA16_FLOAT;
+        };
+    }
+
+    record Plane(NativeLightingPlan.Signal signal,Format format,long allocationBytes,long memoryHandle) {
+        /** Allocation is a size lower bound, not a row pitch; GPU resources may be padded/tiled. */
+        public boolean fits(int width,int height,NativeLightingPlan.Encoding encoding){
+            return width>0 && height>0 && signal!=null && format==formatFor(signal,encoding)
+                    && memoryHandle!=0 && allocationBytes/format.bytesPerTexel()>=(long)width*height;
+        }
+    }
+
+    /** generation identifies a slot allocation; sequence/clock identify contents, even within that allocation. */
     record Frame(long generation,long sequence,long sceneRevision,long adapterLuid,int width,int height,
             long fenceHandle,long readyValue,long completionValue,long attributeGeneration,FrameClock clock,List<Plane> planes,
             NativeLightingPlan.Encoding encoding,float maximumGi,NativeLightingPlan.DiffuseOutput diffuseOutput) {
-        public Frame {planes=List.copyOf(planes);java.util.Objects.requireNonNull(encoding);java.util.Objects.requireNonNull(diffuseOutput);
+        public Frame {planes=List.copyOf(planes);Objects.requireNonNull(encoding);Objects.requireNonNull(diffuseOutput);
             if(!Float.isFinite(maximumGi)||maximumGi<=0)throw new IllegalArgumentException("Invalid compact GI decode scale");}
+        /** Content prerequisites only; hosts must also match their projection, rebase and resource lifetimes. */
+        public boolean matchesContent(long expectedScene,long expectedAttributes,int expectedWidth,int expectedHeight){
+            return sceneRevision==expectedScene && attributeGeneration==expectedAttributes
+                    && width==expectedWidth && height==expectedHeight;
+        }
+
+        /** Equality of one publication, including the immutable plane and fence identities. */
+        public boolean samePublication(Frame other){return equals(other);}
         public Frame(long generation,long sequence,long sceneRevision,long adapterLuid,int width,int height,
                 long fenceHandle,long readyValue,long completionValue,long attributeGeneration,FrameClock clock,List<Plane> planes,
                 NativeLightingPlan.Encoding encoding,float maximumGi){

@@ -22,6 +22,8 @@ public final class RtxptNativeLightingCompactContractSelfTest {
         require(new RtxptLightingFrameLease(0,response).frame().encoding()==NativeLightingPlan.Encoding.COMPACT_RESPONSE_UNORM8,"Response encoding retains its exact packet identity");
         var invalid=v2.clone();invalid[20]=3;reject(()->new RtxptLightingFrameLease(0,invalid));
         reject(()->new RtxptLightingFrameLease(0,Arrays.copyOf(v2,21)));
+        checkPublicationIdentity(v2,compact);
+        checkDirectAlpha();
         checkDielectricPacket(v2);
         var lease=new RtxptLightingFrameLease(0,v2);
         Thread initialOwner=Thread.currentThread();
@@ -42,6 +44,44 @@ public final class RtxptNativeLightingCompactContractSelfTest {
         lease.markImported();reject(()->lease.transferTo(consumer));
         // The synthetic handle is intentionally never released through JNI.
         System.out.println("NATIVE_LIGHTING_COMPACT_CONTRACT PASS legacyHDR=true v1=true v2=true maxGi=2.5 dielectric=true");
+    }
+
+    private static void checkDirectAlpha(){
+        var cases=LightingEvidence.Direct.values();
+        int[] codes={0,64,128,255};
+        for(int i=0;i<cases.length;i++){
+            var value=cases[i];
+            float unorm=Float.float16ToFloat(Float.floatToFloat16(value.alpha()));
+            require(value.code()==codes[i]&&LightingEvidence.Direct.decode(unorm)==value,"Category through RGBA16F");
+            require(value.usable(false)==(i!=0),"Base gain is present for current-only and integrated coverage");
+            require(value.usable(true)==(i==1||i==3)&&value.reusable()==(i==1||i==3),"Current-only evidence must not replay");
+            require(value.detailEligible()==(i==3),"Only ordinary gain can be paired with independently proven detail");
+        }
+        for(float alpha:new float[]{Float.NaN,Float.NEGATIVE_INFINITY,Float.POSITIVE_INFINITY,-.01f,1.01f,.4f})
+            require(LightingEvidence.Direct.decode(alpha)==LightingEvidence.Direct.UNRESOLVED,"Unknown alpha must not grant valid gain");
+    }
+
+    private static void checkPublicationIdentity(long[] valid,LightingFrameLease.Frame frame){
+        require(frame.matchesContent(13,7,48,32),"Content provenance from wire packet");
+        require(!frame.matchesContent(14,7,48,32)&&!frame.matchesContent(13,8,48,32)
+                &&!frame.matchesContent(13,7,32,48),"Wrong scene, attribute generation and anisotropic extent reject independently");
+        require(frame.samePublication(new RtxptLightingFrameLease(0,valid.clone()).frame()),"Copies describe the same publication");
+        for(int field:new int[]{2,3,4,5,9,12,13,14,19}){
+            long[] changed=valid.clone();changed[field]++;
+            require(!frame.samePublication(new RtxptLightingFrameLease(0,changed).frame()),"Publication differs at word "+field);
+        }
+        long[] reusedSlot=valid.clone();reusedSlot[3]++;reusedSlot[10]+=2;reusedSlot[11]+=2;
+        require(!frame.samePublication(new RtxptLightingFrameLease(0,reusedSlot).frame()),"Same allocation and another fence value must not replay old contents");
+        for(int field:new int[]{2,6,7,9,10,11,17,18,19}){
+            long[] malformed=valid.clone();malformed[field]=0;
+            reject(()->new RtxptLightingFrameLease(0,malformed));
+        }
+        long[] undersized=valid.clone();undersized[18]--;
+        reject(()->new RtxptLightingFrameLease(0,undersized));
+        long[] wrongFormat=valid.clone();wrongFormat[17]=1;
+        reject(()->new RtxptLightingFrameLease(0,wrongFormat));
+        for(var format:LightingFrameLease.Format.values())
+            require(LightingFrameLease.Format.fromWireCode(format.wireCode())==format,"Format ABI round-trip");
     }
 
     private static void checkDielectricPacket(long[] compact){

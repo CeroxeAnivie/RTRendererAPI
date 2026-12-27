@@ -31,6 +31,7 @@ final class RtxptNative {
     static native void frameContext(long handle,long sequence,long revision);
     static native long[] acquireVisibleSurface(long handle,long sequence,long generation,int width,int height);
     static native boolean publishVisibleSurface(long handle,long identity,long ready,long sequence,long generation,int width,int height);
+    static native boolean publishRasterReceivers(long handle,long identity,long ready,long sequence,long generation,int width,int height,long[] instanceIds);
     static native void abandonVisibleSurface(long handle,long identity,long ready,boolean signaled);
     static native void quarantineVisibleSurface(long handle,long identity,long ready);
     static native void uploadVisibleSurface(long handle,long sequence,long generation,int width,int height,float[] data);

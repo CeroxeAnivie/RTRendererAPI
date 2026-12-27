@@ -14,10 +14,58 @@
 #include "RtrNativeLighting.hlsl"
 
 #ifdef RTR_VISIBLE_SURFACE_INPUT
-// Adapter ABI: actual RT grid, top-left, RGBA32_FLOAT. R holds the camera-ray
-// distance; optional GBA hold a world geometric normal (zero if unspecified).
-// Zero/invalid R means no hint. Depth alone never establishes surface identity.
+// Positive T: legacy plane hint. Negative T: raster primitive with this
+// frame's draw row. No identity can be inferred from a depth match alone.
 Texture2D<float4> t_VisibleSurface : register(t0,space5);
+StructuredBuffer<uint2> t_RasterOwners : register(t1,space5);
+
+bool RtrRasterReceiver(float4 witness,float3 direction,out RtrReceiver receiver)
+{
+    receiver=(RtrReceiver)0;
+    if(!all(isfinite(witness))||!(-witness.x>g.gi.z)||witness.y<1||witness.y>16383||
+       witness.z<0||witness.z>=65535||abs(witness.w)<1||abs(witness.w)>3||
+       any(trunc(witness.yzw)!=witness.yzw)||any(g.farJitter.yz!=0))return false;
+    uint draw=uint(witness.y),primitive=uint(witness.z);
+    if(draw>t_RasterOwners[0].x)return false;
+    uint2 owner=t_RasterOwners[draw];
+    if(primitive>=owner.y||owner.x==0xffffffffu)return false;
+    RtrInstance attr=t_InstanceAttributes[owner.x];
+    if(!RtrFullOpaqueCoverage(attr)||(uint(attr.rolesVisibility.x)&1u)==0||attr.rolesVisibility.y!=1)return false;
+    InstanceData inst=t_Instances[owner.x];
+    // Solid section draws have translation-only instances. A different
+    // transform must use DXR's world-to-object and face conventions instead.
+    if(any(inst.transform[0].xyz!=float3(1,0,0))||any(inst.transform[1].xyz!=float3(0,1,0))||
+       any(inst.transform[2].xyz!=float3(0,0,1)))return false;
+    float3 translation=float3(inst.transform[0].w,inst.transform[1].w,inst.transform[2].w);
+    GeometryData geom=t_Geometry[inst.firstGeometryIndex];
+    RtrGeometryAttributes mapping=t_GeometryBaselines[inst.firstGeometryIndex];
+    if(primitive>=mapping.triangles)return false;
+    // Recover the actual ray/triangle intersection, not an interpolated
+    // receiver between pixels. Use section-local differences for distant chunks.
+    ByteAddressBuffer ib=t_Buffers[NonUniformResourceIndex(geom.indexBufferIndex)];
+    ByteAddressBuffer vb=t_Buffers[NonUniformResourceIndex(geom.vertexBufferIndex)];
+    uint3 tri=ib.Load3(geom.indexOffset+primitive*12);
+    float3 a=RtrPosition(vb,geom,tri.x);
+    float3 e=RtrPosition(vb,geom,tri.y)-a,f=RtrPosition(vb,geom,tri.z)-a;
+    float3 p=cross(direction,f),s=(g.cameraNear.xyz-translation)-a,q=cross(s,e);
+    float det=dot(e,p);
+    if(!(abs(det)>1.e-6*length(e)*length(f))||((uint(attr.rolesVisibility.x)&8u)!=0&&det<=0))return false;
+    float2 bary=float2(dot(s,p),dot(direction,q))/det;
+    float t=dot(f,q)/det;
+    float tolerance=max(1.e-4,t*1.91e-6);
+    if(!all(isfinite(float3(bary,t)))||!(t>g.gi.z)||abs(t+witness.x)>tolerance||
+       min(bary.x,bary.y)<=1.e-5||bary.x+bary.y>=.99999)return false;
+    float3 n=RtrNormalize(cross(e,f));
+    if(dot(n,direction)>0)n=-n;
+    if(!(n[uint(abs(witness.w))-1]*sign(witness.w)>.99999))return false;
+    float ior;uint alphaSource;
+    MaterialConstants mat=RtrMaterial(geom,primitive,mapping,ior,alphaSource);
+    if(alphaSource!=0||mat.domain!=MaterialDomain_Opaque||mat.transmissionFactor!=0||mat.opacity!=1||
+       (mat.flags&(MaterialFlags_UseOpacityTexture|MaterialFlags_UseTransmissionTexture))!=0)return false;
+    float3x4 inversePose=float3x4(1,0,0,-translation.x,0,1,0,-translation.y,0,0,1,-translation.z);
+    receiver=RtrLoad(owner.x,0,primitive,bary,g.cameraNear.xyz,direction,t,inversePose);
+    return (receiver.coverageTraits&RtrPointEdgeReceiver)!=0 && all(isfinite(receiver.position));
+}
 #endif
 
 [numthreads(8,8,1)]
@@ -34,7 +82,20 @@ void main(uint2 pixel:SV_DispatchThreadID
     pixel+=uint2(offset&0xffffu,offset>>16);
     // The original signal mask selects shared shading inputs. This separate
     // value suppresses only stores to planes outside the dependency set.
-    const uint writeMask=asuint(g.skyOcclusion.z);
+    uint writeMask=asuint(g.skyOcclusion.z);
+    // Even a perfectly stationary world cannot promote current-only coverage
+    // to reusable evidence. A refresh visits only those lanes not already
+    // written by one of the disjoint local dispatches. No history blending.
+    if((writeMask&0x80000000u)!=0){
+        if(any(pixel>=g.grid.xy))return;
+        if(RtrDirectEvidenceCode(u_Direct[pixel].a)!=RtrEvidenceCurrentOnly)return;
+        [loop]for(uint i=0;i<((writeMask>>16)&15u);++i){
+            uint2 packed=u_Work.Load2(48+i*8);
+            uint2 lo=uint2(packed.x&65535u,packed.x>>16),hi=uint2(packed.y&65535u,packed.y>>16);
+            if(all((pixel>>3)>=lo)&&all((pixel>>3)<hi))return;
+        }
+        writeMask&=65535u;
+    }
 #else
     const uint writeMask=g.grid.z;
 #endif
@@ -73,7 +134,22 @@ void main(uint2 pixel:SV_DispatchThreadID
     RtrReceiver receiver;
     RTR_TIME_BEGIN(trace,rtrTimingLane)
 #ifdef RTR_VISIBLE_SURFACE_INPUT
-    bool valid=RtrTrace(g.cameraNear.xyz,direction,1e20,1,receiver,false,t_VisibleSurface.Load(int3(pixel,0)));
+    float4 witness=t_VisibleSurface.Load(int3(pixel,0));
+    bool valid=false;
+    [branch] if(witness.x<0)valid=RtrRasterReceiver(witness,direction,receiver);
+    // Diagnostic-only counts on the actual producer. Count before tracing:
+    // valid means no primary query; an ordinary hit after fallback does not.
+    [branch] if(t_RasterOwners[0].y!=0){
+        uint skipped=WaveActiveCountBits(valid),rejected=WaveActiveCountBits(!valid&&witness.x<0);
+        uint queried=WaveActiveCountBits(!valid);
+        if(WaveIsFirstLane()){
+            uint unused;
+            u_Work.InterlockedAdd(0,skipped,unused);
+            u_Work.InterlockedAdd(4,queried,unused);
+            u_Work.InterlockedAdd(8,rejected,unused);
+        }
+    }
+    [branch] if(!valid)valid=RtrTrace(g.cameraNear.xyz,direction,1e20,1,receiver,false,witness.x>0?witness:float4(0,0,0,0));
 #else
     bool valid=RtrTrace(g.cameraNear.xyz,direction,1e20,1,receiver);
 #endif

@@ -137,15 +137,38 @@ public final class RtxptRegionalDirectNativeSelfTest {
             if(fields==null)throw new AssertionError("Missing native route at frame "+frame);
             int groups=Integer.parseInt(fields.get("groups")),total=Integer.parseInt(fields.get("total"));
             int count=Integer.parseInt(fields.get("dispatches"));
-            boolean skipped=enabled&&(frame==2||frame==7||frame==29),partial=enabled&&(frame==3||frame==22||frame==23);
-            if((frame==7||frame==29)&&"retained-signals".equals(fields.get("route")))
-                throw new AssertionError("Offscreen light motion or independent indirect plane reused the whole packet: "+fields);
-            if(enabled&&frame==2&&"0".equals(fields.get("surface"))
-                    &&!"1".equals(System.getenv("RTR_RTXPT_DISABLE_SIGNAL_REUSE"))
-                    &&!"retained-signals".equals(fields.get("route")))
-                throw new AssertionError("Unchanged direct-only packet was not retained: "+fields);
-            if(skipped?(groups!=0||count!=0):partial?(groups<1||groups>=total||count<1||!fields.get("route").endsWith("-regions")):
-                    (groups!=total||count!=1))throw new AssertionError("Incorrect native work at frame "+frame+": "+fields);
+            if(total!=((W+7)/8)*((H+7)/8)||!"1".equals(fields.get("groups_known")))
+                throw new AssertionError("Missing dispatch accounting: "+fields);
+            // The first sequence requests reconstruction coverage (p[71]=2).
+            // A full-grid current-only pass is mandatory even with no dirty
+            // rectangles. Its shader excludes the already updated regions.
+            boolean refresh=enabled&&(frame==2||frame==3||frame==7);
+            boolean partial=enabled&&(frame==3||frame==22||frame==23);
+            String route=fields.get("route");
+            if(refresh||partial){
+                String prefix="1".equals(fields.get("surface"))?"surface":"ray";
+                String rectangles=fields.get("rects");
+                int area=0,regions=0;
+                if(!"-".equals(rectangles))for(String rect:rectangles.split(";")){
+                    int[] r=Arrays.stream(rect.split(",")).mapToInt(Integer::parseInt).toArray();
+                    if(r.length!=4||r[0]<0||r[1]<0||r[0]>=r[2]||r[1]>=r[3]||r[2]>(W+7)/8||r[3]>(H+7)/8)
+                        throw new AssertionError("Invalid work rectangle: "+fields);
+                    area+=(r[2]-r[0])*(r[3]-r[1]);regions++;
+                }
+                if(!(prefix+"-regions"+(refresh?"+current":"")).equals(route)
+                        ||(partial?(area<1||area>=total):area!=0)||groups!=area+(refresh?total:0)
+                        ||count!=regions+(refresh?1:0)||!(refresh?"1":"7").equals(fields.get("writes"))
+                        ||!fields.get("surface").equals(fields.get("bound")))
+                    throw new AssertionError("Incorrect regional work: "+fields);
+            }else if(enabled&&frame==29){
+                // geometry() resets coverage and GI. Both derivative keys can
+                // retain private planes, but a fresh lease is still mandatory.
+                boolean disabled="1".equals(System.getenv("RTR_RTXPT_DISABLE_SIGNAL_REUSE"));
+                if(groups!=0||count!=0||!"0".equals(fields.get("writes"))||!"unchanged".equals(fields.get("reason"))
+                        ||!(disabled?"retained-regional":"retained-signals").equals(route))
+                    throw new AssertionError("Incorrect independent signal retention: "+fields);
+            }else if(groups!=total||count!=1||!route.endsWith("-full"))
+                throw new AssertionError("Incorrect full dispatch at frame "+frame+": "+fields);
         }
         System.out.println("REGIONAL_TRACE_PASS regional="+enabled);
     }

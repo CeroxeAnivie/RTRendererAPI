@@ -2,6 +2,7 @@
 // and the existing physical transmission path do not use this hierarchy.
 // Unresolved describes the analytic centre, not the completed ray integral.
 // Keep it sticky across all lights for conservative traversal and cache guards.
+#include "RtrLightingEvidence.hlsli"
 static bool rtrComplexCoverage=false,rtrUnresolvedCoverage=false,rtrMovingCoverage=false;
 static bool rtrOpaqueReceiver=false;
 static bool rtrSolidMaskHit=false;
@@ -12,9 +13,9 @@ static float3 rtrReceiverDx=0,rtrReceiverDy=0;
 bool RtrCoverageEnabled(){return g.style.limits.w>=2;}
 float3 RtrCameraDirection(float2 pixel){
 #ifdef RTR_DISPLAY_RECEIVER
-    float2 ndc=pixel/float2(g.opticalViewport.xy)*float2(2,-2)+float2(-1,1)+g.farJitter.yz;
+    float2 ndc=RtrLightingGridToNdc(pixel,float2(g.opticalViewport.xy))+g.farJitter.yz;
 #else
-    float2 ndc=pixel/float2(g.grid.xy)*float2(2,-2)+float2(-1,1)+g.farJitter.yz;
+    float2 ndc=RtrLightingGridToNdc(pixel,float2(g.grid.xy))+g.farJitter.yz;
 #endif
     float4 a=mul(g.inverseClip,float4(ndc,g.cameraNear.w,1)),b=mul(g.inverseClip,float4(ndc,g.farJitter.x,1));
     return RtrNormalize(mul((float3x3)g.cameraToWorld,b.xyz/b.w-a.xyz/a.w));
@@ -146,9 +147,37 @@ void RtrPrepareCoverageAt(RtrReceiver receiver,float2 center,float2 pixelStep){
     if(!rtrCoverageFiltering)return;
     RTR_TIME_BEGIN(diff,rtrTimingLane)
     float3 delta=receiver.position-g.cameraNear.xyz;float plane=dot(delta,receiver.geometricNormal);
-    float3 dx=RtrCameraDirection(center+float2(pixelStep.x,0)),dy=RtrCameraDirection(center+float2(0,pixelStep.y));
-    float nx=dot(dx,receiver.geometricNormal),ny=dot(dy,receiver.geometricNormal);
-    rtrReceiverDx=abs(nx)>1e-6?dx*(plane/nx)-delta:0;rtrReceiverDy=abs(ny)>1e-6?dy*(plane/ny)-delta:0;
+    float3 normal=receiver.geometricNormal;
+#if !defined(RTR_DISPLAY_RECEIVER)
+    if(all(g.opticalViewport.xy>=g.grid.xy)&&any(g.opticalViewport.xy>g.grid.xy)){
+        // Coarse taps integrate a whole lattice cell. Its edges sit half a
+        // step on either side, not at the next centre. Keep the ordinary
+        // one-sided 1x footprint and do not extrapolate through a horizon.
+        float3 ax=RtrCameraDirection(center-float2(.5*pixelStep.x,0));
+        float3 bx=RtrCameraDirection(center+float2(.5*pixelStep.x,0));
+        float3 ay=RtrCameraDirection(center-float2(0,.5*pixelStep.y));
+        float3 by=RtrCameraDirection(center+float2(0,.5*pixelStep.y));
+        float na=dot(ax,normal),nb=dot(bx,normal);
+        if(na*plane>0&&nb*plane>0&&min(abs(na),abs(nb))>1e-6)
+            rtrReceiverDx=(bx*na-ax*nb)*(plane/(na*nb));
+        else{
+            float3 edge=RtrCameraDirection(center+float2(pixelStep.x,0));float d=dot(edge,normal);
+            if(abs(d)>1e-6)rtrReceiverDx=edge*(plane/d)-delta;
+        }
+        na=dot(ay,normal);nb=dot(by,normal);
+        if(na*plane>0&&nb*plane>0&&min(abs(na),abs(nb))>1e-6)
+            rtrReceiverDy=(by*na-ay*nb)*(plane/(na*nb));
+        else{
+            float3 edge=RtrCameraDirection(center+float2(0,pixelStep.y));float d=dot(edge,normal);
+            if(abs(d)>1e-6)rtrReceiverDy=edge*(plane/d)-delta;
+        }
+    }else
+#endif
+    {
+        float3 dx=RtrCameraDirection(center+float2(pixelStep.x,0)),dy=RtrCameraDirection(center+float2(0,pixelStep.y));
+        float nx=dot(dx,normal),ny=dot(dy,normal);
+        rtrReceiverDx=abs(nx)>1e-6?dx*(plane/nx)-delta:0;rtrReceiverDy=abs(ny)>1e-6?dy*(plane/ny)-delta:0;
+    }
     RTR_TIME_END(diff,RTR_DETAIL(CoverageDiff))
     // Even an opaque receiver needs its footprint for subsequent shadow casters.
     rtrMovingCoverage=(receiver.coverageTraits&RtrCoverageMoving)!=0;
@@ -169,6 +198,8 @@ float RtrDirectAlpha(bool valid,float opacity){
     // The caster needed correlated rays, but their lighting is now measured.
     // Keep it for a solid point this frame regardless of caster visit order.
     // A passing mask texel never certifies its neighbours or reusable coverage.
-    if(rtrUnresolvedCoverage)return (rtrOpaqueReceiver||rtrSolidMaskHit)?128.0/255:0;
-    return rtrComplexCoverage?64.0/255:(rtrMovingCoverage?128.0/255:1);
+    if(rtrUnresolvedCoverage)return RtrDirectEvidenceAlpha(
+        rtrOpaqueReceiver||rtrSolidMaskHit?RtrEvidenceCurrentOnly:RtrEvidenceUnresolved);
+    return RtrDirectEvidenceAlpha(rtrComplexCoverage?RtrEvidenceIntegrated:
+        (rtrMovingCoverage?RtrEvidenceCurrentOnly:RtrEvidenceOrdinary));
 }

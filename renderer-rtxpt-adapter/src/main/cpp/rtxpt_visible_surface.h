@@ -13,7 +13,9 @@
 
 // Adapter-only direct-pass input: top-left, actual RT grid, t0/space5 RGBA32F.
 // R is positive distance along the unit primary ray; 0 rejects the hint.
-// GBA is an optional unshaded, raster-geometric plane normal. No hit identities.
+// GBA is an optional raster plane normal. Shared owners may instead encode
+// (-T, draw ordinal + 1, primitive, signed axis); t1 maps ordinals to current
+// dense slots *after* scene publication. CPU hint streams have no owner rows.
 class RtrVisibleSurface {
     struct Slot {
         nvrhi::TextureHandle texture;
@@ -33,6 +35,10 @@ class RtrVisibleSurface {
     uint64_t viewportGeneration=0;
     inline static std::atomic<uint64_t> nextIdentity{1};
     nvrhi::BindingLayoutHandle surfaceLayout;
+    nvrhi::BufferHandle ownerBuffer;
+    std::vector<uint64_t> ownerIds;
+    uint64_t ownerRevision=0;
+    std::vector<std::array<uint32_t,2>> resolved;
     nvrhi::TextureHandle cpuTexture;
     nvrhi::BindingSetHandle cpuBindings;
     std::vector<float> cpuPixels;
@@ -72,14 +78,21 @@ class RtrVisibleSurface {
         return desc;
     }
     nvrhi::BindingSetHandle MakeBinding(nvrhi::IDevice* device,nvrhi::ITexture* texture){
-        nvrhi::BindingSetDesc s;s.bindings={nvrhi::BindingSetItem::Texture_SRV(0,texture)};
+        if(!ownerBuffer){
+            nvrhi::BufferDesc b;b.byteSize=16384u*8;b.structStride=8;
+            b.initialState=nvrhi::ResourceStates::ShaderResource;b.keepInitialState=true;
+            b.debugName="Raster draw to native triangle owner";
+            ownerBuffer=device->createBuffer(b);if(!ownerBuffer)return {};
+        }
+        nvrhi::BindingSetDesc s;s.bindings={nvrhi::BindingSetItem::Texture_SRV(0,texture),
+                nvrhi::BindingSetItem::StructuredBuffer_SRV(1,ownerBuffer)};
         return device->createBindingSet(s,layout(device));
     }
 public:
     nvrhi::IBindingLayout* layout(nvrhi::IDevice* device){
         if(!surfaceLayout){
             nvrhi::BindingLayoutDesc d;d.visibility=nvrhi::ShaderType::Compute;d.registerSpace=5;
-            d.bindings={nvrhi::BindingLayoutItem::Texture_SRV(0)};
+            d.bindings={nvrhi::BindingLayoutItem::Texture_SRV(0),nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1)};
             surfaceLayout=device->createBindingLayout(d);
             if(!surfaceLayout)throw std::runtime_error("Cannot allocate visible-surface binding layout");
         }
@@ -132,7 +145,8 @@ public:
         return {s.identity,s.adapter,reinterpret_cast<uintptr_t>(s.texture->getNativeObject(nvrhi::ObjectTypes::SharedHandle).pointer),
             s.bytes,reinterpret_cast<uintptr_t>(s.handle),s.value-1,width,height,generation};
     }
-    bool Publish(uint64_t identity,uint64_t ready,uint64_t sequence,uint64_t generation,uint32_t width,uint32_t height){
+    bool Publish(uint64_t identity,uint64_t ready,uint64_t sequence,uint64_t generation,uint32_t width,uint32_t height,
+            std::vector<uint64_t> owners={}){
         const auto trace=[&](bool ok,const char* why){return Trace(tracePublication,"publish",ok,why,sequence,generation,identity,ready,width,height);};
         if(active)return trace(false,"active-slot-exists");
         if(generation!=viewportGeneration)return trace(false,"stale-generation");
@@ -142,6 +156,8 @@ public:
             if(s.sequence!=sequence)return trace(false,"frame-mismatch");
             if(s.viewport!=generation)return trace(false,"generation-mismatch");
             if(!Extent(s.texture,width,height))return trace(false,"extent-mismatch");
+            if(owners.size()>16383)return trace(false,"owner-count");
+            if(ownerIds!=owners){ownerIds=std::move(owners);++ownerRevision;}
             s.published=true;active=&s;return trace(true,"attached");
         }
         return trace(false,"unknown-slot");
@@ -175,6 +191,22 @@ public:
             (!cpuPixels.empty()&&cpuFrame==sequence&&w==cpuWidth&&h==cpuHeight);
     }
     uint64_t generation() const {return active?active->viewport:cpuPixels.empty()?0:cpuGeneration;}
+    bool HasOwners()const{return active&&!ownerIds.empty();}
+    uint64_t OwnerRevision()const{return HasOwners()?ownerRevision:0;}
+    // Never treat an ordinal as a native row. A dense swap, mesh replacement or
+    // missing draw can turn any row into a miss without affecting other rows.
+    template<class Resolve> void BindOwners(nvrhi::ICommandList* command,bool trace,Resolve resolve){
+        const auto count=HasOwners()?ownerIds.size():0u;
+        resolved.resize(count+1);
+        resolved[0]={uint32_t(count),uint32_t(trace)};
+        for(size_t i=0;i<count;++i){
+            auto& row=resolved[i+1];row={UINT32_MAX,0};
+            if(ownerIds[i])resolve(ownerIds[i],row);
+        }
+        command->writeBuffer(ownerBuffer,resolved.data(),resolved.size()*sizeof(resolved[0]));
+        command->setBufferState(ownerBuffer,nvrhi::ResourceStates::ShaderResource);
+        command->commitBarriers();
+    }
     const char* InputStatus(uint64_t sequence,uint32_t w,uint32_t h) const {
         if(active)return active->sequence!=sequence?"shared-frame-mismatch":active->viewport!=viewportGeneration?"shared-stale-generation":
             !Extent(active->texture,w,h)?"shared-extent-mismatch":"shared-ready";
@@ -209,6 +241,7 @@ public:
             const auto* error=RetireFailure(*active,readQueue);
             Trace(traceRetirement,submitted?"finish":"revoke",!error,error?error:readQueue?"read-ordered":"unused-ordered",
                 sequence,active->viewport,active->identity,active->value-1);
+            // Only immutable API identities survive, never their dense GPU slots.
             active=nullptr;readQueue=nullptr;
         }
         if(cpuFrame==sequence){

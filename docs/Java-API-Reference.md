@@ -13,6 +13,7 @@
 | NativeLightingControl | [独立光照计划、属性与输出租约](../renderer-api/src/main/java/top/ceroxe/rt/renderer/api/NativeLightingControl.java) |
 | SparseLightingControl | [已实现的稀疏源发布状态](../renderer-api/src/main/java/top/ceroxe/rt/renderer/api/SparseLightingControl.java) |
 | LightingFrameLease | [共享平面、帧身份及消费完成契约](../renderer-api/src/main/java/top/ceroxe/rt/renderer/api/LightingFrameLease.java) |
+| Native lighting evidence | [坐标、独立信号、跨帧身份和预算诊断](lighting-evidence.md) |
 | RtxptRenderers | [RTXPT 的显式执行入口](../renderer-rtxpt-adapter/src/main/java/top/ceroxe/rt/renderer/rtxpt/RtxptRenderers.java) |
 | RtxptRuntime | [校验／提取后的 bin 与 JVM 宿主路径](../renderer-rtxpt-adapter/src/main/java/top/ceroxe/rt/renderer/rtxpt/RtxptRuntime.java) |
 | RtxptAccess | [实际原生帧、场景、窗口与 capture 访问](../renderer-rtxpt-adapter/src/main/java/top/ceroxe/rt/renderer/rtxpt/RtxptAccess.java) |

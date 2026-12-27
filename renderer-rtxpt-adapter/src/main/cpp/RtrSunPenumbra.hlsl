@@ -2,6 +2,7 @@
 #define RTR_SECONDARY_GRASS_GAIN 1
 #define RTR_WORK_STATISTICS 0
 #include "RtrNativeLighting.hlsl"
+#include "RtrLightingBudgetPolicy.h"
 
 Texture2D<float4> t_SunEvidence : register(t14);
 RWTexture2D<float4> u_SunPenumbra : register(u14);
@@ -15,7 +16,7 @@ groupshared float selectedRadius;
 
 float3 ReceiverDirection(float2 pixel)
 {
-    float2 ndc=(pixel+.5)/float2(g.grid.xy)*float2(2,-2)+float2(-1,1)+g.farJitter.yz;
+    float2 ndc=RtrLightingGridToNdc(pixel+.5,float2(g.grid.xy))+g.farJitter.yz;
     float4 nearView=mul(g.inverseClip,float4(ndc,g.cameraNear.w,1));
     float4 farView=mul(g.inverseClip,float4(ndc,g.farJitter.x,1));
     return RtrNormalize(mul((float3x3)g.cameraToWorld,farView.xyz/farView.w-nearView.xyz/nearView.w));
@@ -99,6 +100,21 @@ bool FitEdge(int2 cell,int2 tileOrigin,uint candidates,out float2 axis,out float
 #include "RtrSecondaryGrass.hlsli"
 #include "RtrSunSegment.hlsli"
 
+bool OptionalSunLink(uint2 pixel,uint axis){
+    const uint cells=g.grid.x*g.grid.y, display=g.opticalViewport.x*g.opticalViewport.y;
+    if(display<=cells)return false;
+    const uint units=uint(uint64_t(cells)*(display-cells)/(uint64_t(RTR_OPTIONAL_LIGHTING_DIVISOR)*display));
+    const uint links=2*cells;
+    const uint quota=units/(RTR_OPTIONAL_SUN_SHARE_DIVISOR*RTR_OPTIONAL_SUN_EXTRA_PER_LINK);
+    if(quota==0)return false;
+    // Exactly quota links, even if every cell sees a crossing from both
+    // directions. Rotate each row by a different phase to avoid stripes;
+    // this permutation never depends on dispatch order or a frame counter.
+    uint phase=(pixel.y*157u+axis*67u)%g.grid.x;
+    uint ordinal=pixel.y*g.grid.x+(pixel.x+phase)%g.grid.x+axis*cells;
+    return (uint64_t(ordinal+1)*quota)/links!=(uint64_t(ordinal)*quota)/links;
+}
+
 // Own only the +X and +Y links. Adjacent cells read the same crossing even
 // across work groups. Negative profiles encode a single bracket, positive
 // profiles retain the nine actual visibility bits for long, multi-run links.
@@ -106,7 +122,9 @@ float4 SegmentEvidence(uint2 pixel,int2 cell,float4 center)
 {
     if(center.x==0)return center;
     float side=sign(center.x);
-    float3 light=RtrSunIsPrimary()?g.sun.xyz:g.moon.xyz;
+    bool sun=RtrSunIsPrimary();
+    float3 light=sun?g.sun.xyz:g.moon.xyz;
+    float contribution=saturate(sun?g.sun.w*g.style.correction.z:g.moon.w*g.style.correction.w);
     float3 position=ReceiverRelative(pixel,abs(center.x));
     float2 profiles=0;
     float radius=0;
@@ -131,20 +149,30 @@ float4 SegmentEvidence(uint2 pixel,int2 cell,float4 center)
         const uint divisions=multiple?8u:128u;
         uint lo=0,hi=divisions;
         float blocker=0;
-        [loop]for(uint i=1;i<=7;i++){
+        // A bracket only needs to be finer than the display pixel and the
+        // measured penumbra. Keep the seven interior witnesses of a multi-run
+        // link: they establish coverage, not merely the sharpness of an edge.
+        float displayAcross=float(g.opticalViewport[axis])/float(g.grid[axis]);
+        float pixelTolerance=lerp(2.,1.,sqrt(contribution))/max(1.,8.*displayAcross);
+        uint probes=multiple||OptionalSunLink(pixel,axis)?7u:4u;
+        [loop]for(uint i=1;i<=probes;i++){
             uint k=multiple?i:(lo+hi)/2;
             float t=k*z0/((divisions-k)*z1+k*z0);
             float3 p=g.cameraNear.xyz+position+delta*t;
             float hit=NearestOpaqueBlocker(p,center.yzw,light);
             if(hit>0)blocker=hit;
             if(multiple){if(hit==0)mask|=1u<<k;}
-            else if((hit==0)==(side>0))lo=k;else hi=k;
+            else{
+                if((hit==0)==(side>0))lo=k;else hi=k;
+                float penumbraTolerance=.0625*blocker*g.fogControl.y/max(span,1e-6);
+                if(i>=3&&float(hi-lo)/128.<=max(pixelTolerance,penumbraTolerance))break;
+            }
         }
         if(multiple){
             if(side>0)mask|=1u;
             if(mask==0||mask==511)continue;
             profiles[axis]=float(mask);
-        }else profiles[axis]=-float(hi);
+        }else profiles[axis]=-float((lo+hi+1)/2);
         if(blocker>0)radius=max(radius,blocker*g.fogControl.y/max(span,1e-6));
     }
     if(all(profiles==0))return float4(side,0,0,0);

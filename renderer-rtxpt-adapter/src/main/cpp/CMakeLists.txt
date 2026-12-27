@@ -52,6 +52,12 @@ set_target_properties(RtrDirectVisibilitySelfTest PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/adapter-tests"
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/adapter-tests")
 add_custom_target(RtrDirectVisibilitySelfTest_check COMMAND "$<TARGET_FILE:RtrDirectVisibilitySelfTest>" DEPENDS RtrDirectVisibilitySelfTest VERBATIM)
+add_executable(RtrLightingBudgetSelfTest EXCLUDE_FROM_ALL "${rtr_cpu_test_dir}/RtrLightingBudgetSelfTest.cpp")
+target_compile_features(RtrLightingBudgetSelfTest PRIVATE cxx_std_20)
+set_target_properties(RtrLightingBudgetSelfTest PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/adapter-tests"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/adapter-tests")
+add_custom_target(RtrLightingBudgetSelfTest_check COMMAND "$<TARGET_FILE:RtrLightingBudgetSelfTest>" DEPENDS RtrLightingBudgetSelfTest VERBATIM)
 add_executable(RtrAuthoredNodeGroupsSelfTest EXCLUDE_FROM_ALL
     "${CMAKE_CURRENT_LIST_DIR}/rtxpt_dense_graph_refresh.cpp"
     "${rtr_cpu_test_dir}/RtrAuthoredNodeGroupsSelfTest.cpp")

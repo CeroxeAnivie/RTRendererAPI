@@ -11,6 +11,12 @@ public interface RtxptVisibleSurfaceAccess {
             int viewportWidth, int viewportHeight, int gridWidth, int gridHeight);
     /** Attach to the exact frame after queuing the shared fence signal. */
     void publishVisibleSurfaceShadowTarget(VisibleSurfaceShadowTarget target);
+    /** Direct receiver ABI: (-distance, one-based draw row, primitive, signed axis).
+     * Rows map to the same frame's authoritative opaque instance IDs, zero for unknown.
+     * Implementations without this capability may only consume positive-distance hints. */
+    default void publishRasterReceivers(VisibleSurfaceShadowTarget target,long[] instanceIds){
+        throw new UnsupportedOperationException("Raster primitive ownership is unavailable");
+    }
     /** Return an unused slot. False is only legal if no GL acquire/write was queued. */
     void abandonVisibleSurfaceShadowTarget(VisibleSurfaceShadowTarget target, boolean signaled);
     /** Retire without reusing or waiting on a slot with uncertain GL ownership. */
