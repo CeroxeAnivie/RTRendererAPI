@@ -31,7 +31,10 @@ inline DirectPlan PlanDirect(uint32_t width,uint32_t height,uint32_t viewportWid
     const uint32_t units=uint32_t((uint64_t(cells)*(display-cells))/(uint64_t(RTR_OPTIONAL_LIGHTING_DIVISOR)*display));
     const uint32_t sunUnits=units/RTR_OPTIONAL_SUN_SHARE_DIVISOR;
     const uint32_t sunSlots=(sunUnits/RTR_OPTIONAL_SUN_EXTRA_PER_LINK)*RTR_OPTIONAL_SUN_EXTRA_PER_LINK;
-    const uint32_t capacity=std::min({atlas/stride,std::max(1u,display/(20*stride)),MaxJobs});
-    return {capacity,std::min(capacity,(units-sunUnits)/(DirectSiteCost*stride)),stride,sunSlots};
+    // A display job re-traces and shades an entire footprint. Neither a
+    // silhouette nor an interior profile is a second, uncharged job pool.
+    // Keep one realizable coverage job on tiny grids, never a partial job.
+    const uint32_t jobs=std::min({atlas/stride,MaxJobs,(units-sunUnits)/(DirectSiteCost*stride)});
+    return {std::max(1u,jobs),jobs,stride,sunSlots};
 }
 }

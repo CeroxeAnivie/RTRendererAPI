@@ -32,9 +32,23 @@ int main(){
         const uint64_t display=uint64_t(w)*h;
         const uint64_t units=uint64_t(cells)*(display-cells)/(RTR_OPTIONAL_LIGHTING_DIVISOR*display);
         const uint64_t direct=uint64_t(plan.optionalJobs)*plan.sitesPerJob*DirectSiteCost;
+        Require(plan.capacity==plan.optionalJobs,"High-priority repairs cannot bypass the direct site budget");
         Require(direct+plan.sunExtraProbes<=units,"Direct and sun extras must not double-spend optional work");
         Require(plan.sunExtraProbes<=units/RTR_OPTIONAL_SUN_SHARE_DIVISOR
                 &&plan.sunExtraProbes%RTR_OPTIONAL_SUN_EXTRA_PER_LINK==0,"Reserve only complete optional narrowing links");
+    }
+
+    // Odd / anisotropic output sizes: even if every cell reports a gap,
+    // charge the full padded rectangle before issuing any jobs.
+    for(uint32_t w=17;w<=2560;w+=37)for(uint32_t h=11;h<=1494;h+=29){
+        const uint32_t x=(w+2)/3,y=(h+1)/2;
+        const auto plan=PlanDirect(x,y,w,h);
+        const uint64_t cells=x*y,display=w*h;
+        const uint64_t units=cells*(display-cells)/(RTR_OPTIONAL_LIGHTING_DIVISOR*display);
+        const uint64_t cost=uint64_t(plan.capacity)*plan.sitesPerJob*DirectSiteCost;
+        Require(plan.sitesPerJob==6&&plan.capacity>=1,"Expected a complete non-square job");
+        Require(cost+plan.sunExtraProbes<=units||(plan.capacity==1&&plan.optionalJobs==0),
+                "Only the one-job tiny grid exception may exceed the quota");
     }
 
     const auto maximum=PlanDirect(4096,4096,16384,16384);

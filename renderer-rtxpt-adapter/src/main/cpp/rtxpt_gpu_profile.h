@@ -42,6 +42,7 @@ struct State {
     uint32_t namesUsed=0,next=0;
     uint64_t session=0,nextSerial=1,lastExportDropped=0,lastExportIncomplete=0;
     bool prepared=false;
+    bool stageDetail=false;
     bool readyPrepared=false;
     std::atomic<bool> enabled{false};
     Counters counters;
@@ -115,6 +116,8 @@ inline void Init(nvrhi::IDevice* device,bool explicitEnable=false){
     const bool requested=control?std::strcmp(control,"1")==0:explicitEnable||(path&&*path);
     auto next=std::make_unique<State>();next->device=device;next->session=nextSession++;
     next->counters.initialized=true;next->counters.requested=requested;
+    const char* detail=std::getenv("RTR_RTXPT_GPU_STAGE_TIMING");
+    next->stageDetail=detail&&std::strcmp(detail,"1")==0;
     next->counters.stride=EnvNumber("RTR_RTXPT_GPU_PROFILE_STRIDE",explicitEnable?1:16);
     next->counters.warmup=EnvNumber("RTR_RTXPT_GPU_PROFILE_WARMUP",0,true);
     // File creation is an explicit cold lifecycle operation, never Begin/End or
@@ -214,6 +217,20 @@ inline void End(nvrhi::ICommandList* list,Token token){
     if(event.serial!=token.serial||event.phase!=Phase::Recording||event.ended||event.command!=list){++s.counters.invalidEnds;return;}
     list->endTimerQuery(event.query);event.ended=true;event.command=nullptr;
 }
+// Detail shares the parent's stride, bounded ring and asynchronous collector.
+// The CSV parent is a serial, never the recyclable timer-slot index.
+class Stage final {
+    nvrhi::ICommandList* list;
+    Token token;
+public:
+    Stage(nvrhi::ICommandList* command,const Token& parent,const char* name,uint64_t resource=0,uint64_t generation=0):list(command){
+        if(parent.queue>=0&&state&&state->stageDetail)
+            token=Begin(list,name,static_cast<int>(parent.serial),resource,generation);
+    }
+    Stage(const Stage&)=delete;
+    Stage& operator=(const Stage&)=delete;
+    ~Stage(){if(token.queue>=0)End(list,token);}
+};
 // Call after all timed command lists for this owner frame have been submitted,
 // including shared-output copies. It neither submits work nor waits for a query.
 inline void FrameBoundary(){

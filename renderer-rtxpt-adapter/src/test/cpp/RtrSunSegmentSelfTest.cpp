@@ -14,5 +14,10 @@ int main(){
         if(RtrInteriorShadow(-1.5f,float(mask))||RtrInteriorShadow(1.f,float(mask)))return 4;
     }
     if(RtrInteriorShadow(1.5f,-271.f)||RtrInteriorShadow(1.5f,271.5f)||RtrInteriorShadow(1.5f,769.f))return 5;
-    std::puts("SUN_SEGMENT PASS: 512 masks, isolated links, crossing, adjacent and invalid packets");
+    const float states[]={-2048,-2,-1.5f,-1,0,1,1.5f,2,8192};
+    for(int i=0;i<9;++i)for(int j=0;j<9;++j){
+        bool opposite=((i==2||i==3)&&(j==5||j==6))||((j==2||j==3)&&(i==5||i==6));
+        if(RtrShadowTransition(states[i],states[j])!=opposite)return 6;
+    }
+    std::puts("SUN_SEGMENT PASS: 512 masks, 81 endpoint pairs, isolated links, crossing, adjacent and invalid packets");
 }

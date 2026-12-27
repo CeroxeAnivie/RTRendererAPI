@@ -2299,8 +2299,9 @@ public:
         };
         // Variant and binding are part of candidate admission. Resolve them before restoring
         // any retained UAV, so a failure executes only the dense core once.
-        auto bindDirectSurface=[&]{
+        auto bindDirectSurface=[&](const RtrGpuProfile::Token& parent){
             if(selectedSurface){
+                RtrGpuProfile::Stage timing(command,parent,"DirectSurfaceBinding");
                 if(auto* surface=visibleSurface.binding(device,command)){
                     const auto& live=scene->GetSceneGraph()->GetMeshInstances();
                     const bool traceOwners=directBudgetTrace.Enabled();
@@ -2327,18 +2328,23 @@ public:
                 }
             }
         };
-        auto dispatchDirect=[&]{
+        auto dispatchDirect=[&](const RtrGpuProfile::Token& parent){
             const bool plannedDense=update.full;
             nvrhi::IComputePipeline* localPipeline=nullptr;
             if(!update.full&&(update.count||refreshCoverage)){
                 localPipeline=RegionalPipeline(device,factory,bindless,sources,lightCount,selectedSurface!=nullptr);
                 if(!localPipeline)update=rtr::direct::Plan::Full("regional-pipeline-unavailable");
             }
-            if(update.full||update.count||refreshCoverage)bindDirectSurface();
+            if(update.full||update.count||refreshCoverage)bindDirectSurface(parent);
             if(update.full){keepEdges=false;keepOptics=false;}
-            if(!update.full&&flux&&!keepOptics)command->copyTexture(indirect,nvrhi::TextureSlice(),indirectBase,nvrhi::TextureSlice());
+            if(!update.full&&flux&&!keepOptics){
+                RtrGpuProfile::Stage timing(command,parent,"DirectRestoreIndirectBase");
+                command->copyTexture(indirect,nvrhi::TextureSlice(),indirectBase,nvrhi::TextureSlice());
+            }
             if(!update.full&&!update.count&&!refreshCoverage)return;
             if(update.full){
+                RtrGpuProfile::Stage timing(command,parent,surfaceBound?"DirectSurfaceFull":
+                    state.pipeline==directionalLightingPipeline?"DirectDirectionalFull":reconstruction.requested?"DirectReconstructionFull":"DirectRayFull");
                 if(!plannedDense&&reliefDepth)command->clearTextureFloat(reliefDepth,nvrhi::AllSubresources,nvrhi::Color(-1.f));
                 command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
                 recordDense(surfaceBound?"surface-full":state.pipeline==directionalLightingPipeline?"directional-full":
@@ -2349,6 +2355,7 @@ public:
             state.pipeline=localPipeline;
             for(unsigned i=0;i<update.count;++i){
                 const auto rect=update.regions[i];
+                RtrGpuProfile::Stage timing(command,parent,surfaceBound?"DirectSurfaceRegion":"DirectRayRegion",i);
                 std::memcpy(&local.words[90],&rect.writes,4);
                 const uint32_t offset=(rect.x*8)|((rect.y*8)<<16);
                 std::memcpy(&local.words[91],&offset,4);
@@ -2364,6 +2371,7 @@ public:
             directRoute=surfaceBound?"surface-regions":"ray-regions";
             dispatches=update.count;directWrites=update.writes&DirectDispatchMask;directRects=&update;
             if(refreshCoverage){
+                RtrGpuProfile::Stage timing(command,parent,surfaceBound?"DirectSurfaceCurrentOnly":"DirectRayCurrentOnly");
                 std::array<uint32_t,16> skip{};
                 for(unsigned i=0;i<update.count;i++){
                     const auto& r=update.regions[i];
@@ -2397,16 +2405,20 @@ public:
             dispatchName=cb.historyAvailable?"SparseDirectHistoryReadable":"SparseDirectHistoryCold";
         }
         const auto dispatchScope=RtrGpuProfile::Begin(command,dispatchName,-1,0,selectedSparseDirect?visibilityHistory.generation:0);
-        if(reliefDepth&&update.full)
+        if(reliefDepth&&update.full){
+            RtrGpuProfile::Stage timing(command,dispatchScope,"DirectClearRelief");
             command->clearTextureFloat(reliefDepth,nvrhi::AllSubresources,nvrhi::Color(-1.f));
+        }
         if(selectedSparseDirect){
+            RtrGpuProfile::Stage timing(command,dispatchScope,"DirectSparseHistory");
             command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
             recordDense("sparse-history",mask&DirectDispatchMask);
         }else if(UseReceiverSignalsPipeline()){
+            RtrGpuProfile::Stage timing(command,dispatchScope,"DirectReceiverSignals");
             state.pipeline=receiverSignalsPipeline;command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
             recordDense("receiver-signals",mask&14u);
         }else if(UseDirectionalLightingPipeline(sources,lightCount)){
-            state.pipeline=directionalLightingPipeline;dispatchDirect();
+            state.pipeline=directionalLightingPipeline;dispatchDirect(dispatchScope);
         }else{if(reconstruction.requested)state.pipeline=lightCount<=1
                 ?(sources.SingleGroup()?reconstruction.sparseOnlySingleGroupPipeline:sources.PairGroups()?reconstruction.sparseOnlyPairGroupPipeline:sources.SmallGroups()?reconstruction.sparseOnlySmallGroupPipeline:reconstruction.sparseOnlyPipeline)
                 :(sources.SingleGroup()?reconstruction.singleGroupPipeline:sources.PairGroups()?reconstruction.pairGroupPipeline:sources.SmallGroups()?reconstruction.smallGroupPipeline:reconstruction.pipeline);
@@ -2447,16 +2459,17 @@ public:
                 }
             }
             if(queued){
-                RecordLightingQueue(device,command,scene->GetDescriptorTable(),bindings,timedFrame,int(dispatchScope.slot));
+                RecordLightingQueue(device,command,scene->GetDescriptorTable(),bindings,timedFrame,int(dispatchScope.serial));
                 directRoute="lighting-queue";dispatches=2+LightingBins;indirectDispatches=LightingBins;
                 groups=uint64_t((width+21)/22)*((height+21)/22)+1;directWrites=mask&DirectDispatchMask;
             }else if(useApertureField){
+                RtrGpuProfile::Stage timing(command,dispatchScope,"DirectApertureField");
                 apertureField.Record(command,state,width,height,constants.words.data(),{0,apertureMaterialRevision,sources.work[1],0,publication,
                     (uint64_t(words[58])<<32)|words[71],uint64_t(words[75]&~16u),inputGeneration});
                 directRoute="aperture-field";dispatches=2;
                 groups=totalGroups+uint64_t(RtrApertureField::Cells(width))*RtrApertureField::Cells(height);directWrites=mask&DirectDispatchMask;
             }
-            else dispatchDirect();}
+            else dispatchDirect(dispatchScope);}
          RtrGpuProfile::End(command,dispatchScope);
         TraceDirect(directRoute,update.reason,directWrites,dispatches,groups,indirectDispatches,surfaceBound,directRects);
          cpuPhase.reset();
@@ -2472,7 +2485,7 @@ public:
             RtrDiagnostics::Scope cpu(RtrDiagnostics::LightingPenumbraRecord,1,0,2);
             const auto scope=RtrGpuProfile::Begin(command,"DirectionalEdgePenumbra",-1);
             if(grassOwners&&grassShade&&sources.SingleGroup()&&sources.ChannelExecutor()&&!useApertureField&&(!timedFrame||timedGrassShade)){
-                const auto classifyTime=RtrGpuProfile::Begin(command,"DirectionalEdgeQueueClassify",int(scope.slot));
+                const auto classifyTime=RtrGpuProfile::Begin(command,"DirectionalEdgeQueueClassify",int(scope.serial));
                 command->clearBufferUInt(grassCount,0);
                 auto classify=penumbraBindings;
                 classify.bindings.push_back(nvrhi::BindingSetItem::StructuredBuffer_UAV(21,grassOwners));
@@ -2481,12 +2494,12 @@ public:
                 stage.bindings={grassClassifyBindings.Get(device,classify,grassClassifyLayout),scene->GetDescriptorTable()};
                 command->setComputeState(stage);command->dispatch((width+7)/8,(height+7)/8);
                 RtrGpuProfile::End(command,classifyTime);
-                const auto argsTime=RtrGpuProfile::Begin(command,"DirectionalEdgeQueueArgs",int(scope.slot));
+                const auto argsTime=RtrGpuProfile::Begin(command,"DirectionalEdgeQueueArgs",int(scope.serial));
                 nvrhi::BindingSetDesc args;args.bindings={nvrhi::BindingSetItem::RawBuffer_SRV(22,grassCount),nvrhi::BindingSetItem::RawBuffer_UAV(23,grassDispatch)};
                 stage.pipeline=grassArgsPipeline;stage.bindings={grassArgsBindings.Get(device,args,grassArgsLayout)};
                 command->setComputeState(stage);command->dispatch(1,1,1);
                 RtrGpuProfile::End(command,argsTime);
-                const auto shadeTime=RtrGpuProfile::Begin(command,"DirectionalEdgeQueueShade",int(scope.slot));
+                const auto shadeTime=RtrGpuProfile::Begin(command,"DirectionalEdgeQueueShade",int(scope.serial));
                 auto shade=penumbraBindings;
                 shade.bindings.push_back(nvrhi::BindingSetItem::StructuredBuffer_SRV(21,grassOwners));
                 shade.bindings.push_back(nvrhi::BindingSetItem::RawBuffer_SRV(22,grassCount));
@@ -2520,15 +2533,24 @@ public:
             const uint32_t headers=(width*height+3)/4;
             const uint32_t x=std::min((headers+63)/64,1024u),y=(headers+65535)/65536;
             nvrhi::ComputeState stage;stage.bindings={directClassify};stage.pipeline=directClassifyPipeline;
-            command->setComputeState(stage);command->dispatch(x,y,1);
-            command->setBufferState(dielectricRefinementJobs,nvrhi::ResourceStates::UnorderedAccess);
-            stage.pipeline=directQuotaPipeline;command->setComputeState(stage);command->dispatch(1,1,1);
-            command->setBufferState(dielectricRefinementJobs,nvrhi::ResourceStates::UnorderedAccess);
-            command->setTextureState(directRefinement,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
-            stage.pipeline=directAllocatePipeline;command->setComputeState(stage);command->dispatch(x,y,1);
-            command->setTextureState(directRefinement,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
-            stage.pipeline=directRefinePipelines[singleDirectGroup];stage.bindings={directShade,scene->GetDescriptorTable()};
-            stage.indirectParams=dielectricRefinementDispatch;command->setComputeState(stage);command->dispatchIndirect(0);
+            {
+                RtrGpuProfile::Stage timing(command,scope,"DirectGainClassify");
+                command->setComputeState(stage);command->dispatch(x,y,1);
+            }{
+                RtrGpuProfile::Stage timing(command,scope,"DirectGainQuota");
+                command->setBufferState(dielectricRefinementJobs,nvrhi::ResourceStates::UnorderedAccess);
+                stage.pipeline=directQuotaPipeline;command->setComputeState(stage);command->dispatch(1,1,1);
+            }{
+                RtrGpuProfile::Stage timing(command,scope,"DirectGainAllocate");
+                command->setBufferState(dielectricRefinementJobs,nvrhi::ResourceStates::UnorderedAccess);
+                command->setTextureState(directRefinement,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
+                stage.pipeline=directAllocatePipeline;command->setComputeState(stage);command->dispatch(x,y,1);
+            }{
+                RtrGpuProfile::Stage timing(command,scope,"DirectGainShadeIndirect");
+                command->setTextureState(directRefinement,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
+                stage.pipeline=directRefinePipelines[singleDirectGroup];stage.bindings={directShade,scene->GetDescriptorTable()};
+                stage.indirectParams=dielectricRefinementDispatch;command->setComputeState(stage);command->dispatchIndirect(0);
+            }
             RtrGpuProfile::End(command,scope);
         }
         if(directBudgetTrace.Enabled()&&(surfaceBound||(directShade&&!keepEdges)))

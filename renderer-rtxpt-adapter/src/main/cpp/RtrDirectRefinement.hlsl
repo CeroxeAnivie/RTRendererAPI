@@ -43,21 +43,6 @@ float3 GridDirection(int2 cell){
     return RtrCameraDirection((float2(cell)+.5)*scale);
 }
 float Peak(float3 value){return max(value.x,max(value.y,value.z));}
-float DisplayFootprint(int2 cell,float3 direction,float4 receiver){
-    float2 shift=.5*float2(g.grid.xy)/float2(g.opticalViewport.xy);
-    float3 position=direction*receiver.w;
-    float plane=dot(position,receiver.xyz),span=0.;
-    [unroll]for(uint axis=0;axis<2;axis++){
-        float2 step=axis==0?float2(shift.x,0):float2(0,shift.y);
-        float2 scale=float2(g.opticalViewport.xy)/float2(g.grid.xy);
-        float3 a=RtrCameraDirection((float2(cell)+.5-step)*scale);
-        float3 b=RtrCameraDirection((float2(cell)+.5+step)*scale);
-        float da=dot(a,receiver.xyz),db=dot(b,receiver.xyz);
-        if(da*plane>0&&db*plane>0&&min(abs(da),abs(db))>1e-6)
-            span=max(span,length(b*(plane/db)-a*(plane/da)));
-    }
-    return span;
-}
 bool SameSheet(float4 a,float4 b,float3 delta){
     return dot(a.xyz,b.xyz)>=.995&&max(abs(dot(delta,a.xyz)),abs(dot(delta,b.xyz)))<=.045*length(delta)+1e-5;
 }
@@ -65,110 +50,45 @@ uint ContributionPriority(float risk){
     return 1+min(PriorityBins-3,uint(saturate(risk/(1.+risk))*float(PriorityBins-2)));
 }
 float4 Geometry(int2 cell){return RtrUnpackRefinementGeometry(t_Depth.Load(int3(cell,0)));}
-uint ReceiverBreakPriority(int2 cell){
-    if((g.grid.z&256u)==0)return 0;
-    float4 a=t_Receiver.Load(int3(cell,0));
-    a.xyz=Geometry(cell).xyz;
-    if(!(a.w>0)||dot(a.xyz,a.xyz)<.5)return 0;
-    float side=t_Contours.Load(int3(cell,0)).x;
-    if(abs(side)>1.5)return 0;
-    float3 ray=GridDirection(cell);
-    float3 p=ray*a.w;
-    float4 base=t_Gain.Load(int3(cell,0));
-    bool usable=!RtrCoverageEnabled()||RtrDirectEvidenceUsable(base.a,false);
-    float3 low=usable?base.rgb:float3(65504.,65504.,65504.);
-    float3 high=usable?base.rgb:float3(0.,0.,0.);
-    bool split=false,profile=abs(side)==1.5,shadow=side<0;
-    float footprint=0;
-    // A centre belongs to four bilinear quads. A diagonal receiver can
-    // invalidate a link even when both axial neighbours are on the sheet.
-    [unroll]for(int i=0;i<9;i++){
-        if(i==4)continue;
-        int2 q=cell+int2(i%3-1,i/3-1);
-        if(any(q<0)||any(q>=int2(g.grid.xy)))continue;
-        float4 b=t_Receiver.Load(int3(q,0));
-        b.xyz=Geometry(q).xyz;
-        if(!(b.w>0)||dot(b.xyz,b.xyz)<.5)continue;
-        float other=t_Contours.Load(int3(q,0)).x;
-        if(abs(other)>1.5)continue;
-        shadow=shadow||other<0;
-        profile=profile||abs(other)==1.5;
-        float3 next=GridDirection(q);
-        float3 delta=next*b.w-p;
-        split=split||!SameSheet(a,b,delta);
-        float4 neighbour=t_Gain.Load(int3(q,0));
-        if(!RtrCoverageEnabled()||RtrDirectEvidenceUsable(neighbour.a,false)){
-            low=min(low,neighbour.rgb);high=max(high,neighbour.rgb);
-        }
-        // Project the angular step onto each receiver, not the jump in
-        // depth between them. A foreground silhouette is not a huge cell.
-        float step=length(next-ray);
-        float grazingA=max(step,abs(dot(a.xyz,ray)));
-        float grazingB=max(step,abs(dot(b.xyz,next)));
-        footprint=max(footprint,step*max(a.w/grazingA,b.w/grazingB));
-    }
-    if(!(split||profile)||(!shadow&&!profile))return 0;
-    float loss=max(0.,Peak(high-low));
-    // Corroborated contrast and projected footprint, not camera distance.
-    // An actual receiver break stays eligible even when a single coarse tap
-    // cannot estimate the gain hidden behind the silhouette.
-    // A known geometry break adjacent to an actual shadow gets the second
-    // reserved bin; quality budget may lower only its extra refinement, not
-    // the basic receiver/visibility validation in the display resolver.
-    if(split&&shadow)return PriorityBins-1;
-    return ContributionPriority(4.*(loss+(split?.125:0.))*footprint);
-}
-bool HasInteriorShadow(int2 cell){
-    if((g.grid.z&256u)==0)return false;
-    // Links are owned by their lower-index endpoint. Both endpoint cells
-    // contain display centres between the taps, including across tile edges.
-    float4 here=t_Contours.Load(int3(cell,0));
-    if(RtrInteriorShadow(here.x,here.z)||RtrInteriorShadow(here.x,here.w))return true;
-    if(cell.x>0){
-        float4 left=t_Contours.Load(int3(cell-int2(1,0),0));
-        if(RtrInteriorShadow(left.x,left.z))return true;
-    }
-    if(cell.y>0){
-        float4 above=t_Contours.Load(int3(cell-int2(0,1),0));
-        if(RtrInteriorShadow(above.x,above.w))return true;
-    }
-    return false;
-}
+// Inspect only the four incident links. A resolved same-sheet contour already
+// has its own measured visibility; it does not require a second full shade.
 uint DirectPriority(int2 cell){
+    bool sun=(g.grid.z&256u)!=0;
+    float4 here=sun?t_Contours.Load(int3(cell,0)):0;
+    if(RtrInteriorShadow(here.x,here.z)||RtrInteriorShadow(here.x,here.w))return PriorityBins;
     float4 geometry=Geometry(cell);
-    float depth=geometry.w;
-    if(depth<0)return 0;
-    float4 a=t_Receiver.Load(int3(cell,0));
-    a.xyz=geometry.xyz;
-    if(a.w<=0)return 0;
-    float4 center=t_Gain.Load(int3(cell,0));
-    if(RtrCoverageEnabled()&&!RtrDirectEvidenceDetailEligible(center.a))return 0;
-    float3 ray=GridDirection(cell),p=ray*a.w;
-    // A 3x3 reconstruction footprint alone can miss the opposite side of a
-    // relief shadow after even a subpixel move. Pool over adjacent footprints
-    // but exclude sky, non-relief hits and separated surfaces. This ranking
-    // competition supplies neither surface membership nor display gain.
-    float3 lo=center.rgb,hi=lo;
-    float deepest=depth;
-    [loop]for(int y=-3;y<=3;y++)[loop]for(int x=-3;x<=3;x++){
-        if(x==0&&y==0)continue;
-        int2 q=cell+int2(x,y);
+    bool relief=geometry.w>=0&&g.opticalViewport.w!=0;
+    if(!relief&&(!sun||abs(here.x)>1.5||here.x==0))return 0;
+    float4 center=relief?t_Gain.Load(int3(cell,0)):0;
+    relief=relief&&(!RtrCoverageEnabled()||RtrDirectEvidenceDetailEligible(center.a));
+    float risk=0.;bool broken=false;
+    [loop]for(int i=0;i<4;++i){
+        int axis=i&1;
+        int2 q=cell+(i<2?-1:1)*(axis==0?int2(1,0):int2(0,1));
         if(any(q<0)||any(q>=int2(g.grid.xy)))continue;
+        float4 peer=sun?t_Contours.Load(int3(q,0)):0;
+        // The lower-index endpoint owns the profile; admit both sides.
+        if(i<2&&RtrInteriorShadow(peer.x,peer[2+axis]))return PriorityBins;
+        bool crossing=RtrShadowTransition(here.x,peer.x);
+        if(!crossing&&!relief)continue;
         float4 candidate=Geometry(q);
-        float d=candidate.w;
-        if(d<0)continue;
-        float4 b=t_Receiver.Load(int3(q,0));
-        b.xyz=candidate.xyz;
-        if(b.w<=0||!SameSheet(a,b,GridDirection(q)*b.w-p))continue;
+        if(!crossing&&candidate.w<0)continue;
+        float4 a=float4(geometry.xyz,t_Receiver.Load(int3(cell,0)).w);
+        float4 b=float4(candidate.xyz,t_Receiver.Load(int3(q,0)).w);
+        if(!(a.w>0&&b.w>0)||dot(a.xyz,a.xyz)<.5||dot(b.xyz,b.xyz)<.5)continue;
+        float3 delta=GridDirection(q)*b.w-GridDirection(cell)*a.w;
+        if(!SameSheet(a,b,delta)){broken=broken||crossing;continue;}
+        if(!relief||candidate.w<0)continue;
         float4 gain=t_Gain.Load(int3(q,0));
         if(RtrCoverageEnabled()&&!RtrDirectEvidenceDetailEligible(gain.a))continue;
-        deepest=max(deepest,d);
-        lo=min(lo,gain.rgb);hi=max(hi,gain.rgb);
+        // This link already supplies a projected same-plane footprint. No
+        // camera probes or remote relief extrema are needed for ranking.
+        float span=length(delta)*float(g.grid[axis])/float(g.opticalViewport[axis]);
+        float depth=max(geometry.w,candidate.w);
+        risk=max(risk,Peak(abs(gain.rgb-center.rgb))*depth/max(depth+span,1e-6));
     }
-    float3 contrast=hi-lo;
-    float span=DisplayFootprint(cell,ray,a);
-    float importance=Peak(contrast)*deepest/max(deepest+span,1e-6);
-    return importance>1./255.?ContributionPriority(4.*importance):0;
+    if(broken)return PriorityBins-1;
+    return risk>1./255.?ContributionPriority(4.*risk):0;
 }
 
 [numthreads(64,1,1)]
@@ -183,10 +103,8 @@ void main(uint2 thread:SV_DispatchThreadID,uint lane:SV_GroupIndex){
             uint index=header*4+k;
             if(index>=g.grid.x*g.grid.y)break;
             int2 cell=int2(AtlasPosition(index));
-            bool shadow=HasInteriorShadow(cell);
-            uint gap=shadow?0:ReceiverBreakPriority(cell);
-            uint priority=shadow?PriorityBins:gap!=0?gap:(g.opticalViewport.w!=0?DirectPriority(cell):0);
-            shadow=shadow||gap!=0;
+            uint priority=DirectPriority(cell);
+            bool shadow=priority>=PriorityBins-1;
             // Negative scratch entries retain the reason through quota selection.
             if(priority){flags[k]=shadow?-float(priority):float(priority);InterlockedAdd(tileHistogram[priority-1],1);}
         }
@@ -217,11 +135,9 @@ void main(uint lane:SV_GroupIndex){
     GroupMemoryBarrierWithGroupSync();
     if(lane==0){
         uint jobs=0,cutoff=1,count=0,admitted=0;
-        // A measured shadow disappearing between the base taps is an actual
-        // coverage ambiguity. Admit those first, even if they need more than
-        // the optional budget. The fixed atlas/legacy capacity stays hard.
-        uint required=totals[PriorityBins-1]+totals[PriorityBins-2];
-        uint limit=min(g.opticalViewport.z,required+g.opticalViewport.w);
+        // Priority changes order only. The planner has already charged all
+        // display sites, including coverage repairs, to the same capacity.
+        uint limit=g.opticalViewport.z;
         for(int i=int(PriorityBins)-1;i>=0;--i){
             if(!totals[i])continue;
             cutoff=i+1;count=totals[i];admitted=min(count,limit-jobs);jobs+=admitted;

@@ -173,11 +173,20 @@ public:
             Check(native->CreateSharedHandle(slot.fence.Get(),nullptr,GENERIC_ALL,nullptr,&slot.fenceHandle),"Export signal packet fence");
         }
         const auto copyScope=RtrGpuProfile::Begin(commands,"SharedSignalCopy",-1);
+        static constexpr const char* planeNames[]={"ShareDirectGain","ShareIndirectDiffuse","ShareNormalDistance",
+            "ShareReceiverIdentity","ShareDirectionalSpecular","ShareSunPenumbra","ShareDielectricRadiance",
+            "ShareDielectricRefinement","ShareDirectContours","ShareDirectRefinement"};
+        static_assert(sizeof(planeNames)/sizeof(*planeNames)==RtrLightingSignalCount);
         for(unsigned i=0;i<RtrLightingSignalCount;i++)if(sources[i]){
+            RtrGpuProfile::Stage timing(commands,copyScope,planeNames[i],slot.allocation[i],slot.generation);
             commands->copyTexture(slot.textures[i],nvrhi::TextureSlice(),sources[i],nvrhi::TextureSlice());
             commands->setTextureState(slot.textures[i],nvrhi::AllSubresources,nvrhi::ResourceStates::Common);
         }
-        commands->commitBarriers();RtrGpuProfile::End(commands,copyScope);
+        {
+            RtrGpuProfile::Stage timing(commands,copyScope,"SharedSignalExportBarriers");
+            commands->commitBarriers();
+        }
+        RtrGpuProfile::End(commands,copyScope);
         slot.sequence=sequence;slot.revision=revision;slot.attributes=attributes;slot.time=time;slot.delta=delta;
         slot.encoding=encoding;std::memcpy(&slot.maximumGiBits,&maximumGi,sizeof(maximumGi));
         slot.materialIndependentDiffuse=materialIndependentDiffuse;
