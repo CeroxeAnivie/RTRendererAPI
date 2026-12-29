@@ -49,21 +49,29 @@ bool RtrWorldSignalAgreement(RtrWorldEvidence a,RtrWorldEvidence b){
     return !any(abs(a.specular.rgb-b.specular.rgb)>.03*max(.15,max(a.specular.rgb,b.specular.rgb)));
 }
 RtrWorldEvidence RtrWorldRead(RtrReceiver r,uint2 pixel,bool opaque){
+#ifdef RTR_WORLD_TRIAL
+    if(WorldTrial()==8)return (RtrWorldEvidence)0;
+#endif
     RTR_TIME_BEGIN(lookup,rtrTimingLane)
 #ifdef RTR_WORLD_AUDIT
     uint lookupStart=RtrTimingClock();auditRoute=1;AuditSum(60,1);
+    auditReason=!opaque?61:62;
     if(!opaque)AuditSum(61,1);else if(all(g.grid.xy==world.view.xy))AuditSum(62,1);else AuditSum(63,1);
     AuditWave(160,opaque);
 #endif
     if(opaque&&any(g.grid.xy!=world.view.xy)){
         uint2 cell=RtrWorldCell(pixel);
         uint2 center=RtrWorldCenter(cell);
+#ifdef RTR_WORLD_AUDIT
+        RTR_TIME_BEGIN(packetTime,rtrTimingLane)
+#endif
         RtrWorldEvidence e=t_WorldEvidence[RtrWorldEvidenceIndex(cell)];
 #ifdef RTR_WORLD_AUDIT
+        RTR_TIME_END(packetTime,WorldPacket) ++auditEvidence;
         AuditU(32,e.ownerFlags);AuditF(33,e.direct);AuditF(34,e.indirect);AuditF(35,e.specular);AuditF(36,e.support);
         uint why=(e.ownerFlags.w&RtrWorldCurrent)==0?64u:(e.ownerFlags.w&RtrWorldOpaque)==0?65u:
             e.ownerFlags.x!=r.instance?66u:e.ownerFlags.y!=r.geometry?67u:e.ownerFlags.z!=r.primitive?68u:69u;
-        AuditOne(why);AuditU(28,uint4(center,why,RtrWorldEvidenceIndex(cell)));
+        auditReason=why;AuditOne(why);AuditU(28,uint4(center,why,RtrWorldEvidenceIndex(cell)));
         if(any(RtrWorldCell(center)!=cell))AuditSum(14,1);
         AuditWave(166,why==69);
 #endif
@@ -90,18 +98,24 @@ RtrWorldEvidence RtrWorldRead(RtrReceiver r,uint2 pixel,bool opaque){
                 (uint(!(abs(baseline.x-r.baseline.x)<.008))<<4)|(uint(!(abs(baseline.y-r.baseline.y)<.008))<<5);
             AuditU(29,uint4(fail,asuint(denominator),asuint(centerDistance),asuint(length(shift))));
             AuditF(30,float4(dot(e.support.xyz,r.normal),abs(baseline-r.baseline),e.support.w));AuditF(31,float4(shift,0));
-            if(fail!=0)AuditOne(71+firstbitlow(fail));
+            if(fail!=0){auditReason=71+firstbitlow(fail);AuditOne(auditReason);}
             if((fail&1)==0){[unroll]for(uint b=1;b<6;b++)AuditSum(80+b,(fail>>b)&1u);}
             AuditWave(172,fail==0);
 #endif
             if((e.ownerFlags.w&RtrWorldSupport)!=0&&centerDistance>0&&length(shift)<=e.support.w&&
                 dot(e.support.xyz,r.normal)>.99999&&all(abs(baseline-r.baseline)<.008)){
+#ifdef RTR_WORLD_AUDIT
+                RTR_TIME_BEGIN(neighborTime,rtrTimingLane) ++auditEvidence;
+#endif
                 int2 nearCell=int2(cell)+int2(sign(int2(pixel)-int2(center)));
                 nearCell=clamp(nearCell,int2(0,0),int2(g.grid.xy)-1);
                 RtrWorldEvidence n=t_WorldEvidence[RtrWorldEvidenceIndex(uint2(nearCell))];
                 // A diagonal must not bridge a hole between two isolated cells.
                 bool connected=nearCell.x==int(cell.x)||nearCell.y==int(cell.y);
                 if(!connected){
+#ifdef RTR_WORLD_AUDIT
+                    AuditSum(389,1);
+#endif
                     uint4 link=t_WorldEvidence[RtrWorldEvidenceIndex(uint2(nearCell.x,cell.y))].ownerFlags;
                     connected=all(link.xyz==e.ownerFlags.xyz)&&(link.w&RtrWorldSupport)!=0;
                 }
@@ -110,6 +124,7 @@ RtrWorldEvidence RtrWorldRead(RtrReceiver r,uint2 pixel,bool opaque){
                     max(1,length(float2(RtrWorldCenter(uint2(nearCell)))-float2(center))));
 #ifdef RTR_WORLD_AUDIT
                 auditRoute=same?4:3;AuditSum(77,1);AuditSum(78,uint(same));
+                RTR_TIME_END(neighborTime,WorldNeighbor)
                 if(!RtrWorldOwner(n,r,RtrWorldCurrent|RtrWorldSupport|RtrWorldOpaque))AuditSum(79,1);
                 else if(!same)AuditSum(80,1);
                 AuditU(37,uint4(nearCell,asuint(weight),uint(same)));AuditU(38,n.ownerFlags);
@@ -130,6 +145,9 @@ RtrWorldEvidence RtrWorldRead(RtrReceiver r,uint2 pixel,bool opaque){
     }
 #ifdef RTR_WORLD_AUDIT
     AuditSum(86,1);AuditWork(157);if(rtrTimingLane)AuditSum(158,RtrTimingClock()-lookupStart);
+#endif
+#ifdef RTR_WORLD_TRIAL
+    if(WorldTrial()==2)return (RtrWorldEvidence)0;
 #endif
     return RtrWorldEvaluate(r,pixel,true);
 }
@@ -234,10 +252,27 @@ uint2 RtrWorldOrder(uint2 pixel,uint lane){
 
 [numthreads(8,8,1)]
 void main(uint2 pixel:SV_DispatchThreadID,uint lane:SV_GroupIndex){
+#ifdef RTR_WORLD_AUDIT
+    uint orderStart=RtrTimingClock();
+#endif
+#ifdef RTR_WORLD_TRIAL
+    if(WorldTrial()==9){
+        if(all(pixel<world.view.xy)){
+            uint4 owner=t_WorldIds[pixel];u_WorldColor[pixel]=float4(0,0,0,owner.x!=RtrWorldNull);
+            u_WorldDepth[pixel]=owner.x==RtrWorldNull?0:asfloat(owner.w);
+        }
+        return;
+    }
+    // H never dispatches the grid producer, so there are no ordering flags to read.
+    if(WorldTrial()!=8 && WorldTrial()!=11)
+#endif
     if(any(g.grid.xy!=world.view.xy))pixel=RtrWorldOrder(pixel,lane);
     if(any(pixel>=world.view.xy))return;
 #ifdef RTR_INTERNAL_GPU_TIMING
     RtrTimingSelect(pixel/8,(pixel.y%8)*8+pixel.x%8);
+#ifdef RTR_WORLD_AUDIT
+    if(rtrTimingLane)RtrTimingEnd(WorldTileOrder,orderStart);
+#endif
     RTR_TIME_BEGIN(pair,rtrTimingLane) RTR_TIME_END(pair,WorldClockPair)
 #endif
     RTR_TIME_BEGIN(total,rtrTimingLane)
@@ -246,6 +281,7 @@ void main(uint2 pixel:SV_DispatchThreadID,uint lane:SV_GroupIndex){
     const uint head=t_WorldHeads[pixel];
 #ifdef RTR_WORLD_AUDIT
     AuditStart(pixel,world.view.xy,world.view.z);AuditU(10,uint4(RtrWorldCenter(RtrWorldCell(pixel)),world.view.w,head));
+    auditHasLayer=head!=RtrWorldNull;
     AuditU(56,uint4(world.view.xy,pixel));AuditU(57,opaque.ids);
     AuditWave(178,head!=RtrWorldNull);if(head==RtrWorldOverflow)AuditSum(87,1);
     if(head!=RtrWorldNull)AuditSum(88,1);
@@ -257,6 +293,22 @@ void main(uint2 pixel:SV_DispatchThreadID,uint lane:SV_GroupIndex){
     float3 immersedTransmission=1;
     const bool opticalEnabled=(g.grid.z&64u)!=0;
     const bool immersed=opticalEnabled&&g.cameraMediumSlots.x!=0&&g.cameraMediumSlots.x!=RtrWorldNull;
+#ifdef RTR_WORLD_TRIAL
+    // J and O compare exactly the same opaque subset. J removes the complex
+    // code at compile time; O retains it in the ordinary trial executable.
+    if((WorldTrial()==10||WorldTrial()==15)&&(immersed||head!=RtrWorldNull)){
+        u_WorldColor[pixel]=0;u_WorldDepth[pixel]=0;return;
+    }
+#endif
+#ifdef RTR_TRIAL_OPAQUE
+    RtrReceiver simple;
+    if(opaque.ids.x!=RtrWorldNull&&(RtrWorldLoad(opaque,direction,simple)||RtrWorldFallback(opaque,direction,simple))){
+        RtrWorldEvidence e=RtrWorldRead(simple,pixel,true);
+        u_WorldColor[pixel]=float4(RtrWorldColorOf(simple,e,RtrWorldFluxAt(pixel,opaque.ids.xyz)),1);
+        u_WorldDepth[pixel]=asfloat(opaque.ids.w);
+    }else{u_WorldColor[pixel]=0;u_WorldDepth[pixel]=0;}
+    return;
+#else
     // DXIL inlines the entire receiver and dielectric integrators. Keep one
     // call site of each, including for a submerged camera and a solid-only ray.
     bool cameraSegment=immersed;
@@ -319,7 +371,13 @@ void main(uint2 pixel:SV_DispatchThreadID,uint lane:SV_GroupIndex){
             AuditSum(93,1);
 #endif
             RTR_TIME_BEGIN(optics,rtrTimingLane)
+#ifdef RTR_WORLD_AUDIT
+            auditKind=5;
+#endif
             float4 signal=RtrTraceDielectric(pixel,world.view.xy,0,hit,direct,-1);
+#ifdef RTR_WORLD_AUDIT
+            auditKind=0;
+#endif
             RTR_TIME_END(optics,WorldOptical)
             if(cameraSegment){
                 if(signal.a>0){
@@ -355,8 +413,18 @@ void main(uint2 pixel:SV_DispatchThreadID,uint lane:SV_GroupIndex){
             AuditU(58,uint4(evidence.ownerFlags.xyz,evidence.ownerFlags.w));
 #endif
             RTR_TIME_BEGIN(compose,rtrTimingLane)
+#ifdef RTR_WORLD_AUDIT
+            RTR_TIME_BEGIN(fluxTime,rtrTimingLane)
+#endif
             float3 flux=partial?0:RtrWorldFluxAt(pixel,uint3(r.instance,r.geometry,r.primitive));
 #ifdef RTR_WORLD_AUDIT
+            RTR_TIME_END(fluxTime,WorldFlux)
+            if(!partial)AuditSum(390,1);
+            if(any(flux>0)){
+                auditHasFlux=true;AuditSum(391,1);
+                float3 fd=abs(RtrWorldColorOf(r,evidence,flux)-RtrWorldColorOf(r,evidence,0))*immersedTransmission*(transmittance*alpha);
+                float peakFlux=max(fd.r,max(fd.g,fd.b));AuditOne(392+(peakFlux==0?0u:peakFlux<.001?1u:peakFlux<.01?2u:3u));
+            }
             AuditF(59,float4(flux,transmittance*alpha));
             // Compare using this receiver's own material and flux. The shadow
             // result is never substituted into the displayed color or depth.
@@ -381,10 +449,15 @@ void main(uint2 pixel:SV_DispatchThreadID,uint lane:SV_GroupIndex){
         if(!partial)break;
         previous=layer;hasPrevious=true;
     }
+#ifdef RTR_WORLD_AUDIT
+    RTR_TIME_BEGIN(storeTime,rtrTimingLane)
+#endif
     u_WorldColor[pixel]=float4(RtrWorldFinite(color,0),1-transmittance);
     u_WorldDepth[pixel]=depth;
 #ifdef RTR_WORLD_AUDIT
+    RTR_TIME_END(storeTime,WorldOutput)
     AuditFinish(float4(RtrWorldFinite(color,0),1-transmittance),depth);
 #endif
     RTR_TIME_END(total,WorldTotal)
+#endif
 }

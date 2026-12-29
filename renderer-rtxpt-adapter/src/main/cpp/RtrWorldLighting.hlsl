@@ -41,6 +41,25 @@ void main(uint2 cell:SV_DispatchThreadID){
     RtrWorldEvidence packet=(RtrWorldEvidence)0;
     RtrWorldLayer s=RtrWorldOpaqueLayer(pixel);
 #ifdef RTR_WORLD_AUDIT
+    // Count distinct visible opaque owners. This is NOT a count of connected
+    // surfaces. Layer heads, gaps and ownership changes are reported separately.
+    uint2 begin=RtrWorldCellBegin(cell),end=RtrWorldCellBegin(cell+1u);
+    uint area=(end.x-begin.x)*(end.y-begin.y);
+    if(area<=16){
+        uint uniqueCount=0,holes=0,layers=0,changes=0;
+        [loop]for(uint i=0;i<area;i++){
+            uint2 q=begin+uint2(i%(end.x-begin.x),i/(end.x-begin.x));
+            uint3 id=t_WorldIds[q].xyz;layers+=uint(t_WorldHeads[q]!=RtrWorldNull);
+            if(id.x==RtrWorldNull){++holes;continue;}
+            bool first=true;
+            [loop]for(uint j=0;j<i;j++){
+                uint2 v=begin+uint2(j%(end.x-begin.x),j/(end.x-begin.x));
+                if(all(t_WorldIds[v].xyz==id)){first=false;break;}
+            }
+            uniqueCount+=uint(first);changes+=uint(all(id.xy==s.ids.xy)&&id.z!=s.ids.z);
+        }
+        AuditOne(368+min(16u,uniqueCount));AuditSum(385,holes);AuditSum(386,layers);AuditSum(387,changes);
+    }else AuditSum(388,1);
     if(s.ids.x==RtrWorldNull)AuditSum(15,1);else if(t_WorldHeads[pixel]!=RtrWorldNull)AuditSum(16,1);else AuditSum(17,1);
 #endif
     // A single opaque centre is always eligible for its exact output pixel;
@@ -109,6 +128,9 @@ void main(uint2 cell:SV_DispatchThreadID){
                 radius=span.x+span.y;
                 share=all(span>0)&&isfinite(radius);
             }
+#ifdef RTR_WORLD_TRIAL
+            if(WorldTrial()!=8&&WorldTrial()!=9)
+#endif
             packet=RtrWorldEvaluate(r,pixel,!share);
             packet.ownerFlags.w|=RtrWorldOpaque;
             if(share){

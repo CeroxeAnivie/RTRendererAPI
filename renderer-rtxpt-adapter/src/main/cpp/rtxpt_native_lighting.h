@@ -2132,18 +2132,20 @@ public:
             if(worldVisibility->sequence!=sequence||worldVisibility->revision!=sceneRevision)
                 throw std::invalid_argument("Native world visibility does not belong to current scene revision");
             bindings.bindings.push_back(nvrhi::BindingSetItem::Texture_UAV(13,dummyColor));
-            std::function<void(nvrhi::IBindingLayout*,nvrhi::IBindingSet*,nvrhi::ITexture*)> flux;
-            if(runDirectionalFlux||runFiniteFlux)flux=[&](nvrhi::IBindingLayout* inputLayout,nvrhi::IBindingSet* input,nvrhi::ITexture* output){
-                directionalFlux.PrepareWorld(device,factory,layout,bindless,inputLayout);
+            std::function<void(nvrhi::IBindingLayout*,nvrhi::IBindingSet*,nvrhi::ITexture*,nvrhi::IBuffer*,bool)> flux;
+            if(runDirectionalFlux||runFiniteFlux)flux=[&](nvrhi::IBindingLayout* inputLayout,nvrhi::IBindingSet* input,nvrhi::ITexture* output,nvrhi::IBuffer* audit,bool omitDirectional){
+                directionalFlux.PrepareWorld(device,factory,layout,bindless,inputLayout,audit!=nullptr);
                 auto fluxBindings=bindings;
+                if(audit)for(auto& item:fluxBindings.bindings)if(item.slot==4&&item.type==nvrhi::ResourceType::RawBuffer_UAV)
+                    item=nvrhi::BindingSetItem::RawBuffer_UAV(4,audit);
                 for(auto& item:fluxBindings.bindings)if(item.slot==1&&item.type==nvrhi::ResourceType::Texture_UAV){
                     item=nvrhi::BindingSetItem::Texture_UAV(1,output);break;
                 }
-                const bool guide=runDirectionalFlux&&directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),
+                const bool guide=runDirectionalFlux&&!omitDirectional&&directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),
                     fluxBindings,constants.words.data(),&directionalMedia,width,height,true,nullptr,false,
-                    worldVisibility->width,worldVisibility->height,0,input);
+                    worldVisibility->width,worldVisibility->height,0,input,audit!=nullptr);
                 if(runFiniteFlux)directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),fluxBindings,
-                    constants.words.data(),nullptr,width,height,true,output,guide,worldVisibility->width,worldVisibility->height,0,input);
+                    constants.words.data(),nullptr,width,height,true,output,guide,worldVisibility->width,worldVisibility->height,0,input,audit!=nullptr);
             };
             worldShading.Record(device,factory,command,layout,dispatchBindings.Get(device,bindings,layout),bindless,
                 scene->GetDescriptorTable(),*worldVisibility,*worldTarget,width,height,sequence,

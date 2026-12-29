@@ -9,6 +9,9 @@ struct RtrWorldLayer {
 };
 struct RtrWorldParameters {float4 fogColor;uint4 view;column_major float4x4 viewProjection;float4 origin;};
 ConstantBuffer<RtrWorldParameters> world : register(b0,space5);
+#ifdef RTR_WORLD_TRIAL
+uint WorldTrial(){return uint(world.origin.w);}
+#endif
 Texture2D<uint4> t_WorldIds : register(t0,space5);
 Texture2D<float2> t_WorldBary : register(t1,space5);
 Texture2D<uint> t_WorldHeads : register(t2,space5);
@@ -76,7 +79,14 @@ bool RtrWorldLoad(RtrWorldLayer layer,float3 direction,out RtrReceiver receiver)
     if(layer.ids.x==RtrWorldNull||!all(isfinite(layer.bary))||any(layer.bary<-.0001)||
             layer.bary.x+layer.bary.y>1.0001||layer.ids.w>asuint(1.0f))return false;
     float3x4 w;
+#ifdef RTR_WORLD_AUDIT
+    RTR_TIME_BEGIN(invTime,rtrTimingLane)
+    bool inverseOK=RtrWorldInverse(layer.ids.x,w);
+    RTR_TIME_END(invTime,WorldInverse)
+    if(!inverseOK){
+#else
     if(!RtrWorldInverse(layer.ids.x,w)){
+#endif
 #ifdef RTR_WORLD_AUDIT
         AuditSum(6,1);
 #endif
@@ -123,7 +133,27 @@ RtrWorldEvidence RtrWorldEvaluate(RtrReceiver r,uint2 pixel,bool fullPixel){
 #endif
     float3 direct,indirect;
     RTR_TIME_BEGIN(worldIntegrator,rtrTimingLane)
+#ifdef RTR_WORLD_TRIAL
+    // Only a single opaque receiver owns a replay list; layered, submerged
+    // and optical paths are always evaluated normally.
+    uint listBase=0;
+    if((WorldTrial()==13||WorldTrial()==3)&&t_WorldHeads[pixel]==RtrWorldNull&&
+            ((g.grid.z&64u)==0||g.cameraMediumSlots.x==0||g.cameraMediumSlots.x==RtrWorldNull)){
+        listBase=64+64*(pixel.y*world.view.x+pixel.x);trialList=listBase;trialCount=0;
+    }
+#endif
     RtrEvaluateReceiver(r,direct,indirect);
+#ifdef RTR_WORLD_TRIAL
+    if(listBase&&WorldTrial()==13){
+        u_Work.Store(listBase,trialCount);
+        u_Work.Store3(listBase+52,asuint(direct));
+    }
+    if(listBase&&WorldTrial()==3){
+        bool mismatch=any(u_Work.Load3(listBase+52)!=asuint(direct));
+        uint n=WaveActiveCountBits(mismatch),longList=WaveActiveCountBits(u_Work.Load(listBase)>12);
+        if(WaveIsFirstLane()){uint old;if(n)u_Work.InterlockedAdd(0,n,old);if(longList)u_Work.InterlockedAdd(4,longList,old);}
+    }
+#endif
     RTR_TIME_END(worldIntegrator,WorldIntegrate)
     RtrWorldEvidence e=(RtrWorldEvidence)0;
     e.ownerFlags=uint4(r.instance,r.geometry,r.primitive,RtrWorldCurrent|

@@ -4,6 +4,8 @@
 #include <array>
 #include <memory>
 #include <cstdlib>
+#include <fstream>
+#include <string>
 
 // The two diagnostic dispatches share one counter block. A timer query protects
 // each small staging copy; a full ring skips a capture rather than stalling.
@@ -16,8 +18,11 @@ class RtrInternalGpuTiming {
     };
     static constexpr unsigned Prefix=48, Count=sizeof(stages)/sizeof(Stage), Bytes=Prefix+Count*2*16;
     static constexpr unsigned AuditBytes=12288+2*96*1024;
+    static constexpr unsigned NeighborhoodBytes=2048*1024;
+    std::ofstream patches;
+    uint32_t width=0,height=0;
     unsigned bufferBytes=Bytes;
-    struct Frame {nvrhi::BufferHandle staging;nvrhi::TimerQueryHandle done;uint64_t sequence=0,revision=0;bool pending=false;};
+    struct Frame {nvrhi::BufferHandle staging;nvrhi::TimerQueryHandle done;uint64_t sequence=0,revision=0;bool pending=false;unsigned extra=0;};
     std::array<Frame,8> frames;
     nvrhi::BufferHandle counters;
     nvrhi::DeviceHandle device;
@@ -27,6 +32,13 @@ class RtrInternalGpuTiming {
         // Fixed-sized, numbered chunks. Reconstruction fails closed on a lost
         // chunk, incomplete frame, counter mismatch or missing producer bank.
         const auto* raw=reinterpret_cast<const unsigned char*>(data);
+        if(f.extra){
+            const uint64_t header[]={0x3252545241554449ull,f.sequence,f.revision,width,height,f.extra};
+            patches.write(reinterpret_cast<const char*>(header),sizeof(header));
+            patches.write(reinterpret_cast<const char*>(raw+AuditBytes),f.extra);
+            patches.flush();
+            if(!patches)throw std::runtime_error("World neighborhood export failed");
+        }
         const char hex[]="0123456789abcdef";
         char line[512];
         for(unsigned offset=4096;offset<AuditBytes;offset+=192){
@@ -52,11 +64,19 @@ public:
         if(audit){std::snprintf(line,sizeof(line),"# complete=%llu skipped=%llu pending=%u dropped=%llu\n",
             (unsigned long long)complete,(unsigned long long)skipped,pending,(unsigned long long)audit->dropped.load());audit->Write(line);}
     }
-    void Init(nvrhi::IDevice* d,const char* path=nullptr,const char* auditPath=nullptr){
+    nvrhi::IBuffer* AuditBuffer()const{return audit?counters.Get():nullptr;}
+    void CheckExtent(uint32_t w,uint32_t h)const{
+        if(audit&&(w!=width||h!=height))throw std::runtime_error("Audit view changed; start a separate capture");
+    }
+    void Init(nvrhi::IDevice* d,const char* path=nullptr,const char* auditPath=nullptr,uint32_t w=0,uint32_t h=0){
         if(output)return;
         if(auditPath&&*auditPath){
-            audit=std::make_unique<RtrAsyncOutput>(auditPath);bufferBytes=AuditBytes;
-            audit->Write("# world_audit_v1 little_endian bank=4096 rows=96 stride=1024\nsequence,revision,offset,raw\n");
+            if(!w||!h||uint64_t(w)*h>16777216)throw std::runtime_error("Unsupported diagnostic image size");
+            width=w;height=h;bufferBytes=AuditBytes+NeighborhoodBytes+w*h*4;
+            patches.open(std::string(auditPath)+".tiles",std::ios::binary|std::ios::trunc);
+            if(!patches)throw std::runtime_error("Cannot open world neighborhood export");
+            audit=std::make_unique<RtrAsyncOutput>(auditPath);
+            audit->Write("# world_audit_v2 little_endian bank=4096 rows=96 stride=1024\nsequence,revision,offset,raw\n");
         }
         nvrhi::BufferDesc gpu;gpu.byteSize=bufferBytes;gpu.canHaveRawViews=gpu.canHaveUAVs=true;
         gpu.initialState=nvrhi::ResourceStates::UnorderedAccess;gpu.keepInitialState=true;gpu.debugName="Internal shader timing counters";
@@ -92,7 +112,11 @@ public:
         // The existing pass timestamp recorder remains stride=1. Use ordinary
         // shaders on the other three frames to limit instrumentation overhead.
         if(seen++%4!=0)return false;
-        for(auto& f:frames)if(!f.pending){current=&f;f.sequence=sequence;f.revision=revision;list->clearBufferUInt(counters,0);return true;}
+        for(auto& f:frames)if(!f.pending){current=&f;f.sequence=sequence;f.revision=revision;
+            // All sampled frames carry the original counters and witnesses.
+            // Every eighth adds neighborhoods; every 64th a dense route map.
+            f.extra=!audit?0:(seen-1)%256==0?NeighborhoodBytes+width*height*4:(seen-1)%32==0?NeighborhoodBytes:0;
+            list->clearBufferUInt(counters,0);return true;}
         ++skipped;return false;
     }
     nvrhi::BindingSetDesc Bindings(nvrhi::BindingSetDesc desc,nvrhi::IBuffer* shared=nullptr)const{
@@ -102,7 +126,7 @@ public:
     }
     void End(nvrhi::ICommandList* list,nvrhi::IBuffer* shared=nullptr){
         if(!current)return;
-        auto& f=*current;list->beginTimerQuery(f.done);list->copyBuffer(f.staging,0,shared?shared:counters.Get(),0,bufferBytes);list->endTimerQuery(f.done);
+        auto& f=*current;list->beginTimerQuery(f.done);list->copyBuffer(f.staging,0,shared?shared:counters.Get(),0,audit?AuditBytes+f.extra:bufferBytes);list->endTimerQuery(f.done);
         f.pending=true;current=nullptr;
     }
 };

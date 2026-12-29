@@ -2,6 +2,7 @@
 
 #include <array>
 #include <vector>
+#include <string_view>
 #include <functional>
 #include <stdexcept>
 #include <donut/engine/ShaderFactory.h>
@@ -29,6 +30,37 @@ class RtrWorldShading {
     nvrhi::BindingLayoutHandle timedCore;
     std::filesystem::path trigger;
     bool traceActive=false;
+    static unsigned TrialMode(){
+        const char* key=std::getenv("RTR_WORLD_COST_TRIAL");
+        if(!key||!*key)return 0;
+        const char* isolated=std::getenv("RTR_RTXPT_BACKGROUND_WINDOW");
+        const char* confirm=std::getenv("RTR_WORLD_TRIAL_ISOLATED");
+        if(!isolated||std::string_view(isolated)!="1"||!confirm||std::string_view(confirm)!="diagnostic-only"||
+            key[1]||std::string_view("ABCDEFGHIJKLNO").find(key[0])==std::string_view::npos||
+            std::getenv("RTR_WORLD_INTERNAL_GPU_PROFILE")||std::getenv("RTR_WORLD_AUDIT_PROFILE"))
+            throw std::invalid_argument("World cost trials require isolated, untimed diagnostic process");
+        return unsigned(*key-'A'+1);
+    }
+    const unsigned trial=TrialMode();
+    nvrhi::BufferHandle lists;
+    struct Verification {nvrhi::BufferHandle data;nvrhi::TimerQueryHandle done;uint64_t seq=0;};
+    std::array<Verification,8> verification;
+    void ReplayCheck(nvrhi::IDevice* device,nvrhi::ICommandList* command,uint64_t seq){
+        auto& v=verification[seq%verification.size()];
+        if(!v.data){
+            nvrhi::BufferDesc d;d.byteSize=16;d.cpuAccess=nvrhi::CpuAccessMode::Read;
+            d.initialState=nvrhi::ResourceStates::CopyDest;d.keepInitialState=true;
+            v.data=device->createBuffer(d);v.done=device->createTimerQuery();
+            if(!v.data||!v.done)throw std::runtime_error("Replay verification staging failed");
+        }else{
+            if(!device->pollTimerQuery(v.done))throw std::runtime_error("Replay check ring exhausted");
+            const auto* words=static_cast<const uint32_t*>(device->mapBuffer(v.data,nvrhi::CpuAccessMode::Read));
+            if(!words)throw std::runtime_error("Replay verification map failed");
+            std::fprintf(stderr,"WORLD_LIST_CHECK seq=%llu mismatch=%u overflow=%u\n",(unsigned long long)v.seq,words[0],words[1]);
+            device->unmapBuffer(v.data);device->resetTimerQuery(v.done);
+        }
+        v.seq=seq;command->beginTimerQuery(v.done);command->copyBuffer(v.data,0,lists,0,16);command->endTimerQuery(v.done);
+    }
     nvrhi::BufferHandle constants,evidence;
     nvrhi::TextureHandle flux;
     uint64_t evidenceBytes=0;
@@ -40,7 +72,7 @@ class RtrWorldShading {
     };
 
     __declspec(noinline) void Prepare(nvrhi::IDevice* device,donut::engine::ShaderFactory& factory,
-            nvrhi::IBindingLayout* core,nvrhi::IBindingLayout* bindless,bool single){
+            nvrhi::IBindingLayout* core,nvrhi::IBindingLayout* bindless,bool single,uint32_t width,uint32_t height){
         Programs& ps=programs[single];
         auto& lighting=ps.lighting;auto& shading=ps.shading;
         auto& timedLighting=ps.timedLighting;auto& timedShading=ps.timedShading;
@@ -68,7 +100,7 @@ class RtrWorldShading {
         nvrhi::ComputePipelineDesc p;
         p.bindingLayouts={core,bindless,inputs,produce};
         {RtrPipelineTiming step("lighting.dxil");
-         p.CS=factory.CreateShader("app/ProcessingPasses/RtrWorldLighting.hlsl","main",&macros,nvrhi::ShaderType::Compute);
+         p.CS=factory.CreateShader(trial?"app/ProcessingPasses/RtrTrialWorldLighting.hlsl":"app/ProcessingPasses/RtrWorldLighting.hlsl","main",&macros,nvrhi::ShaderType::Compute);
          if(!p.CS)step.result("failed");}
         if(!p.CS)throw std::runtime_error("Missing precompiled world lighting shader");
         RtrWorldProgress("lighting-pso");
@@ -77,7 +109,7 @@ class RtrWorldShading {
         if(!lighting)throw std::runtime_error("Native world lighting pipeline creation failed");
         p.bindingLayouts[3]=consume;
         {RtrPipelineTiming step("shading.dxil");
-         p.CS=factory.CreateShader("app/ProcessingPasses/RtrWorldShading.hlsl","main",&macros,nvrhi::ShaderType::Compute);
+         p.CS=factory.CreateShader(trial==10?"app/ProcessingPasses/RtrTrialOpaqueShading.hlsl":trial?"app/ProcessingPasses/RtrTrialWorldShading.hlsl":"app/ProcessingPasses/RtrWorldShading.hlsl","main",&macros,nvrhi::ShaderType::Compute);
          if(!p.CS)step.result("failed");}
         if(!p.CS)throw std::runtime_error("Missing precompiled world shading shader");
         RtrWorldProgress("shading-pso");
@@ -87,7 +119,7 @@ class RtrWorldShading {
             const char* auditPath=std::getenv("RTR_WORLD_AUDIT_PROFILE");
             const bool audit=auditPath&&*auditPath;
             if(!timedCore){
-            timing=std::make_unique<RtrInternalGpuTiming>();timing->Init(device,path,auditPath);
+            timing=std::make_unique<RtrInternalGpuTiming>();timing->Init(device,path,auditPath,width,height);
             trigger=std::filesystem::path(path).concat(".go");
             auto layout=*core->getDesc();
             layout.bindings.push_back(L::TypedBuffer_UAV(RtrInternalGpuTiming::ExtensionSlot));
@@ -115,7 +147,7 @@ public:
             nvrhi::IBindingLayout* core,nvrhi::IBindingSet* coreBinding,nvrhi::IBindingLayout* bindless,
             nvrhi::IBindingSet* descriptors,const RtrWorldVisibility& visibility,
             const RtrWorldShadingTarget& target,uint32_t gridWidth,uint32_t gridHeight,uint64_t sequence,nvrhi::ITexture* sky,
-            const std::function<void(nvrhi::IBindingLayout*,nvrhi::IBindingSet*,nvrhi::ITexture*)>& recordFlux,
+            const std::function<void(nvrhi::IBindingLayout*,nvrhi::IBindingSet*,nvrhi::ITexture*,nvrhi::IBuffer*,bool)>& recordFlux,
             const nvrhi::BindingSetDesc& coreDesc,bool single){
         const auto extent=[&](nvrhi::ITexture* texture,nvrhi::Format format,bool uav){
             if(!texture)return false;
@@ -129,7 +161,12 @@ public:
             !extent(visibility.heads,nvrhi::Format::R32_UINT,false)||!visibility.layers||!visibility.drawMask||!sky||
             !extent(target.color,nvrhi::Format::RGBA16_FLOAT,true)||!extent(target.depth,nvrhi::Format::R32_FLOAT,true))
             throw std::invalid_argument("Incompatible current-frame native world visibility or shading targets");
-        Prepare(device,factory,core,bindless,single);
+        const bool eligible=single;
+        if(trial==12)single=false;
+        Prepare(device,factory,core,bindless,single,visibility.width,visibility.height);
+        if(timing)timing->CheckExtent(visibility.width,visibility.height);
+        if(trial)std::fprintf(stderr,"WORLD_COST seq=%llu rev=%llu mode=%c eligible=%u single=%u grid=%ux%u view=%ux%u\n",
+            (unsigned long long)sequence,(unsigned long long)visibility.revision,char('A'+trial-1),unsigned(eligible),unsigned(single),gridWidth,gridHeight,visibility.width,visibility.height);
         const Programs& ps=programs[single];
         const bool coarse=gridWidth!=visibility.width||gridHeight!=visibility.height;
         // Keep the ordinary timing window free of shader-clock probes. The
@@ -165,8 +202,24 @@ public:
             if(!next)throw std::runtime_error("Could not allocate native world optical flux");
             flux=std::move(next);
         }
-        const Parameters p{target.fogColor,{visibility.width,visibility.height,uint32_t(sequence),uint32_t(visibility.revision)},
+        Parameters p{target.fogColor,{visibility.width,visibility.height,uint32_t(sequence),uint32_t(visibility.revision)},
             target.viewProjection,target.origin};
+        if(trial)p.origin[3]=float(trial);
+        const bool replay=trial==3||trial==14;
+        nvrhi::BindingSetHandle replaySet;
+        if(replay){
+            const uint64_t capacity=64+64ull*visibility.width*visibility.height;
+            if(capacity>0x7fffffffull)throw std::runtime_error("Replay extent exceeds addressable scratch");
+            if(!lists||lists->getDesc().byteSize!=capacity){
+                nvrhi::BufferDesc b;b.byteSize=capacity;b.canHaveRawViews=b.canHaveUAVs=true;
+                b.initialState=nvrhi::ResourceStates::UnorderedAccess;b.keepInitialState=true;
+                lists=device->createBuffer(b);if(!lists)throw std::runtime_error("Trial candidate buffer unavailable");
+            }
+            auto desc=coreDesc;
+            for(auto& item:desc.bindings)if(item.slot==4&&item.type==nvrhi::ResourceType::RawBuffer_UAV)item=nvrhi::BindingSetItem::RawBuffer_UAV(4,lists);
+            replaySet=device->createBindingSet(desc,core);if(!replaySet)throw std::runtime_error("Trial candidate binding failed");
+            coreBinding=replaySet.Get();uint32_t zero[4]={};command->writeBuffer(lists,zero,sizeof(zero));
+        }
         command->writeBuffer(constants,&p,sizeof(p));
         using I=nvrhi::BindingSetItem;
         nvrhi::BindingSetDesc d;
@@ -179,22 +232,33 @@ public:
         const auto read=device->createBindingSet(d,consume);
         if(!world||!write||!read)throw std::runtime_error("Could not bind current world shading frame");
         nvrhi::ComputeState state;
+        const auto recordLists=[&](uint32_t w,uint32_t h,const char* label){
+            auto first=p;first.origin[3]=13.f;
+            command->writeBuffer(constants,&first,sizeof(first));
+            const auto pre=RtrGpuProfile::Begin(command,label,-1);
+            command->setComputeState(state);command->dispatch((w+7)/8,(h+7)/8);RtrGpuProfile::End(command,pre);
+            command->setBufferState(lists,nvrhi::ResourceStates::UnorderedAccess);
+            command->writeBuffer(constants,&p,sizeof(p));
+        };
         state.pipeline=sample?ps.timedLighting:ps.lighting;state.bindings={coreBinding,descriptors,world,write};
-        if(coarse){
+        if(coarse&&trial!=8&&trial!=9){
+            if(replay)recordLists(gridWidth,gridHeight,"WorldRecordGridLists");
             const auto scope=RtrGpuProfile::Begin(command,"WorldLighting",-1);
             command->setComputeState(state);command->dispatch((gridWidth+7)/8,(gridHeight+7)/8);
             RtrGpuProfile::End(command,scope);
         }
         command->clearTextureFloat(flux,nvrhi::AllSubresources,nvrhi::Color(0.f));
-        if(recordFlux){
+        if(recordFlux&&trial!=9){
             RtrWorldProgress("flux",sequence,visibility.revision);
-            recordFlux(inputs,world,flux);
+            recordFlux(inputs,world,flux,sample?timing->AuditBuffer():nullptr,trial==7);
         }
         RtrWorldProgress("shade",sequence,visibility.revision);
         state.pipeline=sample?ps.timedShading:ps.shading;state.bindings[3]=read;
+        if(replay)recordLists(visibility.width,visibility.height,"WorldRecordDisplayLists");
         const auto scope=RtrGpuProfile::Begin(command,"WorldShading",-1);
         command->setComputeState(state);command->dispatch((visibility.width+7)/8,(visibility.height+7)/8);
         RtrGpuProfile::End(command,scope);
         if(sample)timing->End(command);
+        if(replay)ReplayCheck(device,command,sequence);
     }
 };

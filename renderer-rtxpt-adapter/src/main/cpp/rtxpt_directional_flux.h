@@ -37,6 +37,7 @@ class RtrDirectionalFlux {
     nvrhi::BindingLayoutHandle layout;
     nvrhi::ComputePipelineHandle deposit,resolve;
     nvrhi::ComputePipelineHandle worldDeposit,worldResolve;
+    nvrhi::ComputePipelineHandle auditDeposit,auditResolve;
     std::array<nvrhi::BufferHandle,PassCount> constants;
     nvrhi::BufferHandle emptyEmitterBuffer,emitterBuffer;
     std::array<RtrCachedBindings,PassCount> bindings;
@@ -181,26 +182,36 @@ public:
     }
 
     void PrepareWorld(nvrhi::IDevice* device,donut::engine::ShaderFactory& factory,
-            nvrhi::IBindingLayout* sourceLayout,nvrhi::IBindingLayout* bindless,nvrhi::IBindingLayout* world){
+            nvrhi::IBindingLayout* sourceLayout,nvrhi::IBindingLayout* bindless,nvrhi::IBindingLayout* world,bool audit=false){
         Prepare(device,factory,sourceLayout,bindless);
-        if(worldDeposit&&worldResolve)return;
+        if(audit?(auditDeposit&&auditResolve):(worldDeposit&&worldResolve))return;
+        // Warm diagnostic pipelines before the supervisor attaches profilers.
+        // No first-use driver work belongs in an instrumented frame.
+        if(!audit){
+            const char* path=std::getenv("RTR_WORLD_AUDIT_PROFILE");
+            if(path&&*path)PrepareWorld(device,factory,sourceLayout,bindless,world,true);
+        }
         const auto create=[&](const char* path){
             nvrhi::ComputePipelineDesc p;p.bindingLayouts={layout,bindless,world};
             p.CS=factory.CreateShader(path,"main",nullptr,nvrhi::ShaderType::Compute);
             if(!p.CS)throw std::runtime_error("Missing precompiled native world optical flux shader");
+            if(audit){std::fprintf(stderr,"WORLD_AUDIT_PSO begin %s\n",path);std::fflush(stderr);}
             auto pipeline=device->createComputePipeline(p);
+            if(audit){std::fprintf(stderr,"WORLD_AUDIT_PSO end %s\n",path);std::fflush(stderr);}
             if(!pipeline)throw std::runtime_error("Could not prepare native world optical flux pipeline");
             return pipeline;
         };
-        worldDeposit=create("app/ProcessingPasses/RtrWorldFluxDeposit.hlsl");
-        worldResolve=create("app/ProcessingPasses/RtrWorldFluxResolve.hlsl");
+        if(audit){auditDeposit=create("app/ProcessingPasses/RtrAuditFluxDeposit.hlsl");auditResolve=create("app/ProcessingPasses/RtrAuditFluxResolve.hlsl");}
+        else{worldDeposit=create("app/ProcessingPasses/RtrWorldFluxDeposit.hlsl");worldResolve=create("app/ProcessingPasses/RtrWorldFluxResolve.hlsl");}
     }
 
     // True when the current camera and TLAS have populated the finest receiver level.
     bool Dispatch(nvrhi::IDevice* device,nvrhi::ICommandList* command,nvrhi::IBindingSet* sceneTable,
             const nvrhi::BindingSetDesc& frameBindings,const float* words,const rtr::optical::DirectionalMediumBounds* media,uint32_t width,uint32_t height,
             bool materialIndependent,nvrhi::ITexture* finiteOutput=nullptr,bool finestGuideReady=false,
-            uint32_t viewportWidth=0,uint32_t viewportHeight=0,uint32_t diagnosticFlags=0,nvrhi::IBindingSet* world=nullptr){
+            uint32_t viewportWidth=0,uint32_t viewportHeight=0,uint32_t diagnosticFlags=0,nvrhi::IBindingSet* world=nullptr,bool audit=false){
+        const auto& activeResolve=world?(audit?auditResolve:worldResolve):resolve;
+        const auto& activeDeposit=world?(audit?auditDeposit:worldDeposit):deposit;
         const bool finite=finiteOutput!=nullptr;
         if(!Prepared()||(finite?triangles.Empty():!media||media->Rows().empty()))return false;
         Parameters params{};
@@ -314,7 +325,7 @@ public:
             command->writeBuffer(constants[ReceiverGuide],&params,sizeof(params));
             desc.bindings[constantIndex]=nvrhi::BindingSetItem::ConstantBuffer(ConstantSlot,constants[ReceiverGuide]);
             auto guide=bindings[ReceiverGuide].Get(device,desc,layout);
-            nvrhi::ComputeState state;state.pipeline=world?worldResolve:resolve;state.bindings={guide,sceneTable};
+            nvrhi::ComputeState state;state.pipeline=activeResolve;state.bindings={guide,sceneTable};
             if(world)state.bindings.push_back(world);
             command->setTextureState(receiverGuide,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
             command->setComputeState(state);command->dispatch((packed.width+7)/8,(packed.height+7)/8);
@@ -325,7 +336,7 @@ public:
             RtrDiagnostics::Scope depositScope(RtrDiagnostics::LightingDirectionalDepositRecord,groups,0,2);
             RtrGpuProfile::Stage depositGpu(command,scope,finite?"FiniteFluxDeposit":"DirectionalFluxDeposit",
                     finite?finiteAxis*finiteAxis:uint64_t(groups)*64,count);
-            state.pipeline=world?worldDeposit:deposit;state.bindings={set,sceneTable};
+            state.pipeline=activeDeposit;state.bindings={set,sceneTable};
             if(world)state.bindings.push_back(world);
             command->setTextureState(passBins,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
             command->setTextureState(exactBins,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
@@ -347,7 +358,7 @@ public:
             command->writeBuffer(constants[MergeLevels],&params,sizeof(params));
             desc.bindings[constantIndex]=nvrhi::BindingSetItem::ConstantBuffer(ConstantSlot,constants[MergeLevels]);
             auto merge=bindings[MergeLevels].Get(device,desc,layout);
-            nvrhi::ComputeState mergeState;mergeState.pipeline=world?worldResolve:resolve;mergeState.bindings={merge,sceneTable};
+            nvrhi::ComputeState mergeState;mergeState.pipeline=activeResolve;mergeState.bindings={merge,sceneTable};
             if(world)mergeState.bindings.push_back(world);
             command->setComputeState(mergeState);command->dispatch((grid.width+7)/8,(grid.height+7)/8);
             command->setTextureState(passBins,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
@@ -356,7 +367,7 @@ public:
         {
             RtrDiagnostics::Scope resolveScope(RtrDiagnostics::LightingDirectionalResolveRecord,width,0,2);
             RtrGpuProfile::Stage resolveGpu(command,scope,finite?"FiniteFluxResolve":"DirectionalFluxResolve",uint64_t(width)*height);
-            state.pipeline=world?worldResolve:resolve;command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
+            state.pipeline=activeResolve;command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
         }
         RtrGpuProfile::End(command,scope);
         return true;

@@ -45,9 +45,14 @@ StructuredBuffer<RtrOpticalTriangleEmitter> t_TriangleEmitters : register(t16);
 
 // Only the isolated DXIL records work. The first 12 bytes belong to the
 // raster owner proof; never touch regional rectangles starting at byte 48.
-#ifdef RTR_FLUX_WORK
+#ifdef RTR_AUDIT_FLUX
 void RtrFluxWork(uint index){
-    if(f.finite.x==0 && (f.finite.y&1u)!=0){
+    uint lanes=WaveActiveCountBits(true);
+    if(WaveIsFirstLane()){uint64_t old;u_Work.InterlockedAdd64(4096+8*((f.finite.x==0?400:424)+index),uint64_t(lanes),old);}
+}
+#elif defined(RTR_FLUX_WORK)
+void RtrFluxWork(uint index){
+    if(index<9u && f.finite.x==0 && (f.finite.y&1u)!=0){
         uint lanes=WaveActiveCountBits(true);
         if(WaveIsFirstLane()){uint unused;u_Work.InterlockedAdd(12u+4u*index,lanes,unused);}
     }
@@ -186,6 +191,9 @@ bool RtrDepositFluxFootprint(float2 pixel,uint2 extent,uint2 offset,float halfWi
             const uint2 tap=uint2(x,y)+offset;
             if(weight>0&&RtrMatchFluxGuide(tap,instance,relativePosition,normal,tolerance)>0){
                 RtrFluxWork(2);
+#ifdef RTR_AUDIT_FLUX
+                if(WaveActiveAllEqual(tap.x)&&WaveActiveAllEqual(tap.y)&&!WaveIsFirstLane())RtrFluxWork(3);
+#endif
 #ifdef RTR_FLUX_WORK
                 if(f.finite.x==0 && (f.finite.y&1u)!=0 && WaveActiveAllEqual(tap.x)&&WaveActiveAllEqual(tap.y)){
                     uint followers=WaveActiveCountBits(true)-1u;
@@ -354,6 +362,9 @@ float2 RtrFluxSamplePair(uint seed)
 
 void RtrDepositTriangleFlux(uint2 cell)
 {
+#ifdef RTR_AUDIT_FLUX
+    RtrFluxWork(0);
+#endif
     const uint lane=cell.x+f.finite.y*cell.y;
     const RtrOpticalTriangleEmitter emitter=t_TriangleEmitters[lane%f.finite.x];
     if(emitter.originReach.w<=g.gi.z||!any(emitter.fluxPerSample.xyz>0))return;
@@ -537,6 +548,10 @@ float3 RtrPlanarDirectionalSource(RtrReceiver receiver,RtrDielectricStack stack,
 
 void RtrResolveDirectionalFlux(uint2 pixel)
 {
+#ifdef RTR_AUDIT_FLUX
+    if(f.grid.z==1)RtrFluxWork(9);
+    if(f.grid.z==2)RtrFluxWork(10);
+#endif
     [branch]if(f.grid.z==1){RtrPrepareFluxReceiver(pixel);return;}
     [branch]if(f.grid.z==2){RtrMergeDirectionalLevels(pixel);return;}
     if(any(pixel>=g.grid.xy))return;
@@ -556,6 +571,11 @@ void RtrResolveDirectionalFlux(uint2 pixel)
         exact=RtrOpticalFluxLoad(u_ExactFlux,pixel);
     const bool separateAlbedo=RtrMaterialIndependentDiffuse();
     const bool analyticDirectional=f.finite.x==0;
+#ifdef RTR_AUDIT_FLUX
+    RtrFluxWork(11);
+    if(taps.nonzero==0&&!any(exact))RtrFluxWork(12);
+    if(any(exact))RtrFluxWork(13);
+#endif
     if(!analyticDirectional&&taps.nonzero==0&&!any(exact))return;
     RtrFluxWork(7);
 #ifdef RTR_WORLD_FLUX
@@ -564,6 +584,9 @@ void RtrResolveDirectionalFlux(uint2 pixel)
     if(!RtrTrace(g.cameraNear.xyz,RtrFluxCameraRay(center),1e20,RtrReceiverRole,receiver))return;
 #endif
     if(analyticDirectional&&receiver.diffuseWeight<=0)return;
+#ifdef RTR_AUDIT_FLUX
+    RtrFluxWork(14);
+#endif
     const float3 relativePosition=receiver.position-g.cameraNear.xyz;
     // Reconstruct irradiance on the visible receiver plane, then apply the
     // output pixel's own material when the requested signal includes albedo.
@@ -573,11 +596,17 @@ void RtrResolveDirectionalFlux(uint2 pixel)
     if(any(exact))flux+=RtrOpticalFluxResolve(exact,f.inverseScale.xyz,
         RtrFluxWorldPixelArea(float2(pixel),float2(1,1),relativePosition,receiver.geometricNormal));
     [branch]if(analyticDirectional){
+#ifdef RTR_AUDIT_FLUX
+        if(any(flux>0))RtrFluxWork(15);
+#endif
         const uint sourceSplit=f.finite.w>>1;
         flux+=RtrStraightDirectionalSource(receiver,0,sourceSplit);
         flux+=RtrStraightDirectionalSource(receiver,sourceSplit,f.finite.z);
         RtrDielectricStack medium;
         if(RtrFindPlanarReceiverMedium(receiver,medium)){
+#ifdef RTR_AUDIT_FLUX
+            RtrFluxWork(16);
+#endif
             flux+=RtrPlanarDirectionalSource(receiver,medium,0,sourceSplit);
             flux+=RtrPlanarDirectionalSource(receiver,medium,sourceSplit,f.finite.z);
         }
@@ -586,6 +615,9 @@ void RtrResolveDirectionalFlux(uint2 pixel)
     const float3 albedo=separateAlbedo?float3(1,1,1):receiver.albedo;
     float3 radiance=flux*(albedo*(inversePi*receiver.diffuseWeight))*receiver.visibility*(1-receiver.fog);
     if(!all(isfinite(radiance)))return;
+#ifdef RTR_AUDIT_FLUX
+    if(!any(radiance>0))RtrFluxWork(17);
+#endif
     if(any(radiance>0)){RtrFluxWork(8);}
     float4 value=u_Indirect[pixel];
     u_Indirect[pixel]=float4(min(value.rgb+max(radiance,0),65504),receiver.opacity);

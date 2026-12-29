@@ -489,6 +489,9 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent,float2 subpixel
                 if(primary&&scatter.totalInternalReflection)rtrPrimaryTir=true;
 #endif
                 bool reflect=reflectance>=transmittance;
+#ifdef RTR_WORLD_AUDIT
+                AuditOne(reflect?339u:340u);if(scatter.totalInternalReflection)AuditSum(341,1);
+#endif
                 if(work==1)rtrEntryPlane=float4(outward,dot(outward,ray.Origin-g.cameraNear.xyz));
 #if RTR_DIELECTRIC_PASS == 3
                 if(work==1&&!immersed&&!reflect&&hit.entering&&crossed.count==1&&
@@ -556,6 +559,9 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent,float2 subpixel
                     deferredPath=next.path;
 #endif
                     deferred[deferredCount++]=next;
+#ifdef RTR_WORLD_AUDIT
+                    AuditOne(reflect?342u:343u);
+#endif
                 }
                 ray.Direction=normalize(reflect?scatter.reflectedDirection:scatter.transmittedDirection);
                 power*=max(reflectance,transmittance);
