@@ -12,6 +12,70 @@
 
 RWStructuredBuffer<RtrWorldEvidence> u_WorldEvidence : register(u0,space6);
 
+// Two opaque triangles may form one sheet only across a complete shared
+// edge. Opposite winding across the edge and parallel face normals exclude
+// overlaps and folds. Use actual corners (mesh seams can duplicate indices).
+bool RtrWorldJoined(uint3 a,uint3 b){
+    if(any(a.xy!=b.xy)||a.z==b.z)return false;
+    uint gi=t_Instances[a.x].firstGeometryIndex+a.y;
+    RtrGeometryAttributes attrs=t_GeometryBaselines[gi];
+    if(a.z>=attrs.triangles||b.z>=attrs.triangles||RtrSurfaceIndex(attrs,a.z)!=RtrSurfaceIndex(attrs,b.z))return false;
+    GeometryData geom=t_Geometry[gi];
+    ByteAddressBuffer ib=t_Buffers[NonUniformResourceIndex(geom.indexBufferIndex)];
+    ByteAddressBuffer vb=t_Buffers[NonUniformResourceIndex(geom.vertexBufferIndex)];
+    uint3 ai=ib.Load3(geom.indexOffset+12*a.z),bi=ib.Load3(geom.indexOffset+12*b.z);
+    float3 p[3],q[3];
+    [unroll]for(uint j=0;j<3;j++){
+        p[j]=RtrPosition(vb,geom,ai[j]);q[j]=RtrPosition(vb,geom,bi[j]);
+    }
+    float3 n=cross(p[1]-p[0],p[2]-p[0]),m=cross(q[1]-q[0],q[2]-q[0]);
+    if(!(dot(normalize(n),normalize(m))>.99999))return false;
+    bool edge=false;
+    [unroll]for(uint i=0;i<3;i++)[unroll]for(uint k=0;k<3;k++)
+        edge|=all(p[i]==q[(k+1)%3])&&all(p[(i+1)%3]==q[k]);
+    return edge;
+}
+
+// Keep the centre and one additional connected component. The membership
+// mask is a proof, not a hint: unknown, disconnected and layered pixels go
+// through the same full integrator in the display pass.
+uint RtrWorldComponents(uint2 lo,uint2 hi,uint2 center,uint3 owner,out uint second,out uint secondOwner,out bool joined){
+    uint own=0,other=0;uint3 candidate=RtrWorldNull;joined=false;
+    second=secondOwner=0;
+    [loop]for(uint y=lo.y;y<=hi.y;y++)[loop]for(uint x=lo.x;x<=hi.x;x++){
+        uint2 pixel=uint2(x,y);uint3 id=t_WorldIds[pixel].xyz;
+        if(id.x==RtrWorldNull||t_WorldHeads[pixel]!=RtrWorldNull)continue;
+        uint bit=RtrWorldBit(pixel-lo);
+        if(all(id==owner))own|=bit;
+        else{
+            if(candidate.x==RtrWorldNull)candidate=id;
+            if(all(id==candidate))other|=bit;
+        }
+    }
+    uint root=RtrWorldBit(center-lo);
+    uint primary=RtrWorldLinked(own,root);
+    if(!other)return primary;
+    if(all(candidate.xy==owner.xy)&&RtrWorldJoined(owner,candidate)){
+        uint combined=RtrWorldLinked(own|other,root);
+        if((combined&other)!=0){joined=true;return combined;}
+    }
+    // Pick the largest remaining component. A singleton is cheaper to
+    // evaluate directly at display resolution and needs no stored packet.
+    [loop]while(countbits(other)>1){
+        uint component=RtrWorldLinked(other,1u<<firstbitlow(other));other^=component;
+        if(countbits(component)>max(1u,countbits(second)))second=component;
+    }
+    if(second){
+        uint best=0xffffffffu;
+        [loop]for(uint left=second;left;left&=left-1u){
+            uint k=firstbitlow(left);int2 d=int2(lo+RtrWorldOffset(k))-int2(center);
+            uint distance=uint(d.x*d.x+d.y*d.y);
+            if(distance<best){best=distance;secondOwner=k;}
+        }
+    }
+    return primary;
+}
+
 // The footprint belongs to this receiver, not to the caster alpha policy.
 // Intersect opposite cell edges with its plane. Reject grazing/horizon
 // crossings instead of inventing a world-space tolerance or borrowing a ray.
@@ -62,17 +126,32 @@ void main(uint2 cell:SV_DispatchThreadID){
     }else AuditSum(388,1);
     if(s.ids.x==RtrWorldNull)AuditSum(15,1);else if(t_WorldHeads[pixel]!=RtrWorldNull)AuditSum(16,1);else AuditSum(17,1);
 #endif
+    uint2 lo=RtrWorldCellBegin(cell),hi=RtrWorldCellBegin(cell+1u)-1u;
+    uint secondaryMask=0,secondaryLane=0,primaryMask=0;
+    bool joined=false;
+    RtrWorldEvidence primaryPacket=(RtrWorldEvidence)0;
+    [loop]for(uint bank=0;bank<2;++bank){
+    if(bank!=0){
+        if(secondaryMask==0)break;
+        pixel=lo+RtrWorldOffset(secondaryLane);s=RtrWorldOpaqueLayer(pixel);
+        packet=(RtrWorldEvidence)0;
+    }
     // A single opaque centre is always eligible for its exact output pixel;
     // only a proven continuous cell obtains a shared footprint integral.
     if(s.ids.x!=RtrWorldNull&&t_WorldHeads[pixel]==RtrWorldNull){
         RTR_TIME_BEGIN(scan,rtrTimingLane)
-        uint2 lo=RtrWorldCellBegin(cell),hi=RtrWorldCellBegin(cell+1u)-1u;
         const bool exact=all(lo==hi);
-        bool same=all(hi-lo<16u);
+        bool same=bank==0&&all(hi-lo<16u);
 #ifdef RTR_WORLD_AUDIT
         AuditU(28,uint4(lo,hi));if(!same)AuditSum(18,1);if(exact)AuditSum(19,1);
 #endif
-        [loop]for(uint y=lo.y;y<=hi.y&&same;++y)
+        if(!exact&&bank==0&&RtrWorldSecondBank()){
+            primaryMask=RtrWorldComponents(lo,hi,pixel,s.ids.xyz,secondaryMask,secondaryLane,joined);
+            same=!joined&&countbits(primaryMask)==(hi.x-lo.x+1)*(hi.y-lo.y+1);
+#ifdef RTR_WORLD_AUDIT
+            AuditSum(450,1);AuditSum(451,uint(joined));AuditSum(452,uint(secondaryMask!=0));
+#endif
+        }else [loop]for(uint y=lo.y;y<=hi.y&&same;++y)
             [loop]for(uint x=lo.x;x<=hi.x;++x){
                 uint2 tap=uint2(x,y);
 #ifdef RTR_WORLD_AUDIT
@@ -100,14 +179,17 @@ void main(uint2 cell:SV_DispatchThreadID){
 #else
         if(RtrWorldLoad(s,direction,r)){
 #endif
-            bool share=!exact&&same&&RtrWorldCanShare(r);
+            uint component=bank==0?primaryMask:secondaryMask;
+            bool subset=!same&&countbits(component)>1;
+            bool share=!exact&&(same||subset)&&RtrWorldCanShare(r);
+            if(bank!=0&&!share)break;
 #ifdef RTR_WORLD_AUDIT
             // Test even short-circuited predicates independently; never write
             // the diagnostic classification into the real packet.
             uint geomIndex=t_Instances[r.instance].firstGeometryIndex+r.geometry;
             RtrGeometryAttributes attrs=t_GeometryBaselines[geomIndex];
             MaterialConstants mat=RtrMaterial(t_Geometry[geomIndex],r.primitive,attrs);
-            uint reject=uint(exact)|(uint(!same)<<1)|(uint(r.opacity!=1)<<2)|(uint(r.transmission!=0)<<3)|
+            uint reject=uint(exact)|(uint(!same&&!subset)<<1)|(uint(r.opacity!=1)<<2)|(uint(r.transmission!=0)<<3)|
                 (uint(r.reliefTexture>=0)<<4)|(uint(r.porosity>=0)<<5)|(uint((r.coverageTraits&RtrPointEdgeReceiver)==0)<<6)|
                 (uint(dot(r.normal,r.geometricNormal)<.99999)<<7)|(uint((mat.flags&MaterialFlags_UseNormalTexture)!=0)<<8)|
                 (uint((mat.flags&MaterialFlags_UseMetalRoughOrSpecularTexture)!=0)<<9)|
@@ -131,10 +213,18 @@ void main(uint2 cell:SV_DispatchThreadID){
 #ifdef RTR_WORLD_TRIAL
             if(WorldTrial()!=8&&WorldTrial()!=9)
 #endif
-            packet=RtrWorldEvaluate(r,pixel,!share);
+            packet=RtrWorldEvaluate(r,pixel,!share||subset);
             packet.ownerFlags.w|=RtrWorldOpaque;
             if(share){
                 packet.ownerFlags.w|=RtrWorldSupport;
+                if(subset){
+                    uint representative=bank==0?firstbitlow(RtrWorldBit(pixel-lo)):secondaryLane;
+                    packet.ownerFlags.w|=RtrWorldSubset|(representative<<8)|(component<<16);
+                    if(joined&&bank==0)packet.ownerFlags.w|=RtrWorldJoinedEdge;
+#ifdef RTR_WORLD_AUDIT
+                    AuditSum(453+bank,1);
+#endif
+                }
                 packet.support=float4(r.normal,radius);
 #ifdef RTR_WORLD_AUDIT
                 AuditF(20,float4(spanX,rtrCoverageFiltering));AuditF(21,float4(spanY,0));AuditSum(224,1);
@@ -144,6 +234,13 @@ void main(uint2 cell:SV_DispatchThreadID){
             }
         }
     }
+    if(bank==0)primaryPacket=packet;
+    else if((packet.ownerFlags.w&RtrWorldSupport)!=0){
+        u_WorldEvidence[address+g.grid.x*g.grid.y]=packet;
+        primaryPacket.ownerFlags.w|=RtrWorldExtra;
+    }
+    }
+    packet=primaryPacket;
     u_WorldEvidence[address]=packet;
 #ifdef RTR_WORLD_AUDIT
     AuditU(32,packet.ownerFlags);AuditF(33,packet.direct);AuditF(34,packet.indirect);AuditF(35,packet.specular);AuditF(36,packet.support);

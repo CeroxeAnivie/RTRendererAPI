@@ -2143,7 +2143,8 @@ public:
                 }
                 const bool guide=runDirectionalFlux&&!omitDirectional&&directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),
                     fluxBindings,constants.words.data(),&directionalMedia,width,height,true,nullptr,false,
-                    worldVisibility->width,worldVisibility->height,0,input,audit!=nullptr);
+                    worldVisibility->width,worldVisibility->height,0,input,audit!=nullptr,
+                    directionalBoundsSynchronized&&directionalMedia.Rows().size()==mediumTraversalCount);
                 if(runFiniteFlux)directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),fluxBindings,
                     constants.words.data(),nullptr,width,height,true,output,guide,worldVisibility->width,worldVisibility->height,0,input,audit!=nullptr);
             };

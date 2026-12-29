@@ -66,18 +66,38 @@ RtrWorldEvidence RtrWorldRead(RtrReceiver r,uint2 pixel,bool opaque){
         RTR_TIME_BEGIN(packetTime,rtrTimingLane)
 #endif
         RtrWorldEvidence e=t_WorldEvidence[RtrWorldEvidenceIndex(cell)];
+        bool extra=false;
+        if((e.ownerFlags.w&RtrWorldExtra)!=0&&any(e.ownerFlags.xyz!=uint3(r.instance,r.geometry,r.primitive))){
+            e=t_WorldEvidence[RtrWorldEvidenceIndex(cell)+g.grid.x*g.grid.y];
+            extra=true;
+#ifdef RTR_WORLD_AUDIT
+            ++auditEvidence;AuditSum(455,1);
+#endif
+        }
+        bool subset=(e.ownerFlags.w&RtrWorldSubset)!=0;
+        bool member=true,edge=false;
+        if(subset){
+            uint2 lo=RtrWorldCellBegin(cell);
+            center=lo+RtrWorldOffset((e.ownerFlags.w>>8)&15u);
+            member=((e.ownerFlags.w>>16)&RtrWorldBit(pixel-lo))!=0;
+            edge=member&&(e.ownerFlags.w&RtrWorldJoinedEdge)!=0&&all(e.ownerFlags.xy==uint2(r.instance,r.geometry))&&e.ownerFlags.z!=r.primitive;
+            // The producer proved connectivity. Recheck the actual local
+            // material/coverage at consumption; never infer it from one texel.
+            if(member&&any(pixel!=center))member=RtrWorldCanShare(r);
+        }
 #ifdef RTR_WORLD_AUDIT
         RTR_TIME_END(packetTime,WorldPacket) ++auditEvidence;
         AuditU(32,e.ownerFlags);AuditF(33,e.direct);AuditF(34,e.indirect);AuditF(35,e.specular);AuditF(36,e.support);
         uint why=(e.ownerFlags.w&RtrWorldCurrent)==0?64u:(e.ownerFlags.w&RtrWorldOpaque)==0?65u:
-            e.ownerFlags.x!=r.instance?66u:e.ownerFlags.y!=r.geometry?67u:e.ownerFlags.z!=r.primitive?68u:69u;
+            e.ownerFlags.x!=r.instance?66u:e.ownerFlags.y!=r.geometry?67u:!member||(e.ownerFlags.z!=r.primitive&&!edge)?68u:69u;
         auditReason=why;AuditOne(why);AuditU(28,uint4(center,why,RtrWorldEvidenceIndex(cell)));
         if(any(RtrWorldCell(center)!=cell))AuditSum(14,1);
         AuditWave(166,why==69);
 #endif
-        if(RtrWorldOwner(e,r,RtrWorldCurrent|RtrWorldOpaque)){
+        if(member&&(edge||RtrWorldOwner(e,r,RtrWorldCurrent|RtrWorldOpaque))){
             if(all(center==pixel)){
 #ifdef RTR_WORLD_AUDIT
+                if(extra)AuditSum(456,1);
                 auditRoute=2;AuditSum(70,1);AuditWork(155);
                 if(rtrTimingLane)AuditSum(156,RtrTimingClock()-lookupStart);
 #endif
@@ -104,6 +124,16 @@ RtrWorldEvidence RtrWorldRead(RtrReceiver r,uint2 pixel,bool opaque){
 #endif
             if((e.ownerFlags.w&RtrWorldSupport)!=0&&centerDistance>0&&length(shift)<=e.support.w&&
                 dot(e.support.xyz,r.normal)>.99999&&all(abs(baseline-r.baseline)<.008)){
+                if(subset){
+                    // Partial footprints cannot serve as interpolation bridges.
+                    // Keep the native display pixel's material, depth and ID.
+                    e.ownerFlags.z=r.primitive;
+#ifdef RTR_WORLD_AUDIT
+                    auditRoute=3;AuditSum(77,1);AuditSum(457,uint(!extra));AuditSum(458,uint(extra));if(edge)AuditSum(459,1);
+#endif
+                    RTR_TIME_END(lookup,WorldSupportHit)
+                    return e;
+                }
 #ifdef RTR_WORLD_AUDIT
                 RTR_TIME_BEGIN(neighborTime,rtrTimingLane) ++auditEvidence;
 #endif
@@ -117,9 +147,9 @@ RtrWorldEvidence RtrWorldRead(RtrReceiver r,uint2 pixel,bool opaque){
                     AuditSum(389,1);
 #endif
                     uint4 link=t_WorldEvidence[RtrWorldEvidenceIndex(uint2(nearCell.x,cell.y))].ownerFlags;
-                    connected=all(link.xyz==e.ownerFlags.xyz)&&(link.w&RtrWorldSupport)!=0;
+                    connected=all(link.xyz==e.ownerFlags.xyz)&&(link.w&(RtrWorldSupport|RtrWorldSubset))==RtrWorldSupport;
                 }
-                bool same=connected&&RtrWorldOwner(n,r,RtrWorldCurrent|RtrWorldSupport|RtrWorldOpaque)&&RtrWorldSignalAgreement(e,n);
+                bool same=connected&&(n.ownerFlags.w&RtrWorldSubset)==0&&RtrWorldOwner(n,r,RtrWorldCurrent|RtrWorldSupport|RtrWorldOpaque)&&RtrWorldSignalAgreement(e,n);
                 float weight=saturate(length(float2(pixel)-float2(center))/
                     max(1,length(float2(RtrWorldCenter(uint2(nearCell)))-float2(center))));
 #ifdef RTR_WORLD_AUDIT

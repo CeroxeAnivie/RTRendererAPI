@@ -1843,6 +1843,40 @@ bool RtrRegionLookup(float3 position,out uint start,out uint count)
 #ifdef RTR_ORDERED_CHANNEL_LIGHTS
 #include "RtrOrderedChannelLights.hlsli"
 #endif
+#if defined(RTR_WORLD_RECEIVER) && RTR_MAX_COMPOSITION == 2 && RTR_LIGHT_GROUP_CAPACITY == 1 && !defined(RTR_CONTOUR_LIGHT_SET)
+#define RTR_WORLD_WAVE_ROOTS
+// One lane per regional root. The distance to the Wave AABB is a lower
+// bound for every receiver, including discontinuous and reordered pixels.
+// Collect leaf *nodes*, not a winner or visibility result. A packet is
+// accepted atomically before any colour, coverage or shadow side effects.
+bool RtrWorldCollectLeaves(uint root,float3 lo,float3 hi,bool l1,out uint4 leaves,out uint n){
+    leaves=0xffffffffu;n=0;
+    uint next=root,depth=0,pending=0;
+    [loop]for(uint i=0;i<32;++i){
+        RtrNode node=t_SourceTree[next];
+        float3 delta=max(0,max(node.lower.xyz-hi,lo-node.left.xyz));
+        float radius=node.upper.z;
+        bool possible=radius>0&&(l1?dot(delta,float3(1,1,1))<=radius*1.000008:
+            dot(delta,delta)<=radius*radius*1.000008);
+        if(possible){
+            if(node.upper.w<0){
+                if(depth>=31)return false;
+                pending|=1u<<depth;++depth;next=uint(node.left.w);continue;
+            }
+            if(n==4)return false;
+            leaves[n++]=next;
+        }
+        if(!pending)return true;
+        uint parent=asuint(node.right.z)&0x7fffffffu;
+        [loop]while(depth){
+            uint bit=1u<<--depth;RtrNode ancestor=t_SourceTree[parent];
+            if(pending&bit){pending^=bit;next=uint(ancestor.lower.w);++depth;break;}
+            parent=asuint(ancestor.right.z)&0x7fffffffu;
+        }
+    }
+    return false;
+}
+#endif
 void RtrSparseLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3 dynamic,out bool staticCovered,bool needDynamic=true,bool primary=false,bool needStaticCoverage=false,bool hostTargetOnly=false)
 {
     local=dynamic=0;staticCovered=false;uint count=uint(t_Sources[0].position.x);if(count==0)return;
@@ -1918,7 +1952,7 @@ void RtrSparseLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3
 #ifdef RTR_ORDERED_CHANNEL_LIGHTS
     RtrOrderedChannels(receiver,count,found,start,regionalCount,separateDynamic,bounded,linearL1,
         allSources,dynamicSources,staticCovered,needStaticCoverage,hostChannelMax);
-#elif defined(RTR_CONTOUR_LIGHT_SET) || defined(RTR_WORLD_OPTICAL_LIBRARY)
+#elif defined(RTR_CONTOUR_LIGHT_SET) || defined(RTR_WORLD_OPTICAL_LIBRARY) || defined(RTR_WORLD_WAVE_ROOTS)
 #ifdef RTR_CONTOUR_LIGHT_SET
     found=found&&!rtrUseContourLights;
 #endif
@@ -1928,8 +1962,41 @@ void RtrSparseLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3
     const uint globalCount=uint(t_Sources[0].extent.y),base=uint(t_Sources[0].cone.z);
     if(found){RtrCount(7);if(regionalCount==0)RtrCount(8);roots=globalCount+regionalCount;}
     else {RtrCount(9);}
-    [loop]for(uint i=0;i<roots;i++){
+    uint tasks=roots;
+#ifdef RTR_WORLD_WAVE_ROOTS
+    uint active=WaveActiveCountBits(true),rank=WavePrefixCountBits(true);
+    // The ballot is one word. Other widths, heterogeneous regions, secondary
+    // and coverage-sensitive queries keep the original ordered traversal.
+    bool packet=WaveGetLaneCount()<=32&&active>=8&&WaveActiveAllEqual(start)&&WaveActiveAllEqual(regionalCount)&&
+        WaveActiveAllTrue(primary&&found&&roots>0&&roots<=active&&!rtrCoverageFiltering&&!rtrWatchLocal&&all(isfinite(receiver.position)));
+    uint4 leaves=0xffffffffu;uint owners=0,offset=0;
+    [branch]if(packet){
+        float3 lo=WaveActiveMin(receiver.position),hi=WaveActiveMax(receiver.position);
+        uint n=0;bool valid=true;
+        if(rank<roots){
+            uint node=RtrRegionWord(base,rank<globalCount?rank:start+rank-globalCount);
+            valid=RtrWorldCollectLeaves(node,lo,hi,linearL1,leaves,n);
+        }
+        uint total=WaveActiveSum(n);
+        packet=WaveActiveAllTrue(valid)&&total<=12;
+        owners=WaveActiveBallot(n!=0).x;
+        if(packet)tasks=total;
+#ifdef RTR_WORLD_AUDIT
+        if(WaveIsFirstLane()){AuditSum(460,1);AuditSum(packet?461u:462u,1);if(packet)AuditSum(463,total);}
+#endif
+    }
+#endif
+    [loop]for(uint i=0;i<tasks;i++){
         uint root=uint(t_Sources[0].position.y);
+#ifdef RTR_WORLD_WAVE_ROOTS
+        if(packet){
+            // All participants execute the same sequence of broadcasts. The
+            // owner is an active lane even if its own receiver rejects a leaf.
+            uint4 batch=WaveReadLaneAt(leaves,firstbitlow(owners));
+            root=batch[offset];offset++;
+            if(offset==4||batch[min(offset,3u)]==0xffffffffu){owners&=owners-1;offset=0;}
+        }else
+#endif
         if(found){bool globalRoot=i<globalCount;root=RtrRegionWord(base,globalRoot?i:start+i-globalCount);
             RtrCount(10);if(globalRoot)RtrCount(11);}
         RtrTraverseSparse(receiver,root,count,separateDynamic,bounded,linearL1,allSources,dynamicSources,staticCovered,needStaticCoverage,hostChannelMax);

@@ -183,7 +183,12 @@ public:
             if(!timedSet)throw std::runtime_error("World timing bindings unavailable");
             coreBinding=timedSet.Get();
         }
-        const uint64_t bytes=(coarse?uint64_t(gridWidth)*gridHeight:1ull)*EvidenceStride;
+        // Two banks only when bounded, multi-pixel groups can actually fit.
+        // Keep the full-resolution direct path independent of both banks.
+        const uint64_t cells=uint64_t(gridWidth)*gridHeight;
+        const bool secondary=coarse&&cells<=uint64_t(visibility.width)*visibility.height/2&&
+            (visibility.width+gridWidth-1)/gridWidth<=4&&(visibility.height+gridHeight-1)/gridHeight<=4;
+        const uint64_t bytes=(coarse?cells*(secondary?2:1):1ull)*EvidenceStride;
         if(evidenceBytes!=bytes){
             nvrhi::BufferDesc b;
             b.byteSize=bytes;b.structStride=EvidenceStride;b.canHaveUAVs=true;

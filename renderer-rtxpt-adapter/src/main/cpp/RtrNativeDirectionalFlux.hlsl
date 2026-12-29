@@ -25,18 +25,75 @@ struct RtrDirectionalFluxJob {
     uint4 extentSeed;
     int4 lattice;
 };
+struct RtrMediumProjection {
+    float4 u,v,scale;
+    uint4 bits[32];
+};
 struct RtrDirectionalFluxParameters {
     row_major float4x4 worldToClip;
     float4 scale,inverseScale;
     RtrDirectionalFluxJob jobs[32]; // two sources, at most 16 emission tiles each
     uint4 finite;
     uint4 grid; // finest bin extent, resolve phase, column packing
+#ifdef RTR_WORLD_FLUX
+    RtrMediumProjection coverage[5];
+#endif
 };
 struct RtrOpticalTriangleEmitter {
     float4 originReach,edgeU,edgeV,normal,fluxPerSample;
     uint4 volumeSlots;
 };
 ConstantBuffer<RtrDirectionalFluxParameters> f : register(b1);
+#ifdef RTR_WORLD_FLUX
+float3 RtrFluxCameraRay(float2 pixel);
+// Always keep uncertain paths. A straight ray must intersect a medium
+// before it can contribute. Bent paths are tested only at their *origin*.
+bool RtrMayReachMedium(uint index,float3 p){
+    float4 scale=f.coverage[index].scale;
+    if(scale.z!=1||!all(isfinite(p))||max(abs(p.x),max(abs(p.y),abs(p.z)))*4e-6>scale.w)return true;
+    float4 u=f.coverage[index].u,v=f.coverage[index].v;
+    float2 cell=(float2(dot(p,u.xyz),dot(p,v.xyz))-float2(u.w,v.w))*scale.xy;
+    if(!all(isfinite(cell)))return true;
+    if(any(cell<0)||any(cell>=64))return false;
+    uint2 xy=uint2(cell);
+    uint word=xy.y*2+(xy.x>>5);
+    return (f.coverage[index].bits[word>>2][word&3]&(1u<<(xy.x&31)))!=0;
+}
+
+// Use the same triangle, interpolation and facing as RtrLoad. This gate
+// must not infer an RT hit from the host's reversed depth or a previous view.
+bool RtrFluxPaths(float2 center,out uint paths){
+    paths=7;
+    uint2 pixel=min(uint2(center*world.view.xy/g.grid.xy),world.view.xy-1);
+    uint4 id=t_WorldIds[pixel];if(id.x==RtrWorldNull)return false;
+    float2 bary=t_WorldBary[pixel];float3x4 inverse;
+    if(!all(isfinite(bary))||any(bary<-.0001)||bary.x+bary.y>1.0001||id.w>asuint(1.f)||!RtrWorldInverse(id.x,inverse))return true;
+    InstanceData inst=t_Instances[id.x];GeometryData geom=t_Geometry[inst.firstGeometryIndex+id.y];
+    ByteAddressBuffer indices=t_Buffers[NonUniformResourceIndex(geom.indexBufferIndex)];
+    ByteAddressBuffer vertices=t_Buffers[NonUniformResourceIndex(geom.vertexBufferIndex)];
+    uint3 tri=indices.Load3(geom.indexOffset+id.z*12);
+    float3 a=RtrPosition(vertices,geom,tri.x),b=RtrPosition(vertices,geom,tri.y),c=RtrPosition(vertices,geom,tri.z);
+    precise float3 localHit=a+(bary.x*(b-a)+bary.y*(c-a));
+    float3 p=mul(inst.transform,float4(localHit,1)),delta=p-g.cameraNear.xyz;
+    if(!isfinite(length(delta))||!(dot(delta,RtrFluxCameraRay(center))>0))return true;
+    float3 normal=RtrNormalize(cross(mul((float3x3)inst.transform,b-a),mul((float3x3)inst.transform,c-a)));
+    if(!all(isfinite(normal))||dot(normal,normal)<.99)return true;
+    float facing=dot(normal,RtrNormalize(delta));if(abs(facing)<1.e-5)return true;
+    if(facing>0)normal=-normal;
+    uint split=f.finite.w>>1;
+    bool first=split>0&&dot(f.jobs[0].direction.xyz,normal)<1e-6;
+    bool second=split<f.finite.z&&dot(f.jobs[min(split,31u)].direction.xyz,normal)<1e-6;
+    if(!first&&!second){paths=0;return false;}
+    paths=0;
+    if(first&&RtrMayReachMedium(0,p))paths|=1;
+    if(second&&RtrMayReachMedium(1,p))paths|=2;
+    // The reverse planar query starts along the actual receiver normal.
+    // Oblique normals cannot be rejected by any axis projection.
+    uint axis=all(normal.yz==0)?2:all(normal.xz==0)?3:all(normal.xy==0)?4:5;
+    if(axis==5||RtrMayReachMedium(min(axis,4u),p))paths|=4;
+    return paths!=0;
+}
+#endif
 bool RtrMaterialIndependentDiffuse(){return (f.finite.w&1u)!=0;}
 RWTexture2DArray<uint> u_Flux : register(u16);
 RWTexture2DArray<uint> u_FluxGuide : register(u18);
@@ -351,6 +408,14 @@ void RtrDepositDirectionalFlux(uint group,uint2 lane)
     const int2 latticeCell=f.jobs[source].lattice.xy+int2(cell);
     RayDesc ray=RtrEmitDirectionalLatticeFlux(originReach.xyz,stepXArea.xyz,f.jobs[source].stepY.xyz,
         f.jobs[source].direction.xyz,latticeCell,extentSeed.z,g.gi.z,originReach.w);
+#ifdef RTR_WORLD_FLUX
+    if(!RtrMayReachMedium(uint(source>=(f.finite.w>>1)),ray.Origin)){
+#ifdef RTR_AUDIT_FLUX
+        RtrFluxWork(18);
+#endif
+        return;
+    }
+#endif
     RtrDepositOpticalFlux(ray,f.jobs[source].fluxPerArea.xyz,stepXArea.w,RtrDielectricEmptyStack(),false);
 }
 
@@ -577,6 +642,19 @@ void RtrResolveDirectionalFlux(uint2 pixel)
     if(any(exact))RtrFluxWork(13);
 #endif
     if(!analyticDirectional&&taps.nonzero==0&&!any(exact))return;
+    uint paths=7;
+#ifdef RTR_WORLD_FLUX
+    // Empty deposited bins alone cannot eliminate straight or planar light.
+    // A nonempty bin also keeps off-screen refracted paths unconditionally.
+    [branch]if(analyticDirectional&&taps.nonzero==0&&!any(exact)){
+        if(!RtrFluxPaths(center,paths)){
+#ifdef RTR_AUDIT_FLUX
+            RtrFluxWork(19);
+#endif
+            return;
+        }
+    }
+#endif
     RtrFluxWork(7);
 #ifdef RTR_WORLD_FLUX
     if(!RtrWorldFluxReceiver(center,RtrFluxCameraRay(center),receiver))return;
@@ -600,15 +678,17 @@ void RtrResolveDirectionalFlux(uint2 pixel)
         if(any(flux>0))RtrFluxWork(15);
 #endif
         const uint sourceSplit=f.finite.w>>1;
-        flux+=RtrStraightDirectionalSource(receiver,0,sourceSplit);
-        flux+=RtrStraightDirectionalSource(receiver,sourceSplit,f.finite.z);
+        if(paths&1)flux+=RtrStraightDirectionalSource(receiver,0,sourceSplit);
+        if(paths&2)flux+=RtrStraightDirectionalSource(receiver,sourceSplit,f.finite.z);
         RtrDielectricStack medium;
+        if((paths&4)!=0){
         if(RtrFindPlanarReceiverMedium(receiver,medium)){
 #ifdef RTR_AUDIT_FLUX
             RtrFluxWork(16);
 #endif
             flux+=RtrPlanarDirectionalSource(receiver,medium,0,sourceSplit);
             flux+=RtrPlanarDirectionalSource(receiver,medium,sourceSplit,f.finite.z);
+        }
         }
     }
     const float inversePi=0.3183098861837907f;

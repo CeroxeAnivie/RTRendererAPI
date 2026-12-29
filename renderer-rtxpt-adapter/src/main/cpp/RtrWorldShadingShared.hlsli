@@ -22,6 +22,9 @@ static const uint RtrWorldNull=0xffffffffu;
 static const uint RtrWorldOverflow=0xfffffffeu;
 static const uint RtrWorldDirect=1u,RtrWorldIndirect=2u,RtrWorldSpecular=4u;
 static const uint RtrWorldCurrent=8u,RtrWorldSupport=16u,RtrWorldOpaque=32u;
+// Flags[31:16] are a row-major 4x4 connected footprint, [11:8] its
+// representative. Never read bank 1 unless bank 0 advertises it this frame.
+static const uint RtrWorldSubset=64u,RtrWorldExtra=128u,RtrWorldJoinedEdge=4096u;
 struct RtrWorldEvidence {
     uint4 ownerFlags;
     float4 direct;    // gain.rgb, signed directional edge class plus confidence
@@ -34,6 +37,20 @@ uint2 RtrWorldCell(uint2 pixel){return ((2u*pixel+1u)*g.grid.xy)/(2u*world.view.
 uint2 RtrWorldCenter(uint2 cell){return ((2u*cell+1u)*world.view.xy)/(2u*g.grid.xy);}
 uint2 RtrWorldCellBegin(uint2 cell){return (2u*cell*world.view.xy+g.grid.xy-1u)/(2u*g.grid.xy);}
 uint RtrWorldEvidenceIndex(uint2 cell){return cell.x+g.grid.x*cell.y;}
+uint RtrWorldBit(uint2 offset){return 1u<<(offset.x+4*offset.y);}
+uint2 RtrWorldOffset(uint lane){return uint2(lane&3u,lane>>2);}
+uint RtrWorldLinked(uint mask,uint root){
+    uint reached=root&mask;
+    [loop]for(uint i=0;i<15;++i){
+        uint next=mask&(reached|((reached&0x7777u)<<1)|((reached&0xeeeeu)>>1)|(reached<<4)|(reached>>4));
+        if(next==reached)break;
+        reached=next;
+    }
+    return reached;
+}
+bool RtrWorldSecondBank(){
+    return g.grid.x*g.grid.y<=world.view.x*world.view.y/2&&all(world.view.xy<=4*g.grid.xy);
+}
 float2 RtrWorldLightingPosition(uint2 pixel){return (float2(pixel)+.5)*float2(g.grid.xy)/world.view.xy;}
 float4 RtrWorldClip(float3 position){return mul(world.viewProjection,float4(position-world.origin.xyz,1));}
 float3 RtrWorldCameraRay(float2 displayPosition){

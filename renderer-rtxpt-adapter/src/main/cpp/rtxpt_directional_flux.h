@@ -20,14 +20,23 @@ class RtrDirectionalFlux {
         std::array<uint32_t,4> extentSeed{};
         std::array<int32_t,4> lattice{};
     };
+    // One conservative 64x64 bitmap for each light projection and each
+    // axis-aligned normal probe. A zero bit proves a miss, never a hit.
+    struct alignas(16) Projection {
+        dm::float4 u,v; // axis.xyz, minimum
+        dm::float4 scale=dm::float4(0.f); // reciprocal cell size, enabled, padding
+        std::array<uint32_t,128> bits{};
+    };
+    static_assert(sizeof(Projection)==560);
     struct alignas(16) Parameters {
         dm::float4x4 worldToClip;
         dm::float4 scale,inverseScale;
         std::array<Job,MaxJobs> jobs{};
         std::array<uint32_t,4> finite{}; // finite emitter count, finite grid width, directional job count, resolve flags and first source's job count
         std::array<uint32_t,4> grid{}; // finest bin extent, resolve phase, column packing
+        std::array<Projection,5> coverage{};
     };
-    static_assert(sizeof(Job)==112&&sizeof(Parameters)==128+MaxJobs*sizeof(Job));
+    static_assert(sizeof(Job)==112&&sizeof(Parameters)==128+MaxJobs*sizeof(Job)+5*sizeof(Projection));
     static constexpr uint32_t BinSlot=16,ExactBinSlot=17,GuideSlot=18,EmitterSlot=16,ConstantSlot=1,IndirectSlot=1;
     // The light-space lattice controls launched paths. The receiver grid has
     // a separate screen-space budget so changing path density preserves edges.
@@ -45,12 +54,45 @@ class RtrDirectionalFlux {
     struct Aperture {
         std::array<rtr::optical::DirectionalEmissionBounds,rtr::optical::MaxDirectionalTiles> tiles{};
         rtr::optical::DirectionalEmissionGrid lattice;
+        Projection coverage{};
         std::array<float,3> direction{};
         uint64_t mediumRevision=0;
         uint32_t epsilonBits=0,pathBudget=0;
         bool ready=false;
     };
     std::array<Aperture,2> apertures;
+    std::array<Projection,3> normalCoverage{};
+    uint64_t normalRevision=~uint64_t(0);
+
+    static Projection Project(const rtr::optical::DirectionalMediumBounds& media,dm::float3 u,dm::float3 v){
+        Projection out{};
+        auto bounds=dm::box3::empty();
+        for(const auto& row:media.Rows())bounds|=row.bounds;
+        if(!rtr::optical::ValidDirectionalMediumBounds(bounds))return out;
+        const auto axisBounds=[](const dm::box3& b,dm::float3 axis){
+            const float p=dm::dot(b.center(),axis);
+            const float extent=dm::dot(b.diagonal()*.5f,dm::abs(axis));
+            return dm::float2(p-extent,p+extent);
+        };
+        const auto x=axisBounds(bounds,u),y=axisBounds(bounds,v);
+        const float pad=std::max(1.e-5f,3.1e-5f*(dm::length(bounds.center())+dm::length(bounds.diagonal())));
+        const float sx=64.f/(x.y-x.x+4*pad),sy=64.f/(y.y-y.x+4*pad);
+        if(!(sx>0&&sy>0&&std::isfinite(sx+sy+pad)))return out;
+        out.u=dm::float4(u,x.x-2*pad);out.v=dm::float4(v,y.x-2*pad);
+        out.scale=dm::float4(sx,sy,1.f,pad);
+        const auto cell=[](float p){return unsigned(std::clamp(p,0.f,63.f));};
+        for(const auto& row:media.Rows()){
+            const auto a=axisBounds(row.bounds,u),b=axisBounds(row.bounds,v);
+            if(!dm::all(dm::isfinite(a))||!dm::all(dm::isfinite(b)))return Projection{};
+            const unsigned x0=cell((a.x-out.u.w-pad)*sx),x1=cell((a.y-out.u.w+pad)*sx);
+            const unsigned y0=cell((b.x-out.v.w-pad)*sy),y1=cell((b.y-out.v.w+pad)*sy);
+            for(unsigned j=y0;j<=y1;++j)for(unsigned word=x0/32;word<=x1/32;++word){
+                const unsigned first=word==x0/32?x0%32:0,last=word==x1/32?x1%32:31;
+                out.bits[j*2+word]|=(~0u<<first)&(~0u>>(31-last));
+            }
+        }
+        return out;
+    }
 
     static nvrhi::BufferHandle MakeEmitterBuffer(nvrhi::IDevice* device,size_t rows){
         nvrhi::BufferDesc desc;
@@ -81,6 +123,7 @@ class RtrDirectionalFlux {
         const auto epsilonBits=std::bit_cast<uint32_t>(epsilon);
         if(!aperture.ready||aperture.pathBudget!=pathBudget||aperture.mediumRevision!=media.Revision()||aperture.epsilonBits!=epsilonBits
             ||std::memcmp(directional,aperture.direction.data(),3*sizeof(float))!=0){
+            aperture.coverage=Project(media,axisX,axisY);
             projectedVolumes.clear();
             {
                 RtrDiagnostics::Scope projectionScope(RtrDiagnostics::LightingDirectionalProjection,media.Rows().size(),0,2);
@@ -209,7 +252,8 @@ public:
     bool Dispatch(nvrhi::IDevice* device,nvrhi::ICommandList* command,nvrhi::IBindingSet* sceneTable,
             const nvrhi::BindingSetDesc& frameBindings,const float* words,const rtr::optical::DirectionalMediumBounds* media,uint32_t width,uint32_t height,
             bool materialIndependent,nvrhi::ITexture* finiteOutput=nullptr,bool finestGuideReady=false,
-            uint32_t viewportWidth=0,uint32_t viewportHeight=0,uint32_t diagnosticFlags=0,nvrhi::IBindingSet* world=nullptr,bool audit=false){
+            uint32_t viewportWidth=0,uint32_t viewportHeight=0,uint32_t diagnosticFlags=0,nvrhi::IBindingSet* world=nullptr,bool audit=false,
+            bool boundsComplete=false){
         const auto& activeResolve=world?(audit?auditResolve:worldResolve):resolve;
         const auto& activeDeposit=world?(audit?auditDeposit:worldDeposit):deposit;
         const bool finite=finiteOutput!=nullptr;
@@ -231,6 +275,17 @@ public:
             AddJobs(apertures[1],words+52,words+64,*media,words[58],0x9e3779b9u,params,count,groups,totalFlux,pathBudget);
             if(!count)return false;
             params.finite[2]=count;
+            // A missing transform or bound cannot serve as negative evidence.
+            // Disabled maps leave all original queries enabled.
+            if(world&&boundsComplete){
+                if(normalRevision!=media->Revision()){
+                    const dm::float3 x(1,0,0),y(0,1,0),z(0,0,1);
+                    normalCoverage={Project(*media,y,z),Project(*media,z,x),Project(*media,x,y)};
+                    normalRevision=media->Revision();
+                }
+                params.coverage={apertures[0].coverage,apertures[1].coverage,
+                    normalCoverage[0],normalCoverage[1],normalCoverage[2]};
+            }
         }
         if(materialIndependent)params.finite[3]|=1u;
         rtr::optical::DirectionalFluxGrid grid,packed;
