@@ -3,6 +3,9 @@
 #include <cstring>
 #include <vector>
 #include "rtxpt_cached_bindings.h"
+#include "RtrLightingBudget.h"
+#include <cstdlib>
+#include <cstring>
 #include "rtxpt_directional_emission_tiles.h"
 #include "rtxpt_directional_medium_bounds.h"
 #include "rtxpt_directional_flux_grid.h"
@@ -33,6 +36,7 @@ class RtrDirectionalFlux {
     enum Pass : size_t { Directional,Finite,ReceiverGuide,MergeLevels,PassCount };
     nvrhi::BindingLayoutHandle layout;
     nvrhi::ComputePipelineHandle deposit,resolve;
+    nvrhi::ComputePipelineHandle worldDeposit,worldResolve;
     std::array<nvrhi::BufferHandle,PassCount> constants;
     nvrhi::BufferHandle emptyEmitterBuffer,emitterBuffer;
     std::array<RtrCachedBindings,PassCount> bindings;
@@ -42,7 +46,7 @@ class RtrDirectionalFlux {
         rtr::optical::DirectionalEmissionGrid lattice;
         std::array<float,3> direction{};
         uint64_t mediumRevision=0;
-        uint32_t epsilonBits=0;
+        uint32_t epsilonBits=0,pathBudget=0;
         bool ready=false;
     };
     std::array<Aperture,2> apertures;
@@ -61,7 +65,7 @@ class RtrDirectionalFlux {
     void AddJobs(Aperture& aperture,const float* directional,const float* color,
             const rtr::optical::DirectionalMediumBounds& media,
             float epsilon,unsigned seed,Parameters& params,uint32_t& count,uint32_t& groups,
-            std::array<double,3>& totalFlux){
+            std::array<double,3>& totalFlux,uint32_t pathBudget){
         const auto toward=dm::float3(directional[0],directional[1],directional[2]);
         const float len=dm::length(toward);
         if(!(len>0&&std::isfinite(len)&&directional[3]>0))return;
@@ -74,7 +78,7 @@ class RtrDirectionalFlux {
         const auto axisY=dm::cross(direction,axisX);
         const std::array axes={axisX,axisY,direction};
         const auto epsilonBits=std::bit_cast<uint32_t>(epsilon);
-        if(!aperture.ready||aperture.mediumRevision!=media.Revision()||aperture.epsilonBits!=epsilonBits
+        if(!aperture.ready||aperture.pathBudget!=pathBudget||aperture.mediumRevision!=media.Revision()||aperture.epsilonBits!=epsilonBits
             ||std::memcmp(directional,aperture.direction.data(),3*sizeof(float))!=0){
             projectedVolumes.clear();
             {
@@ -96,8 +100,13 @@ class RtrDirectionalFlux {
             {
                 RtrDiagnostics::Scope gridScope(RtrDiagnostics::LightingDirectionalGrid,projectedVolumes.size(),0,2);
                 aperture.ready=false;
-                aperture.lattice=rtr::optical::BuildDirectionalEmissionGrid(projectedVolumes,snappedVolumes,aperture.tiles,DirectionalPathBudget);
-                }
+                aperture.lattice=rtr::optical::BuildDirectionalEmissionGrid(projectedVolumes,snappedVolumes,aperture.tiles,pathBudget);
+                const float area=aperture.lattice.spacing*aperture.lattice.spacing;
+                if(pathBudget!=DirectionalPathBudget&&!projectedVolumes.empty()&&
+                        (!aperture.lattice.tileCount||!(std::isfinite(area)&&area>0)))
+                    aperture.lattice=rtr::optical::BuildDirectionalEmissionGrid(projectedVolumes,snappedVolumes,aperture.tiles,DirectionalPathBudget);
+                aperture.pathBudget=pathBudget;
+            }
             std::memcpy(aperture.direction.data(),directional,3*sizeof(float));
             aperture.mediumRevision=media.Revision();
             aperture.epsilonBits=epsilonBits;
@@ -171,23 +180,44 @@ public:
             }
     }
 
+    void PrepareWorld(nvrhi::IDevice* device,donut::engine::ShaderFactory& factory,
+            nvrhi::IBindingLayout* sourceLayout,nvrhi::IBindingLayout* bindless,nvrhi::IBindingLayout* world){
+        Prepare(device,factory,sourceLayout,bindless);
+        if(worldDeposit&&worldResolve)return;
+        const auto create=[&](const char* path){
+            nvrhi::ComputePipelineDesc p;p.bindingLayouts={layout,bindless,world};
+            p.CS=factory.CreateShader(path,"main",nullptr,nvrhi::ShaderType::Compute);
+            if(!p.CS)throw std::runtime_error("Missing precompiled native world optical flux shader");
+            auto pipeline=device->createComputePipeline(p);
+            if(!pipeline)throw std::runtime_error("Could not prepare native world optical flux pipeline");
+            return pipeline;
+        };
+        worldDeposit=create("app/ProcessingPasses/RtrWorldFluxDeposit.hlsl");
+        worldResolve=create("app/ProcessingPasses/RtrWorldFluxResolve.hlsl");
+    }
+
     // True when the current camera and TLAS have populated the finest receiver level.
     bool Dispatch(nvrhi::IDevice* device,nvrhi::ICommandList* command,nvrhi::IBindingSet* sceneTable,
             const nvrhi::BindingSetDesc& frameBindings,const float* words,const rtr::optical::DirectionalMediumBounds* media,uint32_t width,uint32_t height,
-            bool materialIndependent,nvrhi::ITexture* finiteOutput=nullptr,bool finestGuideReady=false){
+            bool materialIndependent,nvrhi::ITexture* finiteOutput=nullptr,bool finestGuideReady=false,
+            uint32_t viewportWidth=0,uint32_t viewportHeight=0,uint32_t diagnosticFlags=0,nvrhi::IBindingSet* world=nullptr){
         const bool finite=finiteOutput!=nullptr;
         if(!Prepared()||(finite?triangles.Empty():!media||media->Rows().empty()))return false;
         Parameters params{};
         std::array<double,3> totalFlux{};
         uint32_t count=0,groups=0;
         constexpr uint32_t finiteAxis=RtrOpticalTriangleEmitters::SampleAxis;
+        static const bool adapt=[] {const char* v=std::getenv("RTR_RTXPT_FOOTPRINT_FLUX");return v&&std::strcmp(v,"1")==0;}();
+        const auto pathBudget=adapt&&!finite?rtr::lightingBudget::EmissionBudget(width,height,viewportWidth,viewportHeight,
+                DirectionalPathBudget,rtr::optical::MaxDirectionalTiles):DirectionalPathBudget;
         if(finite){
             params.finite={uint32_t(triangles.Rows().size()),finiteAxis,0,0};
             totalFlux=triangles.FluxBound();
         }else{
-            AddJobs(apertures[0],words+44,words+48,*media,words[58],0x45d9f3bu,params,count,groups,totalFlux);
+            params.finite[1]=diagnosticFlags; // only triangle emitters use the finite axis
+            AddJobs(apertures[0],words+44,words+48,*media,words[58],0x45d9f3bu,params,count,groups,totalFlux,pathBudget);
             params.finite[3]=count<<1;
-            AddJobs(apertures[1],words+52,words+64,*media,words[58],0x9e3779b9u,params,count,groups,totalFlux);
+            AddJobs(apertures[1],words+52,words+64,*media,words[58],0x9e3779b9u,params,count,groups,totalFlux,pathBudget);
             if(!count)return false;
             params.finite[2]=count;
         }
@@ -267,8 +297,11 @@ public:
             desc.bindings.push_back(nvrhi::BindingSetItem::StructuredBuffer_SRV(EmitterSlot,finite?emitterBuffer:emptyEmitterBuffer));
             set=bindings[pass].Get(device,desc,layout);
         }
-        const auto scope=RtrGpuProfile::Begin(command,finite?"FiniteOpticalFlux":"DirectionalOpticalFlux",-1);
+        const auto scope=RtrGpuProfile::Begin(command,finite?"FiniteOpticalFlux":"DirectionalOpticalFlux",-1,
+                finite?finiteAxis*finiteAxis:groups,finite?0:pathBudget,diagnosticFlags);
         {
+            RtrGpuProfile::Stage clear(command,scope,finite?"FiniteFluxClear":"DirectionalFluxClear",
+                    4ull*(uint64_t(packed.width)*packed.height*BinSlices+uint64_t(width)*height*FluxSlices));
             command->writeBuffer(constants[pass],&params,sizeof(params));
             command->clearTextureUInt(passBins,nvrhi::AllSubresources,0);
             command->clearTextureUInt(exactBins,nvrhi::AllSubresources,0);
@@ -281,7 +314,8 @@ public:
             command->writeBuffer(constants[ReceiverGuide],&params,sizeof(params));
             desc.bindings[constantIndex]=nvrhi::BindingSetItem::ConstantBuffer(ConstantSlot,constants[ReceiverGuide]);
             auto guide=bindings[ReceiverGuide].Get(device,desc,layout);
-            nvrhi::ComputeState state;state.pipeline=resolve;state.bindings={guide,sceneTable};
+            nvrhi::ComputeState state;state.pipeline=world?worldResolve:resolve;state.bindings={guide,sceneTable};
+            if(world)state.bindings.push_back(world);
             command->setTextureState(receiverGuide,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
             command->setComputeState(state);command->dispatch((packed.width+7)/8,(packed.height+7)/8);
             RtrGpuProfile::End(command,guideScopeGpu);
@@ -289,7 +323,10 @@ public:
         nvrhi::ComputeState state;
         {
             RtrDiagnostics::Scope depositScope(RtrDiagnostics::LightingDirectionalDepositRecord,groups,0,2);
-            state.pipeline=deposit;state.bindings={set,sceneTable};
+            RtrGpuProfile::Stage depositGpu(command,scope,finite?"FiniteFluxDeposit":"DirectionalFluxDeposit",
+                    finite?finiteAxis*finiteAxis:uint64_t(groups)*64,count);
+            state.pipeline=world?worldDeposit:deposit;state.bindings={set,sceneTable};
+            if(world)state.bindings.push_back(world);
             command->setTextureState(passBins,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
             command->setTextureState(exactBins,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
             command->setTextureState(receiverGuide,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
@@ -303,20 +340,23 @@ public:
         command->setTextureState(exactBins,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
         if(!finite){
             RtrDiagnostics::Scope mergeScope(RtrDiagnostics::LightingDirectionalMergeRecord,grid.width,0,2);
+            RtrGpuProfile::Stage mergeGpu(command,scope,"DirectionalFluxMerge",uint64_t(grid.width)*grid.height);
             // Merge at bin resolution so the output pixels do not sample
             // the entire pyramid, and only illuminated receivers need a ray.
             params.grid[2]=2;
             command->writeBuffer(constants[MergeLevels],&params,sizeof(params));
             desc.bindings[constantIndex]=nvrhi::BindingSetItem::ConstantBuffer(ConstantSlot,constants[MergeLevels]);
             auto merge=bindings[MergeLevels].Get(device,desc,layout);
-            nvrhi::ComputeState mergeState;mergeState.pipeline=resolve;mergeState.bindings={merge,sceneTable};
+            nvrhi::ComputeState mergeState;mergeState.pipeline=world?worldResolve:resolve;mergeState.bindings={merge,sceneTable};
+            if(world)mergeState.bindings.push_back(world);
             command->setComputeState(mergeState);command->dispatch((grid.width+7)/8,(grid.height+7)/8);
             command->setTextureState(passBins,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
         }
         if(finite)command->setTextureState(finiteOutput,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
         {
             RtrDiagnostics::Scope resolveScope(RtrDiagnostics::LightingDirectionalResolveRecord,width,0,2);
-            state.pipeline=resolve;command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
+            RtrGpuProfile::Stage resolveGpu(command,scope,finite?"FiniteFluxResolve":"DirectionalFluxResolve",uint64_t(width)*height);
+            state.pipeline=world?worldResolve:resolve;command->setComputeState(state);command->dispatch((width+7)/8,(height+7)/8);
         }
         RtrGpuProfile::End(command,scope);
         return true;

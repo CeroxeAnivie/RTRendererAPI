@@ -4,6 +4,20 @@
 #include "RtrNativeTransmittedLight.hlsli"
 #include "RtrFiniteOpticalEmission.hlsli"
 #include "RtrOpticalFluxBins.hlsli"
+#ifdef RTR_WORLD_FLUX
+#include "RtrWorldShadingShared.hlsli"
+
+// Native raster already answered the primary visibility question. Only an
+// invalid opaque record requests the original full receiver query.
+bool RtrWorldFluxReceiver(float2 gridPosition,float3 direction,out RtrReceiver receiver){
+    uint2 pixel=min(uint2(gridPosition*world.view.xy/g.grid.xy),world.view.xy-1);
+    RtrWorldLayer layer=RtrWorldOpaqueLayer(pixel);
+    if(RtrWorldLoad(layer,direction,receiver))return true;
+    if(layer.ids.x==RtrWorldNull)return false;
+    if(!RtrTrace(g.cameraNear.xyz,direction,1e20,RtrReceiverRole,receiver))return false;
+    return all(uint3(receiver.instance,receiver.geometry,receiver.primitive)==layer.ids.xyz);
+}
+#endif
 
 struct RtrDirectionalFluxJob {
     float4 originReach,stepXArea,stepY,direction;
@@ -28,6 +42,19 @@ RWTexture2DArray<uint> u_Flux : register(u16);
 RWTexture2DArray<uint> u_FluxGuide : register(u18);
 RWTexture2DArray<uint> u_ExactFlux : register(u17);
 StructuredBuffer<RtrOpticalTriangleEmitter> t_TriangleEmitters : register(t16);
+
+// Only the isolated DXIL records work. The first 12 bytes belong to the
+// raster owner proof; never touch regional rectangles starting at byte 48.
+#ifdef RTR_FLUX_WORK
+void RtrFluxWork(uint index){
+    if(f.finite.x==0 && (f.finite.y&1u)!=0){
+        uint lanes=WaveActiveCountBits(true);
+        if(WaveIsFirstLane()){uint unused;u_Work.InterlockedAdd(12u+4u*index,lanes,unused);}
+    }
+}
+#else
+#define RtrFluxWork(index)
+#endif
 
 float3 RtrFluxCameraRay(float2 pixel)
 {
@@ -107,11 +134,18 @@ void RtrPrepareFluxReceiver(uint2 bin)
     RayDesc camera;
     camera.Origin=g.cameraNear.xyz;camera.Direction=RtrFluxCameraRay((float2(local)+.5f)*pixelSpan);
     camera.TMin=g.gi.z;camera.TMax=1e20;
+#ifdef RTR_WORLD_FLUX
+    RtrReceiver hit;
+    if(RtrWorldFluxReceiver((float2(local)+.5f)*pixelSpan,camera.Direction,hit)){
+        float3 normal=hit.geometricNormal;
+        const float3 relativePosition=hit.position-camera.Origin;
+#else
     RtrOpticalHit hit;
     if(RtrFindOpticalHit(camera,RtrReceiverRole,hit)){
         float3 normal=RtrOpticalOutward(hit.instance,hit.geometry,hit.primitive);
-        if(dot(normal,camera.Direction)>0)normal=-normal;
         const float3 relativePosition=hit.distance*camera.Direction;
+#endif
+        if(dot(normal,camera.Direction)>0)normal=-normal;
         const float area=RtrFluxWorldPixelArea(float2(local)*pixelSpan,pixelSpan,relativePosition,normal);
         if(area>0&&isfinite(area)){
             inverseArea=rcp(area);
@@ -151,7 +185,14 @@ bool RtrDepositFluxFootprint(float2 pixel,uint2 extent,uint2 offset,float halfWi
             const float weight=wy*RtrFluxPixelWeight(x,pixel.x,halfWidth)*inverseWidth;
             const uint2 tap=uint2(x,y)+offset;
             if(weight>0&&RtrMatchFluxGuide(tap,instance,relativePosition,normal,tolerance)>0){
-                RtrOpticalFluxDeposit(u_Flux,tap,weight*power,f.scale.xyz);
+                RtrFluxWork(2);
+#ifdef RTR_FLUX_WORK
+                if(f.finite.x==0 && (f.finite.y&1u)!=0 && WaveActiveAllEqual(tap.x)&&WaveActiveAllEqual(tap.y)){
+                    uint followers=WaveActiveCountBits(true)-1u;
+                    if(WaveIsFirstLane()&&followers!=0u){uint unused;u_Work.InterlockedAdd(24u,followers,unused);}
+                }
+#endif
+                RtrOpticalFluxDeposit(u_Flux,tap,weight*power,f.scale.xyz,f.finite.x==0);
                 hasGuide=true;
             }
         }
@@ -181,13 +222,22 @@ void RtrDepositExactFlux(float2 pixel,float halfWidth,uint instance,float3 posit
             if(!(distance>camera.TMin&&isfinite(distance)))continue;
             const float tolerance=RtrFluxPlaneTolerance(distance*camera.Direction);
             camera.TMax=distance+tolerance;
+            RtrFluxWork(4);
+#ifdef RTR_WORLD_FLUX
+            RtrReceiver visible;
+            if(!RtrWorldFluxReceiver(float2(tap)+.5f,camera.Direction,visible)||visible.instance!=instance||
+                abs(visible.distance-distance)>tolerance)continue;
+            float3 visibleNormal=visible.geometricNormal;
+#else
             RtrOpticalHit visible;
             if(!RtrFindOpticalHit(camera,RtrReceiverRole,visible)||visible.instance!=instance||
                 abs(visible.distance-distance)>tolerance)continue;
             float3 visibleNormal=RtrOpticalOutward(visible.instance,visible.geometry,visible.primitive);
+#endif
             if(dot(visibleNormal,camera.Direction)>0)visibleNormal=-visibleNormal;
             if(!RtrFluxMatchesPlane(dot(normal,visibleNormal),0,tolerance))continue;
-            RtrOpticalFluxDeposit(u_ExactFlux,tap,weight*power,f.scale.xyz);
+            RtrFluxWork(5);
+            RtrOpticalFluxDeposit(u_ExactFlux,tap,weight*power,f.scale.xyz,f.finite.x==0);
             InterlockedOr(u_Flux[uint3(RtrFluxExactBin(tap),RtrFluxExactPresent)],1u);
         }
     }
@@ -207,6 +257,7 @@ void RtrDepositOpticalFlux(RayDesc ray,float3 flux,float projectedArea,RtrDielec
     if(separateStraight&&straight)return;
     float2 pixel;
     if(!RtrFluxProject(hitPosition,finite,pixel))return;
+    RtrFluxWork(1);
     const float3 relativePosition=hitPosition-g.cameraNear.xyz;
     float3 normal=RtrOpticalOutward(receiver.instance,receiver.geometry,receiver.primitive);
     if(dot(normal,relativePosition)>0)normal=-normal;
@@ -287,6 +338,7 @@ void RtrDepositDirectionalFlux(uint group,uint2 lane)
     const uint groupsX=(extentSeed.x+7)/8;
     const uint2 cell=uint2(localGroup%groupsX,localGroup/groupsX)*8+lane;
     if(any(cell>=extentSeed.xy))return;
+    RtrFluxWork(0);
     const float4 originReach=f.jobs[source].originReach,stepXArea=f.jobs[source].stepXArea;
     const int2 latticeCell=f.jobs[source].lattice.xy+int2(cell);
     RayDesc ray=RtrEmitDirectionalLatticeFlux(originReach.xyz,stepXArea.xyz,f.jobs[source].stepY.xyz,
@@ -488,6 +540,14 @@ void RtrResolveDirectionalFlux(uint2 pixel)
     [branch]if(f.grid.z==1){RtrPrepareFluxReceiver(pixel);return;}
     [branch]if(f.grid.z==2){RtrMergeDirectionalLevels(pixel);return;}
     if(any(pixel>=g.grid.xy))return;
+#ifdef RTR_FLUX_MISS
+    // Only a same-frame, full primary traversal using the identical camera
+    // ray and role can prove a miss. No guide/filtered, sparse or prior hits.
+    [branch] if(f.finite.x==0 && (f.finite.y&2u)!=0){
+        uint4 identity=u_Identity[pixel];
+        if(all(identity==uint4(0xffffffffu,0xffffffffu,0xffffffffu,0u))){RtrFluxWork(6);return;}
+    }
+#endif
     const float2 center=float2(pixel)+.5f;
     RtrReceiver receiver;
     const RtrFluxBilinearTaps taps=RtrLoadFluxTaps(center/float2(g.grid.xy),f.grid.xy,0);
@@ -496,7 +556,13 @@ void RtrResolveDirectionalFlux(uint2 pixel)
         exact=RtrOpticalFluxLoad(u_ExactFlux,pixel);
     const bool separateAlbedo=RtrMaterialIndependentDiffuse();
     const bool analyticDirectional=f.finite.x==0;
-    if((!analyticDirectional&&taps.nonzero==0&&!any(exact))||!RtrTrace(g.cameraNear.xyz,RtrFluxCameraRay(center),1e20,RtrReceiverRole,receiver))return;
+    if(!analyticDirectional&&taps.nonzero==0&&!any(exact))return;
+    RtrFluxWork(7);
+#ifdef RTR_WORLD_FLUX
+    if(!RtrWorldFluxReceiver(center,RtrFluxCameraRay(center),receiver))return;
+#else
+    if(!RtrTrace(g.cameraNear.xyz,RtrFluxCameraRay(center),1e20,RtrReceiverRole,receiver))return;
+#endif
     if(analyticDirectional&&receiver.diffuseWeight<=0)return;
     const float3 relativePosition=receiver.position-g.cameraNear.xyz;
     // Reconstruct irradiance on the visible receiver plane, then apply the
@@ -520,6 +586,7 @@ void RtrResolveDirectionalFlux(uint2 pixel)
     const float3 albedo=separateAlbedo?float3(1,1,1):receiver.albedo;
     float3 radiance=flux*(albedo*(inversePi*receiver.diffuseWeight))*receiver.visibility*(1-receiver.fog);
     if(!all(isfinite(radiance)))return;
+    if(any(radiance>0)){RtrFluxWork(8);}
     float4 value=u_Indirect[pixel];
     u_Indirect[pixel]=float4(min(value.rgb+max(radiance,0),65504),receiver.opacity);
 }

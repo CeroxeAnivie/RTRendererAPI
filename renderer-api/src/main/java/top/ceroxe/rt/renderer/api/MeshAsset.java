@@ -56,6 +56,32 @@ public final class MeshAsset {
         return new MeshAsset(id, this, Objects.requireNonNull(coordinates, "coordinates"));
     }
 
+    /** Creates a material view over exactly the same vertex, index and attribute storage.
+     * @param id non-negative identifier of this view
+     * @param materialIds one immutable material id per triangle; ownership transfers to this mesh
+     * @return a view with independent material bindings and shared geometry
+     */
+    public MeshAsset withAdoptedTriangleMaterials(long id, long[] materialIds) {
+        return new MeshAsset(id, this, Objects.requireNonNull(materialIds, "materialIds"));
+    }
+
+    private MeshAsset(long id, MeshAsset source, long[] materials) {
+        MaterialAsset.requireId(id, "id");
+        if (materials.length != source.triangleCount()) throw new IllegalArgumentException("Expected one material per triangle");
+        for (long material : materials) MaterialAsset.requireId(material, "triangle material id");
+        this.id = id;
+        sharedTopology = source.sharedTopology;
+        closedTopology = source.closedTopology;
+        positions = source.positions;
+        normals = source.normals;
+        tangents = source.tangents;
+        textureCoordinates = source.textureCoordinates;
+        lightmapCoordinates = source.lightmapCoordinates;
+        vertexColorsRgba8 = source.vertexColorsRgba8;
+        triangleIndices = source.triangleIndices;
+        triangleMaterialIds = LongBuffer.wrap(materials).asReadOnlyBuffer();
+    }
+
     /** @param other another mesh generation
      * @return whether both meshes share the same immutable channels apart from their lightmaps
      */

@@ -26,6 +26,27 @@ static void regional(){
     auto stable=begin(2);
     expect(!stable.full&&stable.unchanged&&!stable.count,"continuous owned publication not reusable");
     cache.Finish(2,true);
+    {
+        auto disjoint=cache;
+        const Box left{{-30.f,-1.f,-120.f},{-29.f,1.f,-119.f}},right{{29.f,-1.f,-120.f},{30.f,1.f,-119.f}};
+        expect(disjoint.AddGeometry(left,[&]{return std::optional<Box>{right};},1),"endpoint journal rejected");
+        auto moved=disjoint.key;disjoint.poseGeneration=moved.geometry=1;
+        auto work=[&](bool split){return disjoint.Work(moved,2048,1024,15,lights,1,0,noLights,split);};
+        auto oldPlan=work(false),newPlan=work(true);
+        expect(!oldPlan.full&&!newPlan.full&&oldPlan.count==1&&newPlan.count==2,"did not eliminate the empty swept region");
+        auto cost=[](const Plan& p){unsigned total=4*p.count;for(unsigned i=0;i<p.count;i++){
+            auto r=p.regions[i];total+=(r.right-r.x)*(r.bottom-r.y);}return total;};
+        expect(cost(newPlan)<cost(oldPlan),"endpoint dispatch and setup exceeded swept work");
+        for(const auto& b:{left,right}){
+            Projection projection{{},moved.parameters.words.data(),2048,1024};Plan required;
+            expect(projection.Init()&&projection.Include(required,Expand(b,.004),15)&&required.count==1,"missing endpoint");
+            auto wanted=required.regions[0];bool found=false;
+            for(unsigned i=0;i<newPlan.count;i++){auto r=newPlan.regions[i];found|=r.x<=wanted.x&&r.y<=wanted.y&&r.right>=wanted.right&&r.bottom>=wanted.bottom;}
+            expect(found,"old or new endpoint not invalidated");
+        }
+        moved.rasterGeneration++;
+        expect(work(true).full,"a new owner reused endpoint lighting");
+    }
     Box old{{-1.2f,-.2f,-120.f},{-.9f,.2f,-119.f}};
     Box current{{1.f,-.3f,-121.f},{1.2f,.2f,-120.f}};
     expect(cache.AddGeometry(old,[&]{return std::optional<Box>{current};},8),"secondary edit not journaled");

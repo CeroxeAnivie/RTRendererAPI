@@ -57,7 +57,7 @@ static const float RtrOpticalFluxMaxScaled = 2147483648.0f; // 2^31, exact in FP
 // Each stored floor(weightedFlux*scale) is no larger than its scaled input;
 // the bound makes plain uint atomic addition safe without a CAS or saturation.
 void RtrOpticalFluxDeposit(RWTexture2DArray<uint> bins, uint2 texel,
-    float3 weightedFlux, float3 scale)
+    float3 weightedFlux, float3 scale, bool directional=false)
 {
     // Flux already includes emission/PDF, projected area and path weighting.
     precise float3 scaledFlux = weightedFlux * scale;
@@ -66,6 +66,14 @@ void RtrOpticalFluxDeposit(RWTexture2DArray<uint> bins, uint2 texel,
 
     // Truncation of nonnegative values implements floor; zero needs no atomic.
     uint3 quantized = (uint3)scaledFlux;
+#ifdef RTR_FLUX_FOLD
+    // Quantize each contribution BEFORE summing. Only combine active lanes
+    // targeting the very same UAV texel, never spatially adjacent deposits.
+    if(directional&&WaveActiveAllEqual(texel.x)&&WaveActiveAllEqual(texel.y)){
+        quantized=WaveActiveSum(quantized);
+        if(!WaveIsFirstLane())return;
+    }
+#endif
     if (quantized.x != 0u) InterlockedAdd(bins[uint3(texel, 0u)], quantized.x);
     if (quantized.y != 0u) InterlockedAdd(bins[uint3(texel, 1u)], quantized.y);
     if (quantized.z != 0u) InterlockedAdd(bins[uint3(texel, 2u)], quantized.z);

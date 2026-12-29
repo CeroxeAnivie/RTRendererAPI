@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <chrono>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -23,6 +24,8 @@
 #include "rtxpt_direct_frame.h"
 #include "rtxpt_gpu_profile.h"
 #include "rtxpt_sparse_lighting.h"
+#include "rtxpt_world_frame.h"
+#include "rtxpt_world_visibility.h"
 #include "rtxpt_native_lighting.h"
 #include "rtxpt_upstream_lights.h"
 #include "rtxpt_precompiled_runtime.h"
@@ -414,10 +417,26 @@ public:
     void ArmLeanSignal(){m_leanSignalArmed=true;m_leanSignalPublished=false;}
     bool FinishLeanSignal(){m_leanSignalArmed=false;return m_leanSignalPublished;}
     bool LeanSignalPublished() const {return m_leanSignalPublished;}
+    using WorldRecorder=std::function<void(nvrhi::ICommandList*,const RtrWorldFrame&,nvrhi::ITexture*,nvrhi::ITexture*)>;
+    void SetWorldPublisher(WorldRecorder record,std::function<void()> publish){
+        m_recordWorld=std::move(record);m_publishWorld=std::move(publish);
+    }
+    void ArmWorld(RtrWorldFrame frame,bool available){
+        if(m_worldFrame||!m_recordWorld||!m_publishWorld)throw std::logic_error("World frame recorder is unavailable");
+        m_worldSubmitted=false;m_worldAvailable=available;m_worldFrame.emplace(std::move(frame));
+    }
+    bool FinishWorld(){m_worldFrame.reset();return std::exchange(m_worldSubmitted,false);}
     void Render(nvrhi::IFramebuffer* framebuffer) override {
         lighting.visibilityHistory.BeginFrame();
         m_leanSignalPublished=false;
         lighting.roleMaskTraversal=false;
+        if(m_worldFrame&&(!m_worldAvailable||!m_managedScene||!m_scene||!IsSceneLoaded()
+            ||(!m_scene->GetSceneGraph()->GetMeshInstances().empty()&&!CanRenderNativeLightingLean(framebuffer)))){
+            // Frame actions have applied; don't draw the legacy core to an
+            // unobserved target or publish a partial world on failure.
+            m_progressLoading.Stop();m_asyncLoadingInProgress=false;
+            return;
+        }
         RtrDiagnostics::Scope renderScope(RtrDiagnostics::Preparation,1,0,1,0,HostDiagnosticIdentity("native-render"));
         // Finalize this Frame's resource packets after Animate and before any
         // renderer reads. The single native graph refresh sees the final pose.
@@ -453,6 +472,7 @@ public:
                 RenderNativeLightingLean(framebuffer);
                 return;
             }
+            if(m_worldFrame){m_progressLoading.Stop();m_asyncLoadingInProgress=false;return;}
             if(lighting.active)++m_nativeFrameWork[1];
             m_directTlasDirty=true;
             PrepareCompleteMaterials();
@@ -468,8 +488,16 @@ public:
         // allocation policy. The DeviceManager still owns frame/present timing.
         m_progressLoading.Stop();
         m_asyncLoadingInProgress=false; // no geometry, OMM or PT work is pending
-        auto commands=GetDevice()->createCommandList();commands->open();
-        if (lighting.active) {
+        auto commands=GetDevice()->createCommandList();
+        if(!commands)throw std::runtime_error("Allocate empty scene command list failed");
+        commands->open();
+        if(m_worldFrame){
+            if(!m_worldFrame->drawIds.empty())throw std::runtime_error("Unified world draw list has no resident geometry");
+            PrepareWorldTargets();
+            commands->clearTextureFloat(m_worldColor,nvrhi::AllSubresources,nvrhi::Color(0));
+            commands->clearTextureFloat(m_worldDepth,nvrhi::AllSubresources,nvrhi::Color(0));
+            RecordWorld(commands);
+        }else if (lighting.active) {
             SampleRenderCode(framebuffer,commands,SampleConstants{},false);
             ++m_nativeFrameWork[0];++m_nativeFrameWork[2];
         }
@@ -477,6 +505,7 @@ public:
         if (!attachments.empty()) commands->clearTextureFloat(attachments[0].texture,
             nvrhi::AllSubresources,nvrhi::Color(0));
         commands->close();GetDevice()->executeCommandList(commands);
+        if(m_worldFrame)PublishWorld();
     }
 
     void ClearResources() {
@@ -546,6 +575,13 @@ public:
             m_adapterShaders = std::make_shared<donut::engine::ShaderFactory>(GetDevice(),
                 fs, GetLocalPath("AdapterShaders"));
         }
+        if(m_worldFrame){
+            RtrWorldProgress("prepare-targets",m_worldFrame->sequence,m_worldFrame->revision);
+            if(m_worldFrame->sequence!=lighting.sequence||m_worldFrame->revision!=lighting.sceneRevision)
+                throw std::runtime_error("Unified world and lighting refer to different snapshots");
+            PrepareWorldTargets();
+            m_worldVisibility.Ensure(GetDevice(),*m_worldFrame);
+        }
         lighting.reconstruction.streamline = &GetDeviceManager()->GetStreamline();
         if (!lighting.texturePolicies) lighting.texturePolicies = [this](const std::string& name) {
             return m_resources.TextureSamplingPolicies(name);
@@ -570,10 +606,12 @@ public:
         {
             RtrDiagnostics::Scope prepare(RtrDiagnostics::LightingPrepare,1,0,2);
             sparse.Ensure(GetDevice());
-            if(sparse.regions.buckets)sparse.regionScatter.Prepare(GetDevice(),*m_adapterShaders);
             const bool hasGeometry=m_scene&&!m_scene->GetSceneGraph()->GetMeshInstances().empty();
             const bool authoritative=HasAuthoritativeVisibility()&&commands->getDesc().queueType==nvrhi::CommandQueue::Graphics;
-            lighting.Prepare(GetDevice(), *m_adapterShaders, m_bindlessLayout, &sparse, uint32_t(analytic.records.size()),authoritative,hasGeometry);
+            lighting.Prepare(GetDevice(), *m_adapterShaders, m_bindlessLayout, &sparse, uint32_t(analytic.records.size()),authoritative,hasGeometry,bool(m_worldFrame));
+            // Prepare applies this request's grid. Before it, width/height still describe the previous frame.
+            if(m_worldFrame&&(m_worldFrame->lightingWidth!=lighting.width||m_worldFrame->lightingHeight!=lighting.height))
+                throw std::runtime_error("Unified world and prepared lighting grid dimensions differ");
             analytic.Upload(GetDevice(),commands);
         }
         if (!m_scene || m_scene->GetSceneGraph()->GetMeshInstances().empty()) {
@@ -599,9 +637,21 @@ public:
             ++lighting.executedFrames;
         } else {
             const auto& rows=LightingRowChanges();
+            RtrWorldShadingTarget worldTarget{};
+            std::function<void()> recordVisibility;
+            if(m_worldFrame){
+                worldTarget.color=m_worldColor.Get();worldTarget.depth=m_worldDepth.Get();
+                worldTarget.fogColor=m_worldFrame->fogColor;worldTarget.viewProjection=m_worldFrame->viewProjection;
+                const auto& p=m_worldFrame->origin;worldTarget.origin={p[0],p[1],p[2],0.f};
+                recordVisibility=[&]{
+                    m_worldVisibility.Record(GetDevice(),*m_adapterShaders,m_bindlessLayout,commands,m_scene,*m_worldFrame,lighting,
+                        m_CommonPasses->m_LinearWrapSampler);
+                };
+            }
             lighting.Dispatch(GetDevice(), *m_adapterShaders, m_bindlessLayout, commands, m_scene, rows, m_managedScene, m_topLevelAS, sparse,
                 m_CommonPasses->m_LinearWrapSampler, analytic.buffer, uint32_t(analytic.records.size()),
-                 analytic.tree.root==rtr::RetainedLightTree::None?0:analytic.tree.root,analytic.treeBase,m_CommonPasses->m_BlackTexture.Get(),analytic.records);
+                 analytic.tree.root==rtr::RetainedLightTree::None?0:analytic.tree.root,analytic.treeBase,m_CommonPasses->m_BlackTexture.Get(),analytic.records,
+                 m_worldFrame?&m_worldVisibility:nullptr,m_worldFrame?&worldTarget:nullptr,recordVisibility);
             AcknowledgeLightingRows();
         }
         // Compact adapter signals are separate resources. Initialized direct
@@ -893,6 +943,29 @@ private:
     std::array<uint64_t,3> m_nativeFrameWork{};
     std::function<void(nvrhi::ICommandList*)> m_recordLeanSignal;
     std::function<void()> m_publishLeanSignal;
+    std::optional<RtrWorldFrame> m_worldFrame;
+    WorldRecorder m_recordWorld;
+    std::function<void()> m_publishWorld;
+    RtrWorldVisibility m_worldVisibility;
+    nvrhi::TextureHandle m_worldColor,m_worldDepth;
+    bool m_worldSubmitted=false,m_worldAvailable=false;
+    void PrepareWorldTargets(){
+        const auto& frame=*m_worldFrame;
+        if(m_worldColor&&m_worldColor->getDesc().width==frame.width&&m_worldColor->getDesc().height==frame.height)return;
+        nvrhi::TextureDesc desc;
+        desc.width=frame.width;desc.height=frame.height;desc.isUAV=true;
+        desc.initialState=nvrhi::ResourceStates::UnorderedAccess;desc.keepInitialState=true;
+        desc.format=nvrhi::Format::RGBA16_FLOAT;desc.debugName="Final premultiplied world color";
+        auto color=GetDevice()->createTexture(desc);
+        desc.format=nvrhi::Format::R32_FLOAT;desc.debugName="Final reversed device depth";
+        auto depth=GetDevice()->createTexture(desc);
+        if(!color||!depth)throw std::runtime_error("Allocate unified world output failed");
+        m_worldColor=std::move(color);m_worldDepth=std::move(depth);
+    }
+    void RecordWorld(nvrhi::ICommandList* commands){
+        m_recordWorld(commands,*m_worldFrame,m_worldColor.Get(),m_worldDepth.Get());
+    }
+    void PublishWorld(){m_publishWorld();m_worldSubmitted=true;}
     bool m_leanSignalPublished=false,m_leanSignalArmed=false;
     bool m_nativeSceneBootstrapPending=false;
     bool m_advancedPipelineOwner=false;
@@ -1029,22 +1102,43 @@ private:
             RtrGpuProfile::End(m_commandList,tlasTiming);}
         // Dispatch binds the live Scene buffers and its descriptor table itself;
         // Sample's global beauty bindings and accumulation/debug setup are unused.
+        std::optional<RtrWorldFault::Frame> traceWorld;
+        if(RtrWorldFault::Level()&&m_worldFrame)traceWorld.emplace(m_worldFrame->sequence,m_worldFrame->revision);
+        if(traceWorld)RTR_WORLD_LOG("native.record","generation=%llu draws=%zu output=%ux%u grid=%ux%u",RtrWorldFault::U64(m_worldFrame->resourceGeneration),
+            m_worldFrame->drawIds.size(),m_worldFrame->width,m_worldFrame->height,m_worldFrame->lightingWidth,m_worldFrame->lightingHeight);
         {RtrDiagnostics::Scope phase(RtrDiagnostics::Preparation,1,0,1,0,HostDiagnosticIdentity("native-sample-render-code"));
             SampleRenderCode(framebuffer,m_commandList,SampleConstants{},false);}
         const auto& attachments=framebuffer->getDesc().colorAttachments;
         if(!attachments.empty())m_commandList->clearTextureFloat(attachments[0].texture,
             nvrhi::AllSubresources,nvrhi::Color(0));
-        if(m_leanSignalArmed&&m_recordLeanSignal){
+        if(m_worldFrame){
+            RtrWorldProgress("record-output",m_worldFrame->sequence,m_worldFrame->revision);
+            RTR_WORLD_LOG("native.output","edge=begin");
+            RtrDiagnostics::Scope phase(RtrDiagnostics::SharedPublish,2,0,2,0,HostDiagnosticIdentity("world-record-final-color-depth"));
+            RecordWorld(m_commandList);
+            RTR_WORLD_LOG("native.output","edge=end");
+        }
+        else if(m_leanSignalArmed&&m_recordLeanSignal){
             RtrDiagnostics::Scope phase(RtrDiagnostics::SharedPublish,1,0,2,0,HostDiagnosticIdentity("native-record-shared-output"));
             try{m_recordLeanSignal(m_commandList);}
             catch(...){lighting.TraceDirectPublish(lighting.sequence,"lean",false,"output-record-failed");throw;}
         }
         GpuProfiler::End(m_commandList);
         {RtrDiagnostics::Scope phase(RtrDiagnostics::CommandSubmit,1,0,1,0,HostDiagnosticIdentity("native-frame-submit"));
+            if(traceWorld)RTR_WORLD_LOG("native.close","edge=begin");
             {RtrDiagnostics::Scope close(RtrDiagnostics::CommandSubmit,1,0,2,0,HostDiagnosticIdentity("native-close-commands"));m_commandList->close();}
+            if(traceWorld)RTR_WORLD_LOG("native.execute","edge=begin");
             RtrDiagnostics::Scope execute(RtrDiagnostics::CommandSubmit,1,0,2,0,HostDiagnosticIdentity("native-execute-commands"));
             m_lastGraphicsSubmit=GetDevice()->executeCommandList(m_commandList);}
-        if(m_leanSignalArmed&&m_publishLeanSignal){
+        if(m_worldFrame){
+            RtrWorldProgress("signal-world",m_worldFrame->sequence,m_worldFrame->revision);
+            RTR_WORLD_LOG("native.signal","edge=begin submission=%llu",RtrWorldFault::U64(m_lastGraphicsSubmit));
+            RtrDiagnostics::Scope phase(RtrDiagnostics::SharedPublish,2,0,2,0,HostDiagnosticIdentity("world-signal-final-color-depth"));
+            PublishWorld();
+            RTR_WORLD_LOG("native.signal","edge=end submission=%llu",RtrWorldFault::U64(m_lastGraphicsSubmit));
+            RtrWorldProgress("published",m_worldFrame->sequence,m_worldFrame->revision);
+        }
+        else if(m_leanSignalArmed&&m_publishLeanSignal){
             RtrDiagnostics::Scope publish(RtrDiagnostics::SharedPublish,1,0,2,0,HostDiagnosticIdentity("native-signal-ready"));
             try{m_publishLeanSignal();}
             catch(...){lighting.TraceDirectPublish(lighting.sequence,"lean",false,"output-signal-failed");throw;}

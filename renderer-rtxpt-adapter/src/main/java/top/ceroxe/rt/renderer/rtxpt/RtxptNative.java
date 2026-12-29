@@ -5,7 +5,7 @@ import java.nio.file.Path;
 
 /** Runtime loading and the external adapter JNI boundary. */
 final class RtxptNative {
-    private static final int BRIDGE_ABI_VERSION = 13;
+    private static final int BRIDGE_ABI_VERSION = 14;
     private static boolean loaded;
     static synchronized boolean loaded(){return loaded;}
     static synchronized void load(){ load(RtxptRuntime.binDirectory()); }
@@ -98,6 +98,9 @@ final class RtxptNative {
     static native void nativeLightingRelease(long handle,int slot,long generation,long sequence,boolean imported);
     static native void resetHistory(long handle);
     static native int frame(long handle);
+    static native long[] worldFrame(long handle,long sequence,long revision,long resources,
+            int width,int height,int lightingWidth,int lightingHeight,float[] projection,float[] origin,float[] fogColor,long[] draws);
+    static native void releaseWorldFrame(long handle,int slot,long generation,long sequence,boolean imported);
     static native long allocateMeshInputs(int[] sizes);
     static native ByteBuffer meshInputBuffer(long ticket,int index);
     static native void releaseMeshInputs(long ticket);

@@ -5,6 +5,7 @@ enum RtrInternalStage { Root=0,
 #define RTR_STAGE(name,parent) name,
 #include "RtrInternalGpuStages.h"
 #undef RTR_STAGE
+    RtrStageCount
 };
 #define NV_SHADER_EXTN_SLOT u127
 #include "NVAPI/nvHLSLExtns.h"
@@ -17,6 +18,9 @@ void RtrTimingSelect(uint2 group,uint lane){
 uint RtrTimingClock(){return NvGetSpecial(NV_SPECIALOP_GLOBAL_TIMER_LO);}
 void RtrTimingEnd(uint stage,uint begin){
     uint elapsed=RtrTimingClock()-begin;
+#ifdef RTR_TIMING_WORLD_GRID
+    stage+=RtrStageCount;
+#endif
     uint64_t ignored;
     u_Work.InterlockedAdd64(48+16*stage,uint64_t(elapsed),ignored);
     u_Work.InterlockedAdd64(56+16*stage,uint64_t(1),ignored);

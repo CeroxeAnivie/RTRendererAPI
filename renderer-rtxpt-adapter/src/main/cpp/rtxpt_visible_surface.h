@@ -52,7 +52,7 @@ class RtrVisibleSurface {
     unsigned traceAcquisition=0,tracePublication=0,traceRetirement=0;
     bool Trace(unsigned& budget,const char* phase,bool ok,const char* reason,uint64_t sequence,uint64_t viewport,
             uint64_t identity,uint64_t ready,uint32_t w=0,uint32_t h=0) noexcept {
-        if(rtr::direct::TraceNext(budget))std::fprintf(stderr,
+        if(rtr::direct::TraceNext(budget,sequence))std::fprintf(stderr,
             "RTR_DIRECT_SURFACE frame=%llu phase=%s ok=%u reason=%s generation=%llu slot=%llu ready=%llu grid=%ux%u\n",
             (unsigned long long)sequence,phase,unsigned(ok),reason,(unsigned long long)viewport,
             (unsigned long long)identity,(unsigned long long)ready,w,h);

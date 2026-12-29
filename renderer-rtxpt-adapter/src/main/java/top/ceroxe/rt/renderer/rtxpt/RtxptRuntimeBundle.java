@@ -123,7 +123,8 @@ final class RtxptRuntimeBundle {
                 "RtrNativeSparseDirectLighting", "RtrNativeSparseDirectionalLighting",
                 "RtrNativeDynamicLighting", "RtrNativeDynamicLightingReconstruct",
                 "RtrNativeLightingEncode", "RtrNativeLightingResolve", "RtrNativeDielectric",
-                "RtrNativeGiReduce", "RtrNativeGiUpsample"}) {
+                "RtrNativeGiReduce", "RtrNativeGiUpsample", "RtrWorldVisibilityVS", "RtrWorldVisibilityPS",
+                "RtrWorldLayersPS", "RtrWorldLighting", "RtrWorldShading", "RtrWorldFluxDeposit", "RtrWorldFluxResolve"}) {
             var file = bin.resolve("AdapterShaders/app/ProcessingPasses/" + shader + ".bin");
             if (!Files.isRegularFile(file) || Files.size(file) == 0)
                 throw new IOException("Missing compiled adapter shader: " + shader);

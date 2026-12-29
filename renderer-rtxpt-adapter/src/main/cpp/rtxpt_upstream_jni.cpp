@@ -7,6 +7,7 @@
 #include "rtxpt_startup_progress.h"
 #include "rtxpt_d3d12_pipeline_cache.h"
 #include "rtxpt_signal_frames.h"
+#include "rtxpt_world_frames.h"
 #include <donut/engine/TextureCache.h>
 #include <filesystem>
 #include <string>
@@ -55,6 +56,7 @@ void SetWindowExtent(GLFWwindow* window, int width, int height) {
 struct Renderer {
     std::unique_ptr<rtr::upstream::Session> session;
     RtrSignalFrames signals;
+    RtrWorldFrames world;
     uint64_t sequence = 0, revision = 0;
 };
 // Transfer tickets contain one independently owned allocation per mesh. No JVM
@@ -188,7 +190,7 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptUpstreamProof_runNative(
 
 extern "C" JNIEXPORT jint JNICALL
 Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_bridgeAbiVersion(JNIEnv*, jclass) {
-    return 13;
+    return 14;
 }
 
 extern "C" JNIEXPORT jobjectArray JNICALL
@@ -296,6 +298,10 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_createSession(JNIEnv* env, jclass,
                     pass.publication,pass.timeNanos,pass.deltaNanos,
                     pass.compactEncoding?(pass.compactResponseEncoding?2:1):0,pass.maximumGi(),pass.materialIndependentDiffuse);
             },[owner,device]{owner->signals.SignalSubmitted(device);});
+            path->SetWorldPublisher([owner,device](nvrhi::ICommandList* commands,const RtrWorldFrame& frame,
+                    nvrhi::ITexture* color,nvrhi::ITexture* depth){
+                owner->world.Record(device,commands,frame,color,depth);
+            },[owner]{owner->world.SignalSubmitted();});
         });
         std::lock_guard lock(rendererMutex);
         const auto handle = nextRenderer++;
@@ -851,6 +857,57 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_frame(JNIEnv* env,jclass,jlong han
         return completed ? 1 : 0;
     } catch (const std::exception& error) { Throw(env, error); return 0; }
 }
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_worldFrame(JNIEnv* env,jclass,jlong handle,
+        jlong sequence,jlong revision,jlong resources,jint width,jint height,jint lightingWidth,jint lightingHeight,
+        jfloatArray matrix,jfloatArray origin,jfloatArray fog,jlongArray instances){
+    std::shared_ptr<Renderer> renderer;
+    try{
+        renderer=Get(handle);
+        if(sequence<=0||revision<0||resources<=0||uint64_t(sequence)!=renderer->sequence||uint64_t(revision)!=renderer->revision
+            ||width<=0||height<=0||width>16384||height>16384||lightingWidth<=0||lightingHeight<=0
+            ||lightingWidth>width||lightingHeight>height||!instances||env->GetArrayLength(instances)>1'048'576)
+            throw std::invalid_argument("Invalid unified world frame identity or extent");
+        RtrWorldFrame frame;
+        frame.width=width;frame.height=height;frame.lightingWidth=lightingWidth;frame.lightingHeight=lightingHeight;
+        frame.sequence=sequence;frame.revision=revision;frame.resourceGeneration=resources;
+        const auto projection=Floats(env,matrix),camera=Floats(env,origin),fogColor=Floats(env,fog);
+        if(projection.size()!=16||camera.size()!=3||fogColor.size()!=4)
+            throw std::invalid_argument("Invalid unified world camera or fog layout");
+        std::copy(projection.begin(),projection.end(),frame.viewProjection.begin());
+        std::copy(camera.begin(),camera.end(),frame.origin.begin());
+        std::copy(fogColor.begin(),fogColor.end(),frame.fogColor.begin());
+        for(auto entry:Longs(env,instances)){
+            const auto value=uint64_t(entry);
+            const auto flags=value>>56;
+            if(((value&0x00ffffffffffffffull)==0&&(flags&16)==0)||(flags&1)==0||flags>31||(flags&12)==12)
+                throw std::invalid_argument("Invalid unified world draw identity or material class");
+            frame.drawIds.push_back(value);
+        }
+        const bool available=renderer->world.CanPublish();
+        bool published=false;
+        const bool completed=renderer->session->Frame([&](auto& app){
+                published=app.Renderer().FinishWorld();
+            },[available,frame=std::move(frame)](auto& app) mutable {
+                app.Renderer().ArmWorld(std::move(frame),available);
+            },uint64_t(sequence),uint64_t(revision));
+        if(!completed||!published)return LongArray(env,{});
+        auto packet=renderer->world.Acquire(sequence,revision,resources);
+        auto result=LongArray(env,packet);
+        if((!result||env->ExceptionCheck())&&!packet.empty())
+            renderer->world.Release(int(packet[1]),uint64_t(packet[2]),uint64_t(sequence),false);
+        return result;
+    }catch(const std::exception& error){
+        if(renderer)renderer->world.CancelRecording();
+        Throw(env,error);return nullptr;
+    }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_releaseWorldFrame(JNIEnv* env,jclass,jlong handle,
+        jint slot,jlong generation,jlong sequence,jboolean imported){
+    try{Get(handle)->world.Release(slot,uint64_t(generation),uint64_t(sequence),imported==JNI_TRUE);}
+    catch(const std::exception& error){Throw(env,error);}
+}
 extern "C" JNIEXPORT void JNICALL
 Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_prewarmDirectChannelMaximum(JNIEnv* env, jclass, jlong handle) {
     try {
@@ -1085,11 +1142,13 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_close(JNIEnv* env, jclass, jlong h
         auto renderer = Get(handle); bool stoppedNormally = false;
         try {
             renderer->session->Invoke([&](auto& app) {
-                renderer->signals.RequireRetired(); app.DeviceManager().GetDevice()->waitForIdle(); renderer->signals.Clear();
+                renderer->signals.RequireRetired();renderer->world.RequireRetired();
+                app.DeviceManager().GetDevice()->waitForIdle(); renderer->signals.Clear();
             });
         } catch (...) {
             if (!renderer->session->Stopped()) throw;
             renderer->signals.RequireRetired();
+            renderer->world.RequireRetired();
             stoppedNormally = true;
         }
         renderer->session->Close();

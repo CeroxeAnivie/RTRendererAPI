@@ -375,7 +375,8 @@ public final class RtxptRuntimeBundleSelfTest {
                 "RtrNativeSparseDirectLighting", "RtrNativeSparseDirectionalLighting",
                 "RtrNativeDynamicLighting", "RtrNativeDynamicLightingReconstruct",
                 "RtrNativeLightingDeep", "RtrNativeLightingEncode", "RtrNativeLightingResolve", "RtrNativeDielectric",
-                "RtrNativeGiReduce", "RtrNativeGiUpsample"})
+                "RtrNativeGiReduce", "RtrNativeGiUpsample", "RtrWorldVisibilityVS", "RtrWorldVisibilityPS",
+                "RtrWorldLayersPS", "RtrWorldLighting", "RtrWorldShading", "RtrWorldFluxDeposit", "RtrWorldFluxResolve"})
             entries.put("bin/AdapterShaders/app/ProcessingPasses/" + shader + ".bin", bytes("compiled adapter fixture"));
         return entries;
     }

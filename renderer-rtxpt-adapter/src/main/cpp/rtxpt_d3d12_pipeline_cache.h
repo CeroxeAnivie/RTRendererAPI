@@ -15,6 +15,7 @@
 #include <vector>
 #include <windows.h>
 #include "rtxpt_startup_progress.h"
+#include "rtxpt_pipeline_timing.h"
 
 namespace rtr::upstream {
 
@@ -28,6 +29,7 @@ public:
     }
 
     bool Open(ID3D12Device* device, const std::filesystem::path& cacheRoot) noexcept {
+        RtrPipelineTiming timing("cache.open");
         try {
             if (cacheRoot.empty()) return false;
             D3D12_FEATURE_DATA_SHADER_CACHE support{};
@@ -54,8 +56,12 @@ public:
             if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device1)))) {
                 return false;
             }
-            if (ReadBlob()) {
+            bool found;
+            {RtrPipelineTiming read("cache.read_verify");found=ReadBlob();read.result(found?"valid":"absent_or_invalid");}
+            if (found) {
+                RtrPipelineTiming load("driver.open_library",m_blob.size());
                 const HRESULT loaded = device1->CreatePipelineLibrary(m_blob.data(), m_blob.size(), IID_PPV_ARGS(&m_library));
+                load.result(SUCCEEDED(loaded)?"loaded":"rejected");
                 if (FAILED(loaded)) {
                     m_blob.clear();
                     std::error_code ignored;
@@ -65,8 +71,11 @@ public:
                     m_cacheLoaded = true;
                 }
             }
-            if (!m_library && FAILED(device1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&m_library)))) {
-                return false;
+            if (!m_library) {
+                RtrPipelineTiming empty("driver.empty_library");
+                if(FAILED(device1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&m_library)))){
+                    empty.result("failed");return false;
+                }
             }
             s_ownerCache = this;
             return true;
@@ -79,22 +88,38 @@ public:
 
     HRESULT CreateComputePipeline(ID3D12Device* device, const std::wstring& name,
         const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, ID3D12PipelineState** pipeline) noexcept {
-        std::lock_guard lock(m_mutex);
+        RtrPipelineTiming total("cache.compute",desc.CS.BytecodeLength);
+        std::unique_lock lock(m_mutex,std::defer_lock);
+        {RtrPipelineTiming wait("cache.lock");lock.lock();}
         m_activeName = Narrow(name);
         startup::beginPso(m_activeName);
-        const bool cacheHit = m_library
-            && SUCCEEDED(m_library->LoadComputePipeline(name.c_str(), &desc, IID_PPV_ARGS(pipeline)));
+        bool cacheHit=false;
+        if(m_library){
+            RtrPipelineTiming lookup("driver.load_pso",desc.CS.BytecodeLength);
+            cacheHit=SUCCEEDED(m_library->LoadComputePipeline(name.c_str(), &desc, IID_PPV_ARGS(pipeline)));
+            lookup.result(cacheHit?"hit":"miss");
+        }
         startup::recordPsoCacheLookup(cacheHit);
         if (cacheHit) {
+            total.result("hit");
             ++m_hits;
             startup::finishPso();
             return S_OK;
         }
         ++m_misses;
-        const HRESULT created = device->CreateComputePipelineState(&desc, IID_PPV_ARGS(pipeline));
-        if (SUCCEEDED(created) && m_library && SUCCEEDED(m_library->StorePipeline(name.c_str(), *pipeline))) {
-            m_dirty = true;
-            ++m_stores;
+        HRESULT created;
+        {
+            RtrPipelineTiming call("driver.create_pso",desc.CS.BytecodeLength);
+            created=device->CreateComputePipelineState(&desc, IID_PPV_ARGS(pipeline));
+            call.result(SUCCEEDED(created)?"created":"failed");
+        }
+        total.result(SUCCEEDED(created)?"created":"failed");
+        if (SUCCEEDED(created) && m_library) {
+            RtrPipelineTiming store("driver.store_pso");
+            if(SUCCEEDED(m_library->StorePipeline(name.c_str(), *pipeline))){
+                m_dirty = true;
+                ++m_stores;
+            }else store.result("failed");
         }
         startup::finishPso();
         return created;
@@ -121,29 +146,40 @@ public:
     }
 
     SaveResult Save() noexcept {
-        std::lock_guard lock(m_mutex);
-        if (!m_library || m_file.empty()) return SaveResult::Unavailable;
-        if (!m_dirty) return SaveResult::Clean;
+        RtrPipelineTiming total("cache.save");total.result("failed");
+        std::unique_lock lock(m_mutex,std::defer_lock);
+        {RtrPipelineTiming wait("cache.save_lock");lock.lock();}
+        if (!m_library || m_file.empty()){total.result("unavailable");return SaveResult::Unavailable;}
+        if (!m_dirty){total.result("clean");return SaveResult::Clean;}
         try {
-            const SIZE_T size = m_library->GetSerializedSize();
+            SIZE_T size;
+            {RtrPipelineTiming step("driver.serialized_size");size=m_library->GetSerializedSize();}
             if (!size || size > MaximumBlobBytes) return SaveResult::Failed;
             std::vector<uint8_t> bytes(size);
-            if (FAILED(m_library->Serialize(bytes.data(), bytes.size()))) return SaveResult::Failed;
+            {RtrPipelineTiming step("driver.serialize",size);
+             if (FAILED(m_library->Serialize(bytes.data(), bytes.size()))){step.result("failed");return SaveResult::Failed;}}
 
-            const auto digest = Sha256(bytes.data(), bytes.size());
+            std::string digest;
+            {RtrPipelineTiming step("cache.blob_digest",size);digest=Sha256(bytes.data(), bytes.size());}
             const auto temporary = m_file.parent_path()
                 / ("pipeline-library-" + std::to_string(GetCurrentProcessId()) + ".tmp");
             TemporaryFileCleanup cleanup(temporary);
+            {
+            RtrPipelineTiming step("cache.write_flush",size);
             std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-            if (!output) return SaveResult::Failed;
+            if (!output){step.result("failed");return SaveResult::Failed;}
             output << "RTR-D3D12-PIPELINE-LIBRARY-1\n" << m_identity << '\n' << bytes.size() << '\n' << digest << '\n';
             output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
             output.flush();
-            if (!output) return SaveResult::Failed;
+            if (!output){step.result("failed");return SaveResult::Failed;}
             output.close();
-            if (!output || !MoveFileExW(temporary.c_str(), m_file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-                return SaveResult::Failed;
+            if(!output){step.result("failed");return SaveResult::Failed;}
+            }
+            {RtrPipelineTiming step("cache.replace",size);
+             if (!MoveFileExW(temporary.c_str(), m_file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)){
+                step.result("failed");return SaveResult::Failed;}}
             m_dirty = false;
+            total.result("saved");
             return SaveResult::Saved;
         } catch (...) { return SaveResult::Failed; }
     }
@@ -319,6 +355,7 @@ private:
 
 inline std::wstring ComputePipelineCacheName(const void* rootSignature, size_t rootSignatureSize,
     const void* shader, size_t shaderSize, UINT nodeMask, D3D12_PIPELINE_STATE_FLAGS flags) {
+    RtrPipelineTiming timing("cache.key",shaderSize);
     std::vector<uint8_t> identity;
     auto append = [&identity](const void* data, size_t size) {
         const auto* bytes = static_cast<const uint8_t*>(data);
@@ -332,7 +369,8 @@ inline std::wstring ComputePipelineCacheName(const void* rootSignature, size_t r
     append(shader, shaderSize);
     append(&nodeMask, sizeof(nodeMask));
     append(&flags, sizeof(flags));
-    const std::string digest = D3D12PipelineCache::Digest(identity.data(), identity.size());
+    std::string digest;
+    {RtrPipelineTiming step("cache.key_digest",identity.size());digest=D3D12PipelineCache::Digest(identity.data(), identity.size());}
     std::wstring name = L"compute-";
     name.reserve(name.size() + digest.size());
     for (char character : digest) name.push_back(static_cast<wchar_t>(character));

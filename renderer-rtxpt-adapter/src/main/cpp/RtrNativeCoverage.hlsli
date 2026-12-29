@@ -11,7 +11,13 @@ static bool rtrGrassMaskReceiver=false;
 static float rtrKnownCoverage=0;
 static float3 rtrReceiverDx=0,rtrReceiverDy=0;
 bool RtrCoverageEnabled(){return g.style.limits.w>=2;}
+#ifdef RTR_WORLD_RECEIVER
+float3 RtrWorldCameraRay(float2 displayPosition);
+#endif
 float3 RtrCameraDirection(float2 pixel){
+#ifdef RTR_WORLD_RECEIVER
+    return RtrWorldCameraRay(pixel*float2(g.opticalViewport.xy)/float2(g.grid.xy));
+#else
 #ifdef RTR_DISPLAY_RECEIVER
     float2 ndc=RtrLightingGridToNdc(pixel,float2(g.opticalViewport.xy))+g.farJitter.yz;
 #else
@@ -19,6 +25,7 @@ float3 RtrCameraDirection(float2 pixel){
 #endif
     float4 a=mul(g.inverseClip,float4(ndc,g.cameraNear.w,1)),b=mul(g.inverseClip,float4(ndc,g.farJitter.x,1));
     return RtrNormalize(mul((float3x3)g.cameraToWorld,b.xyz/b.w-a.xyz/a.w));
+#endif
 }
 float3 RtrWorldBarycentrics(float3 p,float3 a,float3 b,float3 c){
     float3 u=b-a,v=c-a,w=p-a;float uu=dot(u,u),uv=dot(u,v),vv=dot(v,v),wu=dot(w,u),wv=dot(w,v);
@@ -32,12 +39,16 @@ float3 RtrCoverageNeighbor(RayDesc ray,float3 offset,float lightDistance,float3 
     return ray.Origin+offset+direction*(dot(worldHit-ray.Origin-offset,normal)/denominator);
 }
 float4 RtrCoverageLevel(int textureIndex,float2 uv,uint policy,float lod){
+#ifdef RTR_WORLD_INDEXED_SAMPLERS
+    return t_Textures[NonUniformResourceIndex(textureIndex)].SampleLevel(s_Policies[NonUniformResourceIndex(policy&3u)],uv,lod);
+#else
     switch(policy&3){
         case 0:return t_Textures[NonUniformResourceIndex(textureIndex)].SampleLevel(s_TexturePolicy0,uv,lod);
         case 1:return t_Textures[NonUniformResourceIndex(textureIndex)].SampleLevel(s_TexturePolicy1,uv,lod);
         case 2:return t_Textures[NonUniformResourceIndex(textureIndex)].SampleLevel(s_TexturePolicy2,uv,lod);
         default:return t_Textures[NonUniformResourceIndex(textureIndex)].SampleLevel(s_TexturePolicy3,uv,lod);
     }
+#endif
 }
 bool RtrCoverageQuad(GeometryData geometry,RtrGeometryAttributes mapping,uint primitive,
         float3 p0,float3 p1,float3 p2,float2 t0,float2 t1,float2 t2,

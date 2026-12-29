@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -16,11 +17,13 @@
 #include "rtxpt_allocation_failure.h"
 #include "rtxpt_host_response_lookup.h"
 #include "rtxpt_gpu_profile.h"
+#include "rtxpt_world_fault_trace.h"
 #include "rtxpt_internal_gpu_timing.h"
 #include "rtxpt_native_rr.h"
 #include "rtxpt_visibility_history.h"
 #include "rtxpt_direct_regions.h"
 #include "rtxpt_visible_surface.h"
+#include "rtxpt_world_shading.h"
 #include "rtxpt_resource_reclaimer.h"
 #include "rtxpt_directional_flux.h"
 #include "rtxpt_contour_caster_index.h"
@@ -171,6 +174,8 @@ public:
     std::array<nvrhi::ComputePipelineHandle,8> uninstrumentedPipelines,directPipelines,directChannelPipelines;
     RtrVisibilityHistory visibilityHistory;
     RtrVisibleSurface visibleSurface;
+    RtrWorldShading worldShading;
+    bool preparedWorld=false;
     rtr::direct::Regions<Constants> directRegions;
     rtr::direct::Derivatives<Constants> opticalProof,edgeProof;
     uint64_t opticalRevision=0;
@@ -184,7 +189,7 @@ public:
     unsigned directTraceCount=0;
     unsigned directFinishTraceCount=0,directPublishTraceCount=0;
     void TraceDirectPublish(uint64_t frame,const char* route,bool ok,const char* reason){
-        if(rtr::direct::TraceNext(directPublishTraceCount))std::fprintf(stderr,
+        if(rtr::direct::TraceNext(directPublishTraceCount,frame))std::fprintf(stderr,
             "RTR_DIRECT_PUBLISH frame=%llu route=%s ok=%u reason=%s revision=%llu attributes=%llu\n",
             (unsigned long long)frame,route,unsigned(ok),reason,(unsigned long long)sceneRevision,(unsigned long long)publication);
     }
@@ -192,7 +197,7 @@ public:
         const auto recorded=directRegions.recorded;
         directRegions.Finish(frame,ok,why);
         if(!directRegions.Tracking())retainedSignals=false;
-        if(frame&&active&&rtr::direct::TraceNext(directFinishTraceCount))std::fprintf(stderr,
+        if(frame&&active&&rtr::direct::TraceNext(directFinishTraceCount,frame))std::fprintf(stderr,
             "RTR_DIRECT_FINISH frame=%llu lighting_frame=%llu recorded=%llu accepted=%llu status=%s reason=%s\n",
             (unsigned long long)frame,(unsigned long long)sequence,(unsigned long long)recorded,(unsigned long long)directRegions.accepted,
             !ok?"revoked":!recorded?"not-recorded":recorded==frame?"accepted":"revoked",
@@ -200,7 +205,7 @@ public:
     }
     void TraceDirect(const char* route,const char* reason,uint32_t writes=0,unsigned dispatches=0,
             uint64_t groups=0,unsigned indirectDispatches=0,bool bound=false,const rtr::direct::Plan* rects=nullptr){
-        if(!rtr::direct::TraceNext(directTraceCount))return;
+        if(!rtr::direct::TraceNext(directTraceCount,sequence))return;
         char rectangles[256]="-";
         if(rects&&rects->count){
             size_t pos=0;
@@ -243,7 +248,10 @@ public:
     static constexpr uint32_t DefaultTraversalRoles=7u, MediumTraversalRole=32u;
     static constexpr uint32_t SecondarySurfaceTraversalRole=8u, SecondarySurfaceAttributeRole=128u;
     static constexpr uint32_t AllTraversalRoles=DefaultTraversalRoles|MediumTraversalRole|SecondarySurfaceTraversalRole;
-    static constexpr uint32_t AllAttributeTraversalRoles=DefaultTraversalRoles|MediumTraversalRole|SecondarySurfaceAttributeRole;
+    // Display-only geometry is addressable for layer-pool recovery but never
+    // masks a shadow/secondary ray or duplicates a closed dielectric boundary.
+    static constexpr uint32_t DisplayTraversalRole=16u,DisplayAttributeRole=256u;
+    static constexpr uint32_t AllAttributeTraversalRoles=DefaultTraversalRoles|MediumTraversalRole|SecondarySurfaceAttributeRole|DisplayAttributeRole;
     std::unordered_map<std::string,uint32_t> traversalRoles;
     std::unordered_set<std::string> traversalMaskChanges;
     size_t mediumTraversalCount=0;
@@ -1015,7 +1023,7 @@ public:
     }
 
     void Prepare(nvrhi::IDevice* device,donut::engine::ShaderFactory& factory,nvrhi::IBindingLayout* bindlessLayout,
-            const RtrSparseLighting* sources,uint32_t analyticCount,bool authoritativeVisibility,bool hasGeometry){
+            const RtrSparseLighting* sources,uint32_t analyticCount,bool authoritativeVisibility,bool hasGeometry,bool world=false){
         dielectricProbe.Poll();
         internalTiming.Poll();
         directBudgetTrace.DrainReady();
@@ -1058,7 +1066,14 @@ public:
             layout=preparedLayout;
         }
         const auto* integers=reinterpret_cast<const uint32_t*>(constants.words.data());
-        const bool extentChanged=width!=integers[40]||height!=integers[41];
+        if(world){
+            width=integers[40];height=integers[41];mask=integers[42];
+            retainedSignals=false;
+            preparedWorld=true;
+            return;
+        }
+        const bool extentChanged=preparedWorld||width!=integers[40]||height!=integers[41];
+        preparedWorld=false;
         if(extentChanged||((mask^integers[42])&(LegacySignalMask|ContourMask))){
             std::array<nvrhi::TextureHandle,DielectricSignal> next{};
             for(unsigned i=0;i<next.size();i++)if((integers[42]&((1u<<i)|(i==5?ContourMask:0)))!=0){
@@ -1566,7 +1581,7 @@ public:
                 {apertureField.Invalidate();visibilityHistory.Invalidate(RtrVisibilityTrace::Instance);}
         }
         const uint32_t attributes=uint32_t(value.rolesVisibility.x);
-        const uint32_t roles=(attributes&(DefaultTraversalRoles|MediumTraversalRole))|
+        const uint32_t roles=attributes==DisplayAttributeRole?DisplayTraversalRole:(attributes&(DefaultTraversalRoles|MediumTraversalRole))|
             ((attributes&SecondarySurfaceAttributeRole)?SecondarySurfaceTraversalRole:0u);
         const uint32_t previousRoles=TraversalRoles(name);
         if(roles!=previousRoles){
@@ -1999,7 +2014,16 @@ public:
             nvrhi::ICommandList* command,const std::shared_ptr<donut::engine::Scene>& scene,
             const RtrSceneRowChanges& rows,bool managed,nvrhi::rt::IAccelStruct* tlas,RtrSparseLighting& sources,nvrhi::ISampler* sampler,nvrhi::IBuffer* analytic,
             uint32_t lightCount,uint32_t lightRoot,uint32_t treeBase,nvrhi::ITexture* fallbackSky,
-            const AnalyticRecords& analyticRecords){
+            const AnalyticRecords& analyticRecords,const RtrWorldVisibility* worldVisibility=nullptr,
+            const RtrWorldShadingTarget* worldTarget=nullptr,const std::function<void()>& recordWorldVisibility={}){
+        const bool world=worldVisibility&&worldTarget&&bool(recordWorldVisibility);
+        std::optional<RtrWorldFault::Frame> traceFrame;
+        if(RtrWorldFault::Level())traceFrame.emplace(sequence,sceneRevision);
+        RTR_WORLD_LOG("dispatch","world=%d visibility=%d target=%d callback=%d grid=%ux%u lights=%u root=%u treeBase=%u managed=%d command=%p",
+            int(world),int(worldVisibility!=nullptr),int(worldTarget!=nullptr),int(bool(recordWorldVisibility)),
+            unsigned(width),unsigned(height),lightCount,lightRoot,treeBase,int(managed),static_cast<void*>(command));
+        if((worldVisibility||worldTarget||recordWorldVisibility)&&!world)
+            throw std::invalid_argument("Incomplete native world pipeline inputs");
         std::optional<RtrDiagnostics::Scope> cpuPhase;
         cpuPhase.emplace(RtrDiagnostics::LightingResourceUpdates,1,0,2);
         const auto uploadScope=RtrGpuProfile::Begin(command,"NativeLightingUpload",-1);
@@ -2021,15 +2045,15 @@ public:
             attributeWork[3]+=surfaceDirty.size()*sizeof(rtr::upstream::SurfaceMaterialRow);
             surfaceDirty.clear();
         }
-        UploadAttributes(device,command,scene,rows);UploadSurfaceRuns(device,command);sources.Upload(device,command);
+        UploadAttributes(device,command,scene,rows);UploadSurfaceRuns(device,command);sources.Upload(device,command,factory);
         // Resolve names after resident instance rows are final, never persist scene GPU slots across frames.
-        if(indirect&&directionalFlux.triangles.ResolveVolumes([&](const std::string& name){
+        if((indirect||world)&&directionalFlux.triangles.ResolveVolumes([&](const std::string& name){
             const auto found=instanceSlots.find(name);
             if(found==instanceSlots.end()||!(TraversalRoles(name)&MediumTraversalRole))
                 throw std::invalid_argument("Optical triangle emitter medium is not resident in the traced scene: "+name);
             return found->second;
         }))++opticalRevision;
-        if(mask&DielectricMask){
+        if(world||(mask&DielectricMask)){
             if(mediumTraversalCount&&!pendingDielectricSky.empty())UploadDielectricSky(device,command);
             auto& slots=constants.cameraSlots;
             slots.fill(cameraVolumes?UINT32_MAX:0u);
@@ -2040,13 +2064,13 @@ public:
             }
         }
         const bool runMain=RunMainLighting();
-        if(runMain&&sourceHistoryClear){for(auto& texture:sourceHistory)command->clearTextureUInt(texture,nvrhi::AllSubresources,0);sourceHistoryClear=false;}
-        const bool seeded=runMain&&sourceHistoryActive&&!workStatisticsEnabled;
+        if(!world&&runMain&&sourceHistoryClear){for(auto& texture:sourceHistory)command->clearTextureUInt(texture,nvrhi::AllSubresources,0);sourceHistoryClear=false;}
+        const bool seeded=!world&&runMain&&sourceHistoryActive&&!workStatisticsEnabled;
         auto* words=reinterpret_cast<uint32_t*>(constants.words.data());words[72]=uint32_t(applicationData.size());words[73]=uint32_t(publication);words[74]=uint32_t(publication>>32);
-        const bool mappedSky=dielectricRadiance&&dielectricSky;
+        const bool mappedSky=(world||dielectricRadiance)&&dielectricSky;
         words[75]=(workStatisticsEnabled?1:0)|((specialRoleCount||!alphaMeshes.empty())?2:0)|(instanceCandidates?4:0)|(seeded?8:0)|((maskedScalarCandidates||surfaceCandidateCount)?32:0)
             |(geometryGeneration!=lastGeometryGeneration?16:0)|(roleMaskTraversal?64:0)|(mappedSky?DielectricSkyFlag:0)
-            |(materialIndependentDiffuse&&words[43]?0x08000000u:0u);
+            |((world||materialIndependentDiffuse)&&words[43]?0x08000000u:0u);
         words[76]=uint32_t(timeNanos);words[77]=uint32_t(uint64_t(timeNanos)>>32);
         if(!scrollingNormals.empty()){
             constexpr int64_t nanosPerSecond=1000000000;
@@ -2055,24 +2079,29 @@ public:
             words[78]=uint32_t(seconds)&65535u;constants.words[79]=float(nanos)*1e-9f;
         }
         words[39]=lightCount;words[51]=lightRoot;words[59]=treeBase;
-        const bool runDirectionalFlux=indirect&&mediumTraversalCount&&directionalFlux.Prepared()&&(constants.words[47]>0||constants.words[55]>0);
+        const bool worldFlux=world&&(mask&2u)&&mediumTraversalCount;
+        const bool runDirectionalFlux=(worldFlux||(indirect&&mediumTraversalCount&&directionalFlux.Prepared()))&&(constants.words[47]>0||constants.words[55]>0);
         if(runDirectionalFlux)SyncDirectionalBounds(scene,rows,managed,constants.words[58]);
         else directionalBoundsSynchronized=false;
-        if(sunPenumbra)SyncContourIndex(device,command,scene,rows,managed&&(mask&ContourMask)&&
+        if(sunPenumbra&&!world)SyncContourIndex(device,command,scene,rows,managed&&(mask&ContourMask)&&
             constants.opticalViewport[0]>=width&&constants.opticalViewport[1]>=height&&
             (constants.opticalViewport[0]>width||constants.opticalViewport[1]>height)&&
             (constants.words[47]>0||constants.words[55]>0)&&scene->GetSceneGraph()->GetSkinnedMeshInstances().empty());
         else contourSynchronized=false;
-        const bool probeFrame=dielectricRadiance&&dielectricProbe.Select(sequence,sceneRevision,width,height,constants.words.data(),timeNanos);
-        const bool runFiniteFlux=indirect&&mediumTraversalCount&&directionalFlux.Prepared()&&!directionalFlux.triangles.Empty();
-        if(materialIndependentDiffuse&&reconstruction.requested)
+        const bool probeFrame=!world&&dielectricRadiance&&dielectricProbe.Select(sequence,sceneRevision,width,height,constants.words.data(),timeNanos);
+        const bool runFiniteFlux=(worldFlux||(indirect&&mediumTraversalCount&&directionalFlux.Prepared()))&&!directionalFlux.triangles.Empty();
+        if(!world&&materialIndependentDiffuse&&reconstruction.requested)
             throw std::logic_error("Material-independent diffuse output requires reconstruction NONE");
         // Publication always gets a fresh lease. Only the managed owner's
         // unencoded textures can survive. Their dependency keys are separate.
-        const bool retain=regionalDirect&&runMain&&managed&&roleMaskTraversal&&!seeded
+        const bool retain=!world&&regionalDirect&&runMain&&managed&&roleMaskTraversal&&!seeded
             &&!reconstruction.requested&&!probeFrame&&!selectedSparseDirect&&!workStatisticsEnabled;
         const bool previousEligible=retainedSignals;
         retainedSignals=false;
+        if(world){
+            constants.opticalViewport[0]=worldVisibility->width;
+            constants.opticalViewport[1]=worldVisibility->height;
+        }
         command->writeBuffer(constantBuffer,&constants,sizeof(constants));
         RtrGpuProfile::End(command,uploadScope);
         cpuPhase.reset();
@@ -2086,11 +2115,43 @@ public:
             nvrhi::BindingSetItem::StructuredBuffer_SRV(10,lookup),nvrhi::BindingSetItem::StructuredBuffer_SRV(11,analytic),
             nvrhi::BindingSetItem::StructuredBuffer_SRV(12,surfaceMaterials),nvrhi::BindingSetItem::Sampler(0,sampler),
             nvrhi::BindingSetItem::StructuredBuffer_SRV(13,surfaceIndices),
-            nvrhi::BindingSetItem::Texture_UAV(0,direct?direct:dummyColor),nvrhi::BindingSetItem::Texture_UAV(1,indirect?indirect:dummyColor),
-            nvrhi::BindingSetItem::Texture_UAV(2,geometry?geometry:dummyColor),nvrhi::BindingSetItem::Texture_UAV(3,identity?identity:dummyIdentity),nvrhi::BindingSetItem::RawBuffer_UAV(4,work),
-            nvrhi::BindingSetItem::Texture_UAV(12,directionalSpecular?directionalSpecular:dummyColor)};
+            nvrhi::BindingSetItem::Texture_UAV(0,!world&&direct?direct:dummyColor),nvrhi::BindingSetItem::Texture_UAV(1,!world&&indirect?indirect:dummyColor),
+            nvrhi::BindingSetItem::Texture_UAV(2,!world&&geometry?geometry:dummyColor),nvrhi::BindingSetItem::Texture_UAV(3,!world&&identity?identity:dummyIdentity),nvrhi::BindingSetItem::RawBuffer_UAV(4,work),
+            nvrhi::BindingSetItem::Texture_UAV(12,!world&&directionalSpecular?directionalSpecular:dummyColor)};
         for(uint32_t i=0;i<8;++i){if(!textureSamplers[i])throw std::runtime_error("Adapter texture sampler is not configured");bindings.bindings.push_back(nvrhi::BindingSetItem::Sampler(i+1,textureSamplers[i]));}
-        bindings.bindings.push_back(nvrhi::BindingSetItem::Texture_UAV(ReliefDepthUav,reliefDepth?reliefDepth:dummyColor));
+        bindings.bindings.push_back(nvrhi::BindingSetItem::Texture_UAV(ReliefDepthUav,!world&&reliefDepth?reliefDepth:dummyColor));
+        if(world){
+            cpuPhase.reset();
+            const auto visibilityTime=RtrGpuProfile::Begin(command,"WorldVisibility",-1);
+            RTR_WORLD_LOG("visibility.parent","edge=begin gpuSession=%llu event=%llu queue=%d slot=%u",
+                RtrWorldFault::U64(visibilityTime.session),RtrWorldFault::U64(visibilityTime.serial),visibilityTime.queue,visibilityTime.slot);
+            recordWorldVisibility();
+            RtrGpuProfile::End(command,visibilityTime);
+            RTR_WORLD_LOG("visibility.parent","edge=recorded event=%llu visibilitySeq=%llu visibilityRev=%llu",
+                RtrWorldFault::U64(visibilityTime.serial),RtrWorldFault::U64(worldVisibility->sequence),RtrWorldFault::U64(worldVisibility->revision));
+            if(worldVisibility->sequence!=sequence||worldVisibility->revision!=sceneRevision)
+                throw std::invalid_argument("Native world visibility does not belong to current scene revision");
+            bindings.bindings.push_back(nvrhi::BindingSetItem::Texture_UAV(13,dummyColor));
+            std::function<void(nvrhi::IBindingLayout*,nvrhi::IBindingSet*,nvrhi::ITexture*)> flux;
+            if(runDirectionalFlux||runFiniteFlux)flux=[&](nvrhi::IBindingLayout* inputLayout,nvrhi::IBindingSet* input,nvrhi::ITexture* output){
+                directionalFlux.PrepareWorld(device,factory,layout,bindless,inputLayout);
+                auto fluxBindings=bindings;
+                for(auto& item:fluxBindings.bindings)if(item.slot==1&&item.type==nvrhi::ResourceType::Texture_UAV){
+                    item=nvrhi::BindingSetItem::Texture_UAV(1,output);break;
+                }
+                const bool guide=runDirectionalFlux&&directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),
+                    fluxBindings,constants.words.data(),&directionalMedia,width,height,true,nullptr,false,
+                    worldVisibility->width,worldVisibility->height,0,input);
+                if(runFiniteFlux)directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),fluxBindings,
+                    constants.words.data(),nullptr,width,height,true,output,guide,worldVisibility->width,worldVisibility->height,0,input);
+            };
+            worldShading.Record(device,factory,command,layout,dispatchBindings.Get(device,bindings,layout),bindless,
+                scene->GetDescriptorTable(),*worldVisibility,*worldTarget,width,height,sequence,
+                mappedSky?dielectricSky.Get():fallbackSky,flux,bindings,
+                lightCount<=1&&sources.SingleGroup()&&(sources.records.empty()||sources.ChannelExecutor()));
+            ++executedFrames;
+            return;
+        }
         nvrhi::BindingSetDesc penumbraBindings;
         if(sunPenumbra){
             penumbraBindings=bindings;
@@ -2304,7 +2365,7 @@ public:
                 RtrGpuProfile::Stage timing(command,parent,"DirectSurfaceBinding");
                 if(auto* surface=visibleSurface.binding(device,command)){
                     const auto& live=scene->GetSceneGraph()->GetMeshInstances();
-                    const bool traceOwners=directBudgetTrace.Enabled();
+                    const bool traceOwners=directBudgetTrace.Enabled(sequence);
                     if(traceOwners)command->clearBufferUInt(work,0);
                     visibleSurface.BindOwners(command,traceOwners,[&](uint64_t id,auto& row){
                         auto name="i"+std::to_string(id);
@@ -2476,10 +2537,21 @@ public:
         if(flux&&directRegions.recorded&&(update.full||(update.writes&2u)))
             command->copyTexture(indirectBase,nvrhi::TextureSlice(),indirect,nvrhi::TextureSlice());
         bool finestFluxGuideReady=false;
+        const bool auditFlux=runDirectionalFlux&&!keepOptics&&!workStatisticsEnabled&&!internalTiming.lighting&&
+            directBudgetTrace.Enabled(sequence)&&directBudgetTrace.FluxWork();
         if(runDirectionalFlux&&!keepOptics){
             RtrDiagnostics::Scope cpu(RtrDiagnostics::LightingDirectionalFluxRecord,1,0,2);
+            // Never infer misses from raster hints, partial writes or a previous frame.
+            static const bool missTrial=[] {const char* v=std::getenv("RTR_RTXPT_FLUX_MISS");return v&&std::strcmp(v,"1")==0;}();
+            const bool missProof=missTrial&&identity&&(directWrites&8u)&&!surfaceBound&&update.full&&!seeded&&
+                    !selectedSparseDirect&&!reconstruction.requested&&!internalTiming.lighting&&!workStatisticsEnabled&&
+                    UseDirectPipeline(sources.VisibleMax())&&std::strcmp(directRoute,"ray-full")==0;
+            if(missProof)command->setTextureState(identity,nvrhi::AllSubresources,nvrhi::ResourceStates::UnorderedAccess);
+            if(auditFlux&&!surfaceBound)command->clearBufferUInt(work,0);
+            if(auditFlux)command->setBufferState(work,nvrhi::ResourceStates::UnorderedAccess);
             finestFluxGuideReady=directionalFlux.Dispatch(device,command,scene->GetDescriptorTable(),fluxBindings,constants.words.data(),&directionalMedia,width,height,
-                materialIndependentDiffuse);
+                materialIndependentDiffuse,nullptr,false,constants.opticalViewport[0],constants.opticalViewport[1],
+                uint32_t(auditFlux)|(uint32_t(missProof)<<1));
         }
         if(sunPenumbra&&!keepEdges){
             RtrDiagnostics::Scope cpu(RtrDiagnostics::LightingPenumbraRecord,1,0,2);
@@ -2553,9 +2625,9 @@ public:
             }
             RtrGpuProfile::End(command,scope);
         }
-        if(directBudgetTrace.Enabled()&&(surfaceBound||(directShade&&!keepEdges)))
+        if(directBudgetTrace.Enabled(sequence)&&(surfaceBound||(directShade&&!keepEdges)||(auditFlux&&finestFluxGuideReady)))
             directBudgetTrace.Capture(device,command,directShade&&!keepEdges?dielectricRefinementJobs.Get():nullptr,
-                    sequence,width*height,((width*height+3)/4+63)/64,directPlan,surfaceBound?work.Get():nullptr);
+                    sequence,width*height,((width*height+3)/4+63)/64,directPlan,work.Get(),surfaceBound,auditFlux&&finestFluxGuideReady);
         if(dielectricBinding&&!keepOptics)dispatchDielectric();
         if(seeded)sourceHistoryRead=1-sourceHistoryRead;
         if(reconstruction.requested){

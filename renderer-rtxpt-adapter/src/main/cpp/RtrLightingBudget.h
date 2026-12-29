@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include "RtrLightingBudgetPolicy.h"
 
 // A work quota, not a performance measurement. Direct sites include a primary
@@ -15,6 +16,14 @@ inline constexpr uint32_t MaxJobs=16384;
 inline constexpr uint32_t MaxExtent=16384;
 
 struct DirectPlan {uint32_t capacity=0,optionalJobs=0,sitesPerJob=0,sunExtraProbes=0;};
+// Emission samples cover area in light space, not camera pixels. Scale only
+// optional density (linear sampling ratio), never crop the projected media.
+// Preserve a full wave per possible tile and the reference on unknown layouts.
+inline uint32_t EmissionBudget(uint32_t w,uint32_t h,uint32_t vw,uint32_t vh,uint32_t reference,uint32_t tiles){
+    if(!w||!h||vw<w||vh<h||vw>MaxExtent||vh>MaxExtent||vw>4*w||vh>4*h||!reference)return reference;
+    const double ratio=std::sqrt(double(w)*double(h)/(double(vw)*double(vh)));
+    return std::min(reference,std::max(uint32_t(std::ceil(reference*ratio)),std::min(reference/64,tiles)*64));
+}
 inline DirectPlan PlanDirect(uint32_t width,uint32_t height,uint32_t viewportWidth,uint32_t viewportHeight){
     if(!width||!height||viewportWidth<width||viewportHeight<height
         ||viewportWidth>MaxExtent||viewportHeight>MaxExtent

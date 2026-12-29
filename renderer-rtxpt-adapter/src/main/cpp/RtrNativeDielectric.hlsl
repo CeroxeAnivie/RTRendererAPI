@@ -68,7 +68,11 @@ void RtrWriteProbeResult(uint2 pixel,float4 signal){
 #include "RtrNativeOpticalQueries.hlsli"
 
 RWTexture2D<float4> u_Dielectric : register(u15);
+#ifdef RTR_WORLD_OPTICAL_LIBRARY
+Texture2D<float4> t_DielectricSky : register(t5,space5);
+#else
 Texture2D<float4> t_DielectricSky : register(t15);
+#endif
 
 static const uint RtrPathLimit = 24u;
 static const uint RtrWorkLimit = 48u;
@@ -250,9 +254,13 @@ static bool rtrPanePath;
 #endif
 
 float3 RtrOpticalCameraDirection(float2 position,uint2 extent){
+#ifdef RTR_WORLD_OPTICAL_LIBRARY
+    return RtrWorldCameraRay(position);
+#else
     float2 ndc=position/float2(extent)*float2(2,-2)+float2(-1,1)+g.farJitter.yz;
     float4 nearView=mul(g.inverseClip,float4(ndc,g.cameraNear.w,1)),farView=mul(g.inverseClip,float4(ndc,g.farJitter.x,1));
     return RtrNormalize(mul((float3x3)g.cameraToWorld,farView.xyz/farView.w-nearView.xyz/nearView.w));
+#endif
 }
 
 // Only the coarse primary uses the just-written NORMAL_DISTANCE. Its 32-bit distance
@@ -267,7 +275,11 @@ bool RtrPrimaryBlocked(RayDesc ray,float receiverDistance){
     return RtrHasOpticalReceiver(ray);
 }
 
-float4 RtrTraceDielectric(uint2 pixel,uint2 extent,float2 subpixel)
+float4 RtrTraceDielectric(uint2 pixel,uint2 extent,float2 subpixel
+#ifdef RTR_WORLD_OPTICAL_LIBRARY
+    , RtrOpticalHit worldHit, bool directWorldHit, float worldReceiverDistance
+#endif
+)
 {
     rtrTransmittedFlight=0;rtrEntryPlane=0;
     bool ballistic=true;
@@ -286,7 +298,9 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent,float2 subpixel)
     ray.TMin=g.gi.z;ray.TMax=1e20;
     bool immersed=g.cameraMediumSlots.x!=0&&g.cameraMediumSlots.x!=0xffffffffu;
     rtrPrimaryReceiverDistance=-1;
-#if RTR_DIELECTRIC_PASS == 0
+#ifdef RTR_WORLD_OPTICAL_LIBRARY
+    if(!immersed)rtrPrimaryReceiverDistance=worldReceiverDistance;
+#elif RTR_DIELECTRIC_PASS == 0
     if(!immersed&&(g.grid.z&4u)!=0&&RtrQueryFlags()==RAY_FLAG_FORCE_NON_OPAQUE)
         rtrPrimaryReceiverDistance=u_Geometry[pixel].w;
 #endif
@@ -307,7 +321,19 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent,float2 subpixel)
         }
     }
     RtrOpticalHit hit;
+#ifdef RTR_WORLD_OPTICAL_LIBRARY
+    [branch]if(!immersed&&directWorldHit){hit=worldHit;}
+    else
+#endif
     [branch]if(immersed){
+#ifdef RTR_WORLD_OPTICAL_LIBRARY
+        if(directWorldHit){
+            // The current opaque terminal is already known. Only a nearer
+            // optical boundary can supersede it on the unbent camera segment.
+            RayDesc visible=ray;visible.TMax=worldHit.distance+RtrOpticalContactTolerance(worldHit.distance);
+            if(!RtrFirstMedium(visible,hit))hit=worldHit;
+        }else
+#endif
         if(!RtrFindOpticalHit(ray,RtrReceiverRole|RtrMediumRole,hit)){
             RTR_PROBE(14,uint3(0,0,2),float4(0,0,0,0));
             return 0;
@@ -560,6 +586,7 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent,float2 subpixel)
     return resolved?float4(radiance,firstDistance):0;
 }
 
+#ifndef RTR_WORLD_OPTICAL_LIBRARY
 float4 RtrTraceViewportPixel(uint2 pixel){return RtrTraceDielectric(pixel,g.opticalViewport.xy,0.);}
 
 #if RTR_DIELECTRIC_PASS < 2
@@ -728,3 +755,4 @@ ByteAddressBuffer t_RefinementJobs : register(t16);
 #include "RtrDielectricDetail.hlsli"
 #endif
 #endif
+#endif // !RTR_WORLD_OPTICAL_LIBRARY

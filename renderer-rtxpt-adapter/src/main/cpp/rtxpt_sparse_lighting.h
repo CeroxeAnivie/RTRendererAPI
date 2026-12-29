@@ -195,7 +195,10 @@ public:
             WriteBounded(command,buffer,&data.at(first),count*sizeof(T),(offset+first)*sizeof(T));work[counter]+=count*sizeof(T);},
             CoalesceUploads()?rtr::UploadRanges::MergeGapBytes:0);
     }
-    void Upload(nvrhi::IDevice* device,nvrhi::ICommandList* command){
+    void Upload(nvrhi::IDevice* device,nvrhi::ICommandList* command,donut::engine::ShaderFactory& factory){
+        RTR_WORLD_LOG("sparse.upload","dirty=%d full=%d regionFull=%d sources=%zu changedSources=%zu changedNodes=%zu packed=%zu changedRegions=%zu buckets=%u indexed=%d nodeCapacity=%u regionCapacity=%u coalesce=%d",
+            int(headerDirty),int(full),int(regions.full),records.size(),dirtyRecords.size(),dirtyNodes.size(),regions.packed.size(),
+            regions.dirtyNodes.size(),unsigned(regions.buckets),int(regions.indexed),nodeCapacity,regionCapacity,int(CoalesceUploads()));
         if(!headerDirty)return;
         RtrDiagnostics::Scope evidence(RtrDiagnostics::SparseUpload,dirtyRecords.size(),regions.dirtyNodes.size(),1,0,0,0,
             full||regions.full?RtrDiagnostics::CapacityGrowth:RtrDiagnostics::PoolHit,
@@ -214,7 +217,7 @@ public:
         UploadSpans(command,sourceBuffer,records,dirtyRecords,1,5);UploadSpans(command,treeBuffer,queryNodes,dirtyNodes,0,6);
         if(!regions.packed.empty()){
             if(full||regions.full){const auto bytes=regions.packed.size()*64;WriteBounded(command,treeBuffer,regions.packed.data(),bytes,size_t(nodeCapacity)*64);work[6]+=bytes;regions.work[8]+=bytes;}
-            else if(CoalesceUploads()&&regionScatter.Record(device,command,treeBuffer,nodeCapacity,regions)){
+            else if(CoalesceUploads()&&regionScatter.Record(device,command,treeBuffer,nodeCapacity,regions,factory)){
                 const auto bytes=regions.dirtyNodes.size()*68;work[6]+=bytes;regions.work[8]+=bytes;
             }else{
                 rtr::UploadRanges::ForEachRegional(regions.dirtyNodes,regions.packed.size(),[&](size_t first,size_t count){
@@ -223,6 +226,7 @@ public:
             }
         }
         regions.Uploaded();
+        RTR_WORLD_LOG("sparse.uploaded","sourceBytesTotal=%llu nodeBytesTotal=%llu growths=%llu",RtrWorldFault::U64(work[5]),RtrWorldFault::U64(work[6]),RtrWorldFault::U64(work[7]));
         dirtyRecords.clear();dirtyNodes.clear();full=headerDirty=false;
     }
 };

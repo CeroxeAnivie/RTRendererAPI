@@ -10,6 +10,11 @@ static void Require(bool pass,const char* reason){
 }
 
 int main(){
+    Require(EmissionBudget(2560,1494,2560,1494,65536,16)==65536,"Aligned grid changed emission");
+    Require(EmissionBudget(0,1,8,1,65536,16)==65536,"Unknown grid depleted emission");
+    Require(EmissionBudget(854,498,2560,1494,65536,16)==21854,"Use real odd display extent");
+    Require(EmissionBudget(640,374,2560,1494,65536,16)>16384,"Do not assume integer quality levels");
+    for(unsigned i=640;i<=2560;i++)Require(EmissionBudget(i,747,2560,1494,65536,16)<=EmissionBudget(i+1,747,2560,1494,65536,16),"Nonmonotonic lattice density");
     Require(PlanDirect(0,30,100,100).capacity==0,"Zero grid axis must never dispatch");
     Require(PlanDirect(32,30,31,100).capacity==0,"RT grid cannot exceed the viewport");
     Require(PlanDirect(2560,1494,2560,1494).capacity==0,"One-to-one needs no refinement atlas jobs");

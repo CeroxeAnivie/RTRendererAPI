@@ -7,7 +7,7 @@ import top.ceroxe.rt.renderer.api.*;
 
 /** Retained input conversion and ownership at the original RTXPT call boundary. */
 final class RtxptRenderer implements Renderer, RtxptAccess,
-        SparseLightingControl, NativeLightingControl, RtxptVisibleSurfaceAccess {
+        SparseLightingControl, NativeLightingControl, RtxptVisibleSurfaceAccess, RtxptWorldAccess {
     private final Thread owner=Thread.currentThread();
     private final boolean externalPresentation;
     private final boolean officialOnly;
@@ -95,6 +95,7 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
     @Override public <T> Optional<T> extension(Class<T> type){
         Objects.requireNonNull(type);
         if(officialOnly&&(type==NativeLightingControl.class||type==SparseLightingControl.class||type==RtxptVisibleSurfaceAccess.class))return Optional.empty();
+        if(type==RtxptWorldAccess.class&&(officialOnly||!externalPresentation))return Optional.empty();
         return type.isInstance(this)?Optional.of(type.cast(this)):Optional.empty();
     }
     @Override public SceneUpdateResult apply(SceneTransaction tx){return apply(tx,List.of(),LongBuffer.allocate(0));}
@@ -142,7 +143,35 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
     @Override public FrameSubmissionResult submit(RenderFrameRequest frame){
         return submit(frame,false,null,ConsumerScheduling.INDEPENDENT);
     }
+    @Override public Optional<RtxptWorldFrameLease> submitWorld(RenderFrameRequest request,RtxptWorldAccess.View view){
+        ready();Objects.requireNonNull(request);Objects.requireNonNull(view);
+        if(officialOnly||!externalPresentation||nativeScene!=null||nativeLightingPlan==null||lightingReconstruction!=NativeLightingReconstruction.NONE)
+            throw new IllegalStateException("Unified world requires external presentation and a managed native scene without host reconstruction");
+        if(request.minimumSceneRevision()!=revision||request.sequence()<=0||!request.camera().hasExactProjection()
+                ||request.camera().exactProjection().viewportWidth()!=view.width()||request.camera().exactProjection().viewportHeight()!=view.height())
+            throw new IllegalArgumentException("World view does not match the retained scene or exact projection");
+        if(sharedVisibleSurface!=null||visibleSurfaceShadow.pending()!=null)
+            throw new IllegalStateException("A unified world cannot consume a GL receiver publication");
+        var packet=new long[1][];
+        submit(request,true,null,ConsumerScheduling.INDEPENDENT,view,packet);
+        var p=packet[0];
+        if(p.length==0)return Optional.empty();
+        try{
+            var lease=RtxptWorldFrameLease.fromNative(handle,p);
+            var frame=lease.frame();
+            if(frame.sequence()!=request.sequence()||frame.sceneRevision()!=revision||frame.resourceGeneration()!=view.resourceGeneration()
+                    ||frame.width()!=view.width()||frame.height()!=view.height())throw new IllegalStateException("Final world lease disagrees with submitted frame");
+            return Optional.of(lease);
+        }catch(RuntimeException|Error failure){
+            if(p.length>=4)try{RtxptNative.releaseWorldFrame(handle,(int)p[1],p[2],p[3],false);}catch(RuntimeException|Error cleanup){failure.addSuppressed(cleanup);}
+            throw failure;
+        }
+    }
     private FrameSubmissionResult submit(RenderFrameRequest frame,boolean admitted,java.util.function.Consumer<LightingFrameLease> output,ConsumerScheduling scheduling){
+        return submit(frame,admitted,output,scheduling,null,null);
+    }
+    private FrameSubmissionResult submit(RenderFrameRequest frame,boolean admitted,java.util.function.Consumer<LightingFrameLease> output,
+            ConsumerScheduling scheduling,RtxptWorldAccess.View world,long[][] worldPacket){
         ready();Objects.requireNonNull(frame);long begin=recorder.clock();
         RtxptInputContract.validateFrame(frame,nativeLightingPlan!=null);
         var projection=frame.camera().hasExactProjection()?frame.camera().exactProjection():null;
@@ -255,7 +284,7 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
                         resourceBorrow=resourcePackets.borrow(delta.memory());
                         long meshTransfer=resourcePackets.pendingMeshTransfer();
                         boolean prefix=false;
-                        if(!first&&!reset&&!extentChanged&&nativeLightingPlan!=null&&delta.meshes()!=0)
+                         if(world==null&&!first&&!reset&&!extentChanged&&nativeLightingPlan!=null&&delta.meshes()!=0)
                             prefix=meshTransfer!=0?RtxptNative.startResourcesOwned(handle,resourceBorrow.buffer(),meshTransfer)
                                     :RtxptNative.startResources(handle,resourceBorrow.buffer());
                         if(prefix){if(meshTransfer!=0)resourcePackets.transferred();}
@@ -315,7 +344,9 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
             }
             begin=recorder.clock();failed=true;
             try{
-                if(RtxptNative.frame(handle)==0){windowClosed=true;throw new IllegalStateException("RTXPT window closed before frame completion");}
+                if(world!=null)worldPacket[0]=RtxptNative.worldFrame(handle,frame.sequence(),revision,world.resourceGeneration(),
+                        world.width(),world.height(),nativeWidth,nativeHeight,world.viewProjection(),world.origin(),world.fogColor(),world.draws());
+                else if(RtxptNative.frame(handle)==0){windowClosed=true;throw new IllegalStateException("RTXPT window closed before frame completion");}
                 failed=false;
             }
             finally{recorder.add(frame.sequence(),revision,RtxptDiagnostics.Stage.RTXPT_FRAME,begin,1,0,failed);}
@@ -334,6 +365,9 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
             for(var reason:frame.temporalHistoryResets())reasons.add(HistoryInvalidationReason.valueOf(reason.name()));
             result=FrameSubmissionResult.accepted(submitted,revision,reasons);
         }catch(RuntimeException|Error failure){
+            if(worldPacket!=null&&worldPacket[0]!=null&&worldPacket[0].length>=4)try{
+                var packet=worldPacket[0];RtxptNative.releaseWorldFrame(handle,(int)packet[1],packet[2],packet[3],false);
+            }catch(RuntimeException|Error cleanup){failure.addSuppressed(cleanup);}
             if(submittedVisibleSurface&&handle!=0)try{
                 clearVisibleSurfaceShadowState();RtxptNative.invalidateVisibleSurface(handle);
                 if(reservedSurface!=null){

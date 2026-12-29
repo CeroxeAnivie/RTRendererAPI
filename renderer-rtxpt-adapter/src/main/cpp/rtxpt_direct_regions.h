@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -17,12 +18,23 @@ inline bool Enabled(){
     static const bool on=[] {const char* v=std::getenv("RTR_RTXPT_REGIONAL_DIRECT");return v&&std::strcmp(v,"1")==0;}();
     return on;
 }
+inline bool EndpointRegions(){
+    static const bool on=[] {const char* v=std::getenv("RTR_RTXPT_ENDPOINT_REGIONS");return v&&std::strcmp(v,"1")==0;}();
+    return on;
+}
 inline bool TraceEnabled(){
     static const bool on=[] {const char* v=std::getenv("RTR_RTXPT_DIRECT_TRACE");return v&&std::strcmp(v,"1")==0;}();
     return on;
 }
 // Independent budgets keep early input failures from starving frame or publication evidence.
-inline bool TraceNext(unsigned& count){return TraceEnabled()&&count<256&&++count;}
+inline bool TraceNext(unsigned& count,uint64_t frame){
+    if(!TraceEnabled()||count>=256)return false;
+    static const char* trigger=std::getenv("RTR_RTXPT_BUDGET_TRIGGER");
+    static const uint64_t first=[] {const char* v=std::getenv("RTR_RTXPT_BUDGET_FIRST_SEQUENCE");return v?std::strtoull(v,nullptr,10):0ull;}();
+    if(frame<first)return false;
+    if(!count&&trigger&&*trigger){std::error_code error;if(!std::filesystem::is_regular_file(trigger,error)||error)return false;}
+    ++count;return true;
+}
 using Box=RtrVisibilityBox;
 inline Box Expand(Box b,double radius){
     for(unsigned k=0;k<3;++k){
@@ -260,7 +272,7 @@ template<class Constants> struct Regions {
         poseGeneration=generation;
     }
     template<class BlockerLights> Plan Work(const Key& next,uint32_t width,uint32_t height,uint32_t mask,const LightChanges& lights,
-              unsigned sparseCount,unsigned analyticCount,BlockerLights&& blockerLights)const{
+              unsigned sparseCount,unsigned analyticCount,BlockerLights&& blockerLights,bool splitEndpoints=false)const{
         // Check eligibility before the no-work shortcut too. Two equal GI
         // packets still have dependencies outside this direct-only journal.
         auto* w=next.parameters.words.data();
@@ -301,7 +313,12 @@ template<class Constants> struct Regions {
             if(!projection.Include(p,Expand(lights.support.boxes[i],reflection),transportWrites))return Plan::Full("light-support");
         for(auto& pose:poses){
             auto after=pose.after();if(!after||!after->Valid()||!pose.before.Valid())return Plan::Full("missing-pose");
-            auto box=pose.before.Union(*after);
+            // Two instantaneous TLAS snapshots, no shutter integration. A translated
+            // object's swept empty space is not a third caster. Always project BOTH
+            // endpoints (including their shadow extrusions and reflection reach).
+            const bool split=splitEndpoints&&!Overlaps(pose.before,*after);
+            for(unsigned endpoint=0;endpoint<(split?2u:1u);++endpoint){
+            const auto box=split?(endpoint?*after:pose.before):pose.before.Union(*after);
             if(pose.roles&1u){
                 if(!projection.Include(p,Expand(box,2.*w[58]),mask))return Plan::Full("receiver-reach");
             }
@@ -324,6 +341,7 @@ template<class Constants> struct Regions {
                 if(w[88]>0&&!projection.Include(p,Expand(bounds,std::max(w[89],w[58])),mask&1u))return Plan::Full("sky-reach");
                 if(!blockerLights(box,[&](const Box& support){return projection.Include(p,Expand(support,reflection),transportWrites);}))
                     return Plan::Full("local-shadow-dependencies");
+            }
             }
         }
         uint64_t groups=0;
@@ -355,7 +373,8 @@ template<class Constants> struct Regions {
         std::memcpy(&next.parameters.words[75],&flags,4);
         if(!animated)std::fill_n(next.parameters.words.begin()+76,4,0.f);
         Plan work=Plan::Full(recorded?"unacknowledged-record":invalidation);
-        if(frame&&Tracking()&&accepted==frame-1)work=Work(next,width,height,mask,lights,sparseCount,analyticCount,blockerLights);
+        if(frame&&Tracking()&&accepted==frame-1)work=Work(next,width,height,mask,lights,sparseCount,analyticCount,blockerLights,
+                !animated&&!next.viewport&&EndpointRegions());
         else if(Tracking())work.reason="sequence-gap";
         accepted=0;recorded=frame;key=next;poses.clear();lights.Reset();
         return work;

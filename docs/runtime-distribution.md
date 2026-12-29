@@ -47,6 +47,14 @@ player 包不带 JVM 启动器、DXC、shader 源码或源文件清单。自有 
 
 预编译覆盖以运行时随附清单为准。未收录的配置明确失败，不降低画质或回退运行时编译；扩充组合须在构建期更新清单并重新分发。
 
+### 嵌入式世界输出
+
+原生光照的外部呈现会话可查询 `RtxptWorldAccess`。先更新同一受管场景、设置光照计划（不使用宿主重建），再提交带精确投影的请求及本帧 `View`。世界显示尺寸独立于光照格；`View` 的矩阵为列主序、Y 向上、反向 [0,1] 深度，输入是相对所给原点的坐标。返回为空时应保留当帧的宿主备用绘制，不应使用前一帧的世界颜色或深度。
+
+成功后租约借出同一设备上的两个 D3D12 纹理和共享 fence：预乘线性 `RGBA16_FLOAT`，以及反向设备深度 `R32_FLOAT`（无世界表面为 0）。消费者在同一适配器上等待 ready 值，再提交读取，读取后以同一 fence 发出 completion 值并刷新提交，通知租约后关闭。未发出任何外部 GPU 读取的租约可直接关闭。宿主不负责关闭借出的 Win32 句柄；退出前必须退还租约并使已导入的 GPU 消费退休。天空、背景、后处理和 UI 可仍由宿主绘制。统一世界入口不读取宿主产生的接收面、不发布中间光照信号。
+
+此入口要求桥接 JNI ABI 14 和随之构建的 DXIL（`RtrWorldVisibilityVS`、`RtrWorldVisibilityPS`、`RtrWorldLayersPS`、`RtrWorldLighting`、`RtrWorldShading`、`RtrWorldFluxDeposit`、`RtrWorldFluxResolve`）；不能用原有同版本的 Maven Local 缓存替代同批产物。
+
 JAR 中的 player runtime ZIP 与 SHA-256 位于 `META-INF/native/windows-x86_64`。`RtxptRuntime.binDirectory()` 校验并返回 `bin`，不创建设备。提取过程校验摘要，在进程间加锁，并在完整校验后替换缓存。player JAR 不带 `rtrenderer_jvm_host.exe`，因此 `RtxptRuntime.jvmHostExecutable()` 会报告开发宿主不可用。直接运行源码编译得到的类时，可用 `-Dtop.ceroxe.rt.rtxpt.runtime=<运行时 bin 的绝对路径>` 指定本机开发运行时；该目录应包含宿主、DXC、shader 源码和 `sources.tsv`。
 
 D3D12 compute PSO 缓存在 runtime cache root 下独立写入 `D3D12PipelineCache/pipeline-library.bin`。默认使用 `%LOCALAPPDATA%/RTRendererAPI/RTXPT`（没有 `LOCALAPPDATA` 时使用 JVM 临时目录）；`top.ceroxe.rt.rtxpt.cache` 可替换默认路径的父目录，显式传入 cache root 则直接使用该目录。即使开发者显式指定 runtime bin，PSO 缓存也不写到 bin 或 runtime 版本目录。每个 cache root 只保留一个不超过 64 MiB 的 GPU pipeline library；文件带格式、GPU 身份和 SHA-256 校验，D3D12 驱动还会验证兼容性。缓存损坏、不兼容或不可写时，本次渲染仍可创建 PSO，只会失去相应的启动加速。首次冷启动仍需驱动生成 PSO；缓存建立后的同机启动才可复用。

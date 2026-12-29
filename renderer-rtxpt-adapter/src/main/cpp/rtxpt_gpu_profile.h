@@ -5,6 +5,7 @@
 #include "rtxpt_async_output.h"
 #include "rtxpt_diagnostics.h"
 #include "rtxpt_ready_timing.h"
+#include "rtxpt_world_fault_trace.h"
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -65,6 +66,12 @@ inline uint64_t Pending(const State& s){
     uint64_t count=0;for(const auto& event:s.events)count+=event.phase!=Phase::Free;return count;
 }
 inline void WriteRecord(State& s,const Event& e,const char* status,double milliseconds=0,bool duration=false){
+    if(RtrWorldFault::Level()){
+        const RtrWorldFault::Frame identity(e.sequence,e.revision);
+        RtrWorldFault::Log("gpu.result","session=%llu event=%llu parent=%d frameIndex=%llu name=%s queue=%d beginNativeNs=%llu resource=%llu generation=%llu status=%s gpuMs=%.9f",
+            RtrWorldFault::U64(s.session),RtrWorldFault::U64(e.serial),e.parent,RtrWorldFault::U64(e.frame),s.names[e.name].data(),e.queue,
+            RtrWorldFault::U64(e.beginNative),RtrWorldFault::U64(e.resource),RtrWorldFault::U64(e.generation),status,duration?milliseconds:-1.0);
+    }
     if(!s.output)return;
     std::array<char,512> line{};std::array<char,48> elapsed{};
     if(duration)std::snprintf(elapsed.data(),elapsed.size(),"%.9f",milliseconds);
@@ -80,6 +87,10 @@ inline void WriteRecord(State& s,const Event& e,const char* status,double millis
     s.output->Write(line.data());
 }
 inline void WriteStatus(State& s,const char* status){
+    RTR_WORLD_LOG("gpu.health","status=%s enabled=%d requested=%d capacity=%u stride=%u warmup=%u pending=%llu dropped=%llu incomplete=%llu unclosed=%llu invalidEnds=%llu queryFailures=%llu",
+        status,int(s.counters.enabled),int(s.counters.requested),s.counters.capacity,s.counters.stride,s.counters.warmup,RtrWorldFault::U64(Pending(s)),
+        RtrWorldFault::U64(s.counters.dropped),RtrWorldFault::U64(s.counters.incomplete),RtrWorldFault::U64(s.counters.unclosed),
+        RtrWorldFault::U64(s.counters.invalidEnds),RtrWorldFault::U64(s.counters.queryCreateFailures));
     if(!s.output)return;
     // Status rows share the event CSV schema. Counter evidence is a comment,
     // not a fabricated duration or a completed GPU sample.

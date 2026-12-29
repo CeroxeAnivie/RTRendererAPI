@@ -27,6 +27,11 @@ SHADER_NAME = re.compile(r'Rtr[A-Za-z0-9]+', flags=re.IGNORECASE | re.ASCII)
 MANIFEST_LINE = re.compile(r'^\s*(Rtr[A-Za-z0-9]+)\.hlsl\s+(.+)$', flags=re.IGNORECASE | re.ASCII)
 INCLUDE_LINE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]', flags=re.MULTILINE)
 DYNAMIC_INCLUDE_LINE = re.compile(r'^\s*#\s*include\s+(?![<"]).+', flags=re.MULTILINE)
+WORLD_SHADER_MODEL = {
+    'RtrWorldVisibilityVS', 'RtrWorldVisibilityPS', 'RtrWorldLayersPS',
+    'RtrWorldLighting', 'RtrWorldShading',
+    'RtrWorldFluxDeposit', 'RtrWorldFluxResolve',
+}
 
 
 def _file_digest(path):
@@ -140,7 +145,7 @@ def build_adapter_shaders(sdk_root=DEFAULT_SDK_ROOT, shader_make_executable=DEFA
     shaders = _shader_configurations(source, manifest, shader_name)
     arguments = [
         '--out', str(output), '--platform', 'DXIL', '--binaryBlob', '--outputExt', '.bin',
-        '--compiler', str(compiler), '--shaderModel', '6_9', '--compilerOptions=-Qstrip_debug',
+        '--compiler', str(compiler), '--compilerOptions=-Qstrip_debug',
         '--hlsl2021', '--matrixRowMajor', '--jobs', str(jobs), '--retryCount', '0',
         '--project', 'AdapterShaders', '-D', 'TARGET_D3D12', '-D', 'ENABLE_DEBUG_PRINT',
     ]
@@ -161,8 +166,9 @@ def build_adapter_shaders(sdk_root=DEFAULT_SDK_ROOT, shader_make_executable=DEFA
         blob = processing / f'{name}.bin'
         if config_path.resolve().is_relative_to(sdk) or blob.resolve().is_relative_to(sdk):
             raise ValueError(f'Adapter shader config and blob must be outside the upstream source tree: {name}')
+        model = '6_5' if name in WORLD_SHADER_MODEL else '6_9'
         plans.append({'Shader': name, 'Manifest': str(config_path), 'Content': ''.join(content),
-                      'Arguments': ['--config', str(config_path), *arguments], 'Binary': str(blob),
+                      'Arguments': ['--config', str(config_path), '--shaderModel', model, *arguments], 'Binary': str(blob),
                       'Signature': str(signature_directory / f'{name}.json')})
     if check_paths:
         return {'Upstream': identity, 'ShaderMake': str(shader_make), 'Dxc': str(compiler),

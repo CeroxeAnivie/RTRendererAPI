@@ -11,6 +11,10 @@ final class RtxptLightingRoles {
     // different namespaces: flag 8 already means receiver backface culling.
     static final int SECONDARY_MASK = 8;
     static final int SECONDARY_ATTRIBUTE = 128;
+    // Hardware bit 4 is reserved for raster-only faces in the strict overflow
+    // query. Never let a default mask (255) promote an ordinary surface to it.
+    static final int DISPLAY_MASK = 16;
+    static final int DISPLAY_ATTRIBUTE = 256;
     private static final int DOUBLE_SIDED_SHADOW = 16;
     private static final int SURFACE_TRAVERSAL = RECEIVER | SHADOW | BOUNCE;
     static final int TRAVERSAL = SURFACE_TRAVERSAL | NativeLightingPublication.Instance.DIELECTRIC_BOUNDARY;
@@ -18,6 +22,7 @@ final class RtxptLightingRoles {
     private static final int DEFAULT_ROLES = SURFACE_TRAVERSAL | DOUBLE_SIDED_SHADOW;
     private RtxptLightingRoles() { }
     static int restrict(int requested,int mask,boolean castsShadow) {
+        if(mask==DISPLAY_MASK&&!castsShadow)return DISPLAY_ATTRIBUTE;
         if(mask!=255&&(mask&~INSTANCE_MASK)!=0)throw new IllegalArgumentException("Unsupported native lighting ray mask");
         if(mask==0)return 0;
         int allowed=mask==255?TRAVERSAL:mask;

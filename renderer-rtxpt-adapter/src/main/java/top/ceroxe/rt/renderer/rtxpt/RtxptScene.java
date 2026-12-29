@@ -282,8 +282,9 @@ final class RtxptScene {
         if(b!=null && !m.isClosedManifold())throw new IllegalArgumentException("Medium requires a closed outward-wound manifold mesh");
         if(!nativeLighting&&(!shadow||mask!=255))
             throw new IllegalArgumentException("Custom ray masks and no-shadow instances require the native-lighting output contract");
-        if(nativeLighting&&mask!=255&&(mask&~RtxptLightingRoles.INSTANCE_MASK)!=0)
-            throw new IllegalArgumentException("Native lighting supports receiver=1, shadow=2, bounce=4, secondary surface=8 and dielectric=32 ray masks");
+        boolean displayOnly=mask==RtxptLightingRoles.DISPLAY_MASK&&!shadow&&b==null;
+        if(nativeLighting&&mask!=255&&!displayOnly&&(mask&~RtxptLightingRoles.INSTANCE_MASK)!=0)
+            throw new IllegalArgumentException("Supported ray masks: receiver=1, shadow=2, bounce=4, secondary=8, dielectric=32, or display-only=16 without shadows or medium");
         if(nativeLighting&&mask!=255&&(mask&RtxptLightingRoles.SECONDARY_MASK)!=0&&b!=null)
             throw new IllegalArgumentException("A medium boundary cannot also be a secondary surface");
         if(nativeLighting&&mask!=255&&(mask&NativeLightingPublication.Instance.DIELECTRIC_BOUNDARY)!=0&&b==null)
