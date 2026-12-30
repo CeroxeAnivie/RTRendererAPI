@@ -157,6 +157,7 @@ public:
     std::unordered_set<std::string> pendingMediumRoles;
     uint32_t directionalBoundsEpsilon=0;
     bool directionalBoundsSynchronized=false;
+    uint64_t auditFirstFlux=~uint64_t(0);
     bool compactEncoding=false;
     bool compactResponseEncoding=false;
     nvrhi::TextureHandle compactDirect,compactIndirect,compactDummy;
@@ -259,6 +260,7 @@ public:
     std::unordered_map<std::string,std::vector<float>> meshBaselines; // two floats per corner
     std::unordered_map<std::string,std::vector<uint32_t>> meshColors;
     std::function<bool(const std::string&)> geometryTransmits;
+    std::function<std::shared_ptr<const rtr::upstream::AuthoredMeshInputs>(const donut::engine::MeshInfo&)> mediumInputs;
     std::unordered_map<std::string,rtr::upstream::ReceiverGeometry> meshReceivers;
     bool SameBaseline(const std::string& name,const std::vector<float>& values)const{
         if(const auto old=meshBaselines.find(name);old!=meshBaselines.end())
@@ -1681,7 +1683,14 @@ public:
             const auto& local=instance->GetMesh()->objectSpaceBounds;
             if(!rtr::optical::ValidDirectionalMediumBounds(local)){directionalMedia.Erase(name);return;}
             float pose[12];rtr::upstream::ManagedScene::CopyPublishedCurrentPose(instance,pose);
-            directionalMedia.Set(name,rtr::optical::TransformDirectionalMediumBounds(local,pose,epsilon));
+            std::vector<dm::box3> parts;
+            if(managed&&mediumInputs){
+                const auto& mesh=*instance->GetMesh();
+                const auto source=mediumInputs(mesh);
+                if(source&&source->canonicalIndices.count==mesh.totalIndices)
+                    parts=rtr::optical::DirectionalTriangleBoxes(*source,local,pose,epsilon);
+            }
+            directionalMedia.Set(name,rtr::optical::TransformDirectionalMediumBounds(local,pose,epsilon),std::move(parts));
         };
         const auto publishNamed=[&](const std::string& name){
             const auto slot=instanceSlots.find(name);
@@ -2134,6 +2143,21 @@ public:
             bindings.bindings.push_back(nvrhi::BindingSetItem::Texture_UAV(13,dummyColor));
             std::function<void(nvrhi::IBindingLayout*,nvrhi::IBindingSet*,nvrhi::ITexture*,nvrhi::IBuffer*,bool)> flux;
             if(runDirectionalFlux||runFiniteFlux)flux=[&](nvrhi::IBindingLayout* inputLayout,nvrhi::IBindingSet* input,nvrhi::ITexture* output,nvrhi::IBuffer* audit,bool omitDirectional){
+                if(audit){
+                    if(auditFirstFlux==~uint64_t(0))auditFirstFlux=sequence;
+                    const auto rows=directionalMedia.Rows();
+                    const bool snapshot=(sequence-auditFirstFlux)%32==0;
+                    std::fprintf(stderr,"WORLD_MEDIUM seq=%llu rev=%llu media=%llu rows=%zu roles=%zu complete=%u directional=%u finite=%u snapshot=%u\n",
+                        (unsigned long long)sequence,(unsigned long long)sceneRevision,(unsigned long long)directionalMedia.Revision(),
+                        rows.size(),mediumTraversalCount,unsigned(directionalBoundsSynchronized&&rows.size()==mediumTraversalCount),
+                        unsigned(runDirectionalFlux),unsigned(runFiniteFlux),unsigned(snapshot));
+                    if(snapshot)for(const auto& row:rows){
+                        const auto slot=instanceSlots.find(*row.name);
+                        const auto a=row.bounds.m_mins,b=row.bounds.m_maxs;
+                        std::fprintf(stderr,"WORLD_MEDIUM_ROW seq=%llu slot=%u lo=%.9g,%.9g,%.9g hi=%.9g,%.9g,%.9g parts=%zu\n",
+                            (unsigned long long)sequence,slot==instanceSlots.end()?0xffffffffu:slot->second,a.x,a.y,a.z,b.x,b.y,b.z,row.parts.size());
+                    }
+                }
                 directionalFlux.PrepareWorld(device,factory,layout,bindless,inputLayout,audit!=nullptr);
                 auto fluxBindings=bindings;
                 if(audit)for(auto& item:fluxBindings.bindings)if(item.slot==4&&item.type==nvrhi::ResourceType::RawBuffer_UAV)
@@ -2150,8 +2174,9 @@ public:
             };
             worldShading.Record(device,factory,command,layout,dispatchBindings.Get(device,bindings,layout),bindless,
                 scene->GetDescriptorTable(),*worldVisibility,*worldTarget,width,height,sequence,
-                mappedSky?dielectricSky.Get():fallbackSky,flux,bindings,
-                lightCount<=1&&sources.SingleGroup()&&(sources.records.empty()||sources.ChannelExecutor()));
+                mappedSky?dielectricSky.Get():fallbackSky,flux,bindings,compactResponseEncoding&&!(mask&2u),
+                lightCount<=1&&sources.SingleGroup()&&(sources.records.empty()||sources.ChannelExecutor()),
+                (words[42]&DielectricMask)!=0);
             ++executedFrames;
             return;
         }

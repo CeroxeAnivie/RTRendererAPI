@@ -13,6 +13,15 @@ static float3 rtrReceiverDx=0,rtrReceiverDy=0;
 bool RtrCoverageEnabled(){return g.style.limits.w>=2;}
 #ifdef RTR_WORLD_RECEIVER
 float3 RtrWorldCameraRay(float2 displayPosition);
+#ifdef RTR_BATCH_NATIVE
+// Only an unfiltered, finite, local point segment without coverage side
+// effects may use the opaque shortcut. A footprint or aperture remains an
+// integral, even when its centre is known to be blocked.
+bool RtrWorldPointSegment(float distance,bool filtering,bool aperture){
+    return distance>0&&isfinite(distance)&&!filtering&&!aperture&&
+        !rtrCoverageFiltering&&!rtrComplexCoverage&&!rtrUnresolvedCoverage&&!rtrMovingCoverage;
+}
+#endif
 #endif
 float3 RtrCameraDirection(float2 pixel){
 #ifdef RTR_WORLD_RECEIVER

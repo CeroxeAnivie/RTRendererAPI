@@ -106,6 +106,36 @@ RWTexture2D<float4> u_Indirect : register(u1);
 RWTexture2D<float4> u_Geometry : register(u2);
 RWTexture2D<uint4> u_Identity : register(u3);
 RWByteAddressBuffer u_Work : register(u4);
+#if RTR_SCHEDULE_LEDGER
+// Isolated accounting PSO only. Off in every regular pipeline.
+void RtrBatchSum(uint word,uint value){
+    uint total=WaveActiveSum(value);
+    if(WaveIsFirstLane()){uint old;u_Work.InterlockedAdd(4*word,total,old);}
+}
+void RtrBatchWave(uint word){
+    uint active=WaveActiveCountBits(true);
+    if(WaveIsFirstLane()){
+        uint old;u_Work.InterlockedAdd(4*word,active,old);
+        u_Work.InterlockedAdd(4*(word+1),WaveGetLaneCount(),old);
+#ifdef RTR_PAGE_PIPELINE
+#if defined(RTR_GRID_BATCH)
+        const uint stageBase=32;
+#elif defined(RTR_PAGE_ORDINARY)
+        const uint stageBase=36;
+#elif defined(RTR_PAGE_LAYERED)
+        const uint stageBase=40;
+#else
+        const uint stageBase=44;
+#endif
+        uint at=4*(stageBase+word-10);
+        u_Work.InterlockedAdd(at,active,old);u_Work.InterlockedAdd(at+4,WaveGetLaneCount(),old);
+#endif
+    }
+}
+#else
+#define RtrBatchSum(word,value)
+#define RtrBatchWave(word)
+#endif
 #include "RtrInternalGpuTiming.hlsli"
 #ifdef RTR_WORLD_TRIAL
 uint WorldTrial();
@@ -182,6 +212,17 @@ static const uint RtrCoverageTexturedMask = 2u;
 static const uint RtrPointEdgeReceiver = 8u;
 // The accepted point is solid, not necessarily the surrounding footprint.
 static const uint RtrSolidMaskHit = 32u;
+#ifdef RTR_WORLD_RECEIVER
+static bool rtrWorldPartialShadow=false;
+#ifdef RTR_BATCH_NATIVE
+#include "RtrWorldParameters.hlsli"
+// Private to a single evaluation, cleared before each receiver.
+static uint rtrWorldDiffuseBasis=0;
+#if defined(RTR_PAGE_PIPELINE) && defined(RTR_GRID_BATCH)
+static uint3 rtrResponsePair=0;
+#endif
+#endif
+#endif
 #ifdef RTR_RECEIVER_LATTICE
 static bool rtrNonSolidCaster;
 #endif
@@ -201,6 +242,15 @@ struct RtrReceiver
     float3 reliefU,reliefV;
     float reliefDepth;
     int reliefTexture;
+#ifdef RTR_WORLD_RECEIVER
+    float labOcclusion,labCavity,labFade;
+    uint labCode;
+    bool labRepeat;
+#ifdef RTR_WORLD_OPTICAL_LIBRARY
+    float3 finish;
+    float coat,phosphor,mineral,skyLevel;
+#endif
+#endif
     uint instance,geometry,primitive,coverageTraits;
 };
 float3 RtrNormalize(float3 v){return v*rsqrt(max(dot(v,v),1e-30));}
@@ -307,6 +357,12 @@ float3 RtrLabNormal(float3 n,float3 e1,float3 e2,float2 d1,float2 d2,float2 rg){
     float2 xy=rg*2-1;
     return RtrNormalize(n*sqrt(saturate(1-dot(xy,xy)))+t*xy.x-axis*sign(dot(axis,b))*xy.y);
 }
+#ifdef RTR_WORLD_RECEIVER
+#include "RtrWorldRelief.hlsli"
+#ifdef RTR_WORLD_OPTICAL_LIBRARY
+#include "RtrWorldSurface.hlsli"
+#endif
+#endif
 // Intersect the relief slab after triangle traversal. Preserve the triangle's depth,
 // coverage and transport origin; the hit UV drives *all* material texture lookups.
 float2 RtrReliefUv(int tex,float2 uv,float3 e1,float3 e2,float2 d1,float2 d2,float3 n,float3 ray,
@@ -467,8 +523,28 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
 #endif
     bool masked=mat.domain==MaterialDomain_AlphaTested||mat.domain==MaterialDomain_TransmissiveAlphaTested;
     r.reliefTexture=-1;
+#ifdef RTR_WORLD_RECEIVER
+    float labDetail=1;
+    r.labOcclusion=1;
+#ifdef RTR_WORLD_OPTICAL_LIBRARY
+    r.finish=1;
+    if(rasterHit&&primitive<geometryAttributes.triangles){
+        uint offset=geometryAttributes.offset+primitive*3;
+        float sky=t_Baselines[offset].baseline.y*bary.x+t_Baselines[offset+1].baseline.y*bary.y+t_Baselines[offset+2].baseline.y*bary.z;
+        r.skyLevel=saturate(sky*t_InstanceAttributes[instance].baseline.y+t_InstanceAttributes[instance].baseline.w);
+    }
+    [branch]if(rasterHit&&(geometryAttributes.normalPolicy&16u)!=0&&(mat.flags&MaterialFlags_UseNormalTexture)!=0&&geom.texCoord1Offset!=0xffffffff)
+        RtrSurfaceDetail(r,mat.normalTextureIndex,edge0,edge1,uv1-uv0,uv2-uv0,-direction);
+#endif
+#endif
     [branch]if((geometryAttributes.normalPolicy&8)!=0 && (mat.flags&MaterialFlags_UseNormalTexture)!=0 && geom.texCoord1Offset!=0xffffffff){
         r.reliefTexture=mat.normalTextureIndex;
+#ifdef RTR_WORLD_RECEIVER
+        if(rasterHit){
+            r.labRepeat=!masked&&mat.domain==MaterialDomain_Opaque&&(uint(t_InstanceAttributes[instance].rolesVisibility.x)&1u)!=0;
+            RtrWorldRelief(r,edge0,edge1,uv1-uv0,uv2-uv0,direction,labDetail);
+        }else
+#endif
         r.uv=RtrReliefUv(r.reliefTexture,r.uv,edge0,edge1,uv1-uv0,uv2-uv0,r.geometricNormal,direction,distance,
             r.reliefU,r.reliefV,r.reliefDepth);
     }
@@ -523,6 +599,9 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
 #endif
     if((geometryAttributes.ormPolicy&8)!=0){
         r.specularF0=RtrLabF0(uint(round(sampled.r*255)),base.rgb);
+#ifdef RTR_WORLD_RECEIVER
+        r.labCode=uint(round(sampled.r*255));
+#endif
         float code=round(sampled.a*255);
         r.porosity=code<=64?code/64:0;
         r.scattering=saturate((code-65)/190);
@@ -540,9 +619,18 @@ RtrReceiver RtrLoad(uint instance,uint geometry,uint primitive,float2 attributes
         RtrPhoton(42,float3(lab.rg,lab.b));
         RtrPhoton(161,float3(lab.a,r.reliefDepth,mat.normalTextureIndex));
 #endif
-        r.normal=RtrLabNormal(r.normal,edge0,edge1,uv1-uv0,uv2-uv0,lab.rg);
-        r.albedo*=lab.b;
-    }else if((mat.flags&MaterialFlags_UseNormalTexture)!=0&&geom.tangentOffset!=0xffffffff)
+#ifdef RTR_WORLD_RECEIVER
+        if(rasterHit){
+            if(r.reliefDepth>0)lab=RtrWorldHeightTap(r,r.uv);
+            r.normal=RtrNormalize(lerp(r.geometricNormal,RtrLabNormal(r.geometricNormal,edge0,edge1,uv1-uv0,uv2-uv0,lab.rg),labDetail));
+            r.labOcclusion=lab.b;
+        }else
+#endif
+        {
+            r.normal=RtrLabNormal(r.normal,edge0,edge1,uv1-uv0,uv2-uv0,lab.rg);
+            r.albedo*=lab.b;
+        }
+    }else if((geometryAttributes.normalPolicy&16u)==0&&(mat.flags&MaterialFlags_UseNormalTexture)!=0&&geom.tangentOffset!=0xffffffff)
     {
         r.normal=RtrMappedNormal(vertices,geom,tri,bary,(float3x3)inst.transform,r.normal,r.uv,mat,geometryAttributes.normalPolicy,instance);
         if(dot(r.normal,r.geometricNormal)<0)r.normal=-r.normal;
@@ -827,7 +915,7 @@ bool RtrTrace(float3 origin,float3 direction,float distance,uint role,out RtrRec
 #endif
 }
 #include "RtrLocalShadowEvidence.hlsli"
-#ifdef RTR_SHADOW_RECTANGLE
+#if defined(RTR_SHADOW_RECTANGLE) || defined(RTR_BATCH_NATIVE)
 #include "RtrShadowRectangle.hlsli"
 #endif
 #ifdef RTR_OPAQUE_APERTURE
@@ -853,6 +941,17 @@ float3 RtrShadowRaySample(RayDesc ray,float lightDistance,bool filtering,out uin
     RtrPhoton(20,ray.Direction);
     RtrPhoton(81,float3(ray.TMin,ray.TMax,lightDistance));
     uint mask=RtrQueryMask(2);
+#ifdef RTR_BATCH_NATIVE
+    bool tryWall=(world.bounceReady.w&128u)!=0&&!rtrWatchLocal&&
+        RtrWorldPointSegment(lightDistance,filtering,finiteAperture);
+    if(lightDistance>0)RtrBatchWave(12);
+    [branch]if(tryWall&&RtrWorldWallBlocks(ray)){
+        RtrBatchSum(14,1);
+        partialCount=0;
+        RTR_TIME_END(shadowRay,RTR_DETAIL(ShadowRay))
+        return 0;
+    }
+#endif
 #if defined(RTR_APERTURE_FIELD) || defined(RTR_OPTICAL_TERMINAL_SHADOWS) || defined(RTR_CONTOUR_GAIN_ONLY) || defined(RTR_EXACT_SOLID_SHADOW)
     // At an unfiltered sample a certified double-sided opaque hit proves zero,
     // including on a reflected/refracted light path. A miss still requires the
@@ -925,6 +1024,10 @@ float3 RtrShadowRaySample(RayDesc ray,float lightDistance,bool filtering,out uin
 #endif
         if((roles&2)==0||((roles&16)==0&&!query.CandidateTriangleFrontFace()))continue;
         if(RtrFullOpaqueCoverage(data)){
+#ifdef RTR_BATCH_NATIVE
+            if(tryWall&&(roles&16u)!=0)
+                RtrRememberWall(instanceIndex,query.CandidateGeometryIndex(),primitive);
+#endif
 #ifdef RTR_WORLD_AUDIT
             PatchBlocker(uint3(instanceIndex,query.CandidateGeometryIndex(),primitive),query.CandidateTriangleRayT(),2);AuditSum(329,1);
 #endif
@@ -1331,9 +1434,8 @@ float3 RtrSupportShadow(RtrReceiver receiver,RtrSource source,float3 direction,f
     }
     return center;
 }
-bool RtrSupport(RtrNode node,float3 position,bool linearL1)
+bool RtrBoundsSupport(float3 delta,float radius,bool linearL1)
 {
-    float3 delta=max(max(node.lower.xyz-position,position-node.left.xyz),0);float radius=node.upper.z;
     // The expanded squared bound is conservative, including near-boundary
     // roundoff. Actual source shape/radius/attenuation is still evaluated at leaves.
     // An all-L1 subtree has the tighter taxicab support of its emitting AABB.
@@ -1341,6 +1443,9 @@ bool RtrSupport(RtrNode node,float3 position,bool linearL1)
     // mixed and inverse-square fields keep their original Euclidean bound.
     if(linearL1)return radius>0&&dot(delta,float3(1,1,1))<=radius*1.000004;
     return radius>0&&all(delta<=radius)&&dot(delta,delta)<=radius*radius*1.000004;
+}
+bool RtrSupport(RtrNode node,float3 position,bool linearL1){
+    return RtrBoundsSupport(max(max(node.lower.xyz-position,position-node.left.xyz),0),node.upper.z,linearL1);
 }
 #ifndef RTR_LIGHT_GROUP_CAPACITY
 #define RTR_LIGHT_GROUP_CAPACITY 32
@@ -1541,7 +1646,18 @@ bool RtrNodeCanImprove(uint mask,float3 upper,RtrSourceGroups groups,uint compos
 }
 // Each declared composition/group is independent, including the dynamic-only
 // subset used by the default baseline correction. Visibility precedes selection.
+#ifdef RTR_PAGE_PIPELINE
+// Only one live relationship per receiver. Keep candidate and static
+// coverage side effects in tree order, before the visibility operation.
+struct RtrPendingSource {
+    uint slot;float3 contribution,direction;float distance,visibilityDistance,incidence;
+    bool insideSupport,isDynamic,ready;
+};
+static RtrPendingSource rtrPending;
+void RtrPrepareSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout RtrSourceGroups allSources,inout RtrSourceGroups dynamicSources,
+#else
 void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout RtrSourceGroups allSources,inout RtrSourceGroups dynamicSources,
+#endif
     inout bool staticCovered,bool needStaticCoverage)
 {
     RtrSource source=t_Sources[slot+1];float3 origin=source.position.xyz;
@@ -1549,7 +1665,9 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
     if(trialList&&WorldTrial()==13){if(trialCount<12)u_Work.Store(trialList+4+4*trialCount,slot);++trialCount;}
 #endif
 #ifdef RTR_WORLD_AUDIT
-    PatchSource(slot);
+    PatchSource(slot);AuditSum(488,1);
+    ++focusEvalCount;FocusWave(650,slot);
+    FocusSample(655+uint((uint(source.identity.w)&1)!=0)+2*uint(needStaticCoverage&&!staticCovered));
     AuditWork(140);
     if(auditSource++==0){AuditF(44,source.position);AuditF(45,source.color);AuditF(46,source.identity);AuditF(47,source.direction);}
     if(auditSource<=4)AuditU(39+auditSource,uint4(slot,asuint(source.identity.x),auditRays,asuint(source.identity.w)));
@@ -1563,11 +1681,15 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
         float3 upper=source.color.rgb*source.color.w*attenuation;
         if(any(upper>0))RtrLocalCandidate(RtrSparseEdgeKey(slot));
         if(!needStaticCoverage||staticCovered)
-            if(!RtrCanImprove(allSources,source,upper)&&(!isDynamic||!RtrCanImprove(dynamicSources,source,upper))){RTR_SOURCE_EVENT(64);return;}
+            if(!RtrCanImprove(allSources,source,upper)&&(!isDynamic||!RtrCanImprove(dynamicSources,source,upper))){
+#ifdef RTR_WORLD_AUDIT
+                FocusSample(660);
+#endif
+                RTR_SOURCE_EVENT(64);return;}
     }
     float distance=length(delta);
 #ifdef RTR_WORLD_AUDIT
-    if(distance>=source.direction.w)AuditWork(141);
+    if(distance>=source.direction.w){AuditWork(141);FocusSample(661);}
 #endif
     if(distance>=source.direction.w)return;
     uint visibilityMode=(uint(source.identity.w)>>2)&3;bool centerSupport=visibilityMode!=0;
@@ -1593,6 +1715,7 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
     if(outsideHemisphere)AuditWork(142);if(insideSupport)AuditWork(143);if(isDynamic)AuditWork(144);
     if(outsideHemisphere){AuditSum(333,1);if(needStaticCoverage&&!staticCovered&&(uint(source.identity.w)&1)==0)AuditSum(334,1);}
     if(receiver.scattering>0)AuditSum(335,1);
+    if(outsideHemisphere)FocusSample(needStaticCoverage?663:662);
 #endif
     RtrPhoton(162,float3(slot&2047,slot>>11,source.identity.w));
     RtrPhoton(163,float3(incidence,insideSupport,outsideHemisphere));
@@ -1623,13 +1746,40 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
     if(needStaticCoverage&&(uint(source.identity.w)&1)==0&&any(contribution>0))staticCovered=true;
     if(outsideHemisphere)return;
     if(!isLinear||source.position.w==2)
-        if(!RtrCanImprove(allSources,source,contribution)&&(!isDynamic||!RtrCanImprove(dynamicSources,source,contribution))){RTR_SOURCE_EVENT(128);return;}
+        if(!RtrCanImprove(allSources,source,contribution)&&(!isDynamic||!RtrCanImprove(dynamicSources,source,contribution))){
+#ifdef RTR_WORLD_AUDIT
+            FocusSample(664);
+#endif
+            RTR_SOURCE_EVENT(128);return;}
+#ifdef RTR_PAGE_PIPELINE
+    rtrPending.slot=slot;rtrPending.contribution=contribution;rtrPending.direction=direction;
+    rtrPending.distance=distance;rtrPending.visibilityDistance=visibilityDistance;rtrPending.incidence=incidence;
+    rtrPending.insideSupport=insideSupport;rtrPending.isDynamic=isDynamic;rtrPending.ready=true;
+}
+void RtrFinishSource(RtrReceiver receiver,inout RtrSourceGroups allSources,inout RtrSourceGroups dynamicSources){
+    uint slot=rtrPending.slot;RtrSource source=t_Sources[slot+1];
+    uint visibilityMode=(uint(source.identity.w)>>2)&3;bool centerSupport=visibilityMode!=0;
+    float3 contribution=rtrPending.contribution,direction=rtrPending.direction;
+    float distance=rtrPending.distance,visibilityDistance=rtrPending.visibilityDistance,incidence=rtrPending.incidence;
+    bool insideSupport=rtrPending.insideSupport,isDynamic=rtrPending.isDynamic;
+    rtrPending.ready=false;
+#endif
 #if RTR_APERTURE_BUILD
     float3 potential=contribution;rtrHardTap=1;
 #endif
     if(source.identity.x>0&&!insideSupport&&any(contribution!=0)){
 #ifdef RTR_WORLD_AUDIT
+        pressureBlock=0;PressureWave(224);
         AuditWork(145);if(auditSource==1)AuditF(48,float4(contribution,attenuation));
+        AuditSum(489,1);
+        bool couldWin=RtrCanImprove(allSources,source,contribution)||(isDynamic&&RtrCanImprove(dynamicSources,source,contribution));
+        AuditSum(490,uint(!couldWin));AuditSum(491,uint(!couldWin&&(needStaticCoverage||rtrWatchLocal||rtrCoverageFiltering)));
+        float unshadowed=max(contribution.x,max(contribution.y,contribution.z));
+        ++focusShadowCount;FocusWave(665,slot);
+        FocusSample(672+FocusBucket(unshadowed));
+        FocusSample(680+uint(couldWin)+2*uint(needStaticCoverage)+4*uint(rtrCoverageFiltering));
+        AuditSlotDetail(0,asuint(unshadowed));
+        AuditOne(492+(unshadowed<.0001?0u:unshadowed<.001?1u:unshadowed<.01?2u:3u));
 #endif
 #if RTR_APERTURE_BUILD
         // Every visibility segment lies inside the convex hull of its origins
@@ -1652,7 +1802,7 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
         uint savedKind=auditKind;auditKind=1;
 #endif
 #ifdef RTR_WORLD_TRIAL
-        if(WorldTrial()!=4){
+    if(WorldTrial()!=4&&WorldTrial()!=17){
 #endif
 #ifdef RTR_WORLD_OPTICAL_LIBRARY
         if(centerSupport||distance>1e-5)
@@ -1688,6 +1838,19 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
 #ifdef RTR_WORLD_AUDIT
         if(auditSource==1)AuditF(49,float4(visibility,incidence));
         if(!any(visibility>0))AuditWork(146);
+        AuditVisibilityBin(496,visibility);AuditSlotDetail(1,AuditVisibility(visibility));
+        uint shadowClass=uint((uint(source.identity.w)&1u)!=0)+2*uint(!any(visibility>0));
+        PressureAdd(496+shadowClass*16+pressureBlock,1);
+        // All requests, including non-winning and dynamic light sources.
+        // Marginal bins; a dark measurement is not a culling certificate.
+        Ledger(224+8*uint(!any(visibility>0))+4*uint(isDynamic)+2*uint(couldWin)+uint(pressureBlock==2),1);
+        Ledger(240+8*uint(!any(visibility>0))+FocusBucket(unshadowed),1);
+        if(!any(visibility>0))++pressureGroup;
+        FocusSample(688+FocusBucket(FocusPeak(contribution*visibility)));
+        FocusSample(696+uint(any(visibility>0))+2*uint(couldWin)+4*uint(isDynamic));
+#endif
+#ifdef RTR_WORLD_RECEIVER
+        rtrWorldPartialShadow|=!all(visibility==0)&&!all(visibility==1);
 #endif
         contribution*=visibility;
         RtrPhoton(28,contribution);
@@ -1709,7 +1872,13 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
     RtrPhoton(171,contribution);
 #ifdef RTR_WORLD_AUDIT
     float peak=max(contribution.x,max(contribution.y,contribution.z));
+    bool improved=RtrCanImprove(allSources,source,contribution)||(isDynamic&&RtrCanImprove(dynamicSources,source,contribution));
+    pressureChosen+=uint(improved&&peak>0);
+    FocusSample(774+uint(peak>0)+2*uint(improved)+4*uint(isDynamic));
+    if(improved)FocusSample(784+FocusBucket(peak));
     PatchContribution(contribution);
+    AuditSum(508,uint(peak>0));AuditSum(509,uint(peak>0&&(RtrCanImprove(allSources,source,contribution)||
+        (isDynamic&&RtrCanImprove(dynamicSources,source,contribution)))));
     auditPositive+=uint(peak>0);AuditWork(peak<=0?147u:peak<.0001?148u:peak<.001?149u:peak<.01?150u:peak<.1?151u:152u);
     if(auditSource==1)AuditF(50,float4(contribution,peak));
 #endif
@@ -1718,23 +1887,52 @@ void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout
     RtrPhoton(172,allSources.channels[0]);
 #endif
 }
+#ifdef RTR_PAGE_PIPELINE
+void RtrEvaluateSource(RtrReceiver receiver,uint slot,bool separateDynamic,inout RtrSourceGroups allSources,inout RtrSourceGroups dynamicSources,
+    inout bool staticCovered,bool needStaticCoverage){
+    rtrPending.ready=false;
+    RtrPrepareSource(receiver,slot,separateDynamic,allSources,dynamicSources,staticCovered,needStaticCoverage);
+    if(rtrPending.ready)RtrFinishSource(receiver,allSources,dynamicSources);
+}
+#endif
 #ifdef RTR_CONTOUR_LIGHT_SET
 #include "RtrContourLights.hlsli"
 #endif
+#ifdef RTR_PAGE_PIPELINE
+uint RtrRegionWord(uint base,uint index);
+#endif
 void RtrTraverseSparse(RtrReceiver receiver,uint root,uint count,bool separateDynamic,uint bounded,bool linearL1,
-    inout RtrSourceGroups allSources,inout RtrSourceGroups dynamicSources,inout bool staticCovered,bool needStaticCoverage,bool hostChannelMax)
+    inout RtrSourceGroups allSources,inout RtrSourceGroups dynamicSources,inout bool staticCovered,bool needStaticCoverage,bool hostChannelMax
+#ifdef RTR_PAGE_PIPELINE
+    ,uint remainingRoots=0,uint regionalStart=0,uint globals=0,uint tableBase=0
+#endif
+    )
 {
 #if RTR_MAX_COMPOSITION
     // Only the branch choice and pending bits need per-ray storage. Parent
     // indices live in the retained tree, avoiding a dynamically indexed local
     // 32-entry stack across each shadow RayQuery.
     uint next=root,depth=0,pending=0,deferredLeft=0;
+#ifdef RTR_PAGE_PIPELINE
+    // Advance independently through rejected nodes/roots; reconverge only
+    // on surviving pairs. No lane can visit the next source until the
+    // current visibility, partial coverage and winner are committed.
+    uint ordinal=0;
+    [loop]while(ordinal<remainingRoots||next!=0xffffffffu){
+        rtrPending.ready=false;
+        [loop]while(!rtrPending.ready&&(ordinal<remainingRoots||next!=0xffffffffu)){
+            if(next==0xffffffffu){
+                next=RtrRegionWord(tableBase,ordinal<globals?ordinal:regionalStart+ordinal-globals);
+                ordinal++;depth=pending=deferredLeft=0;
+            }
+#else
 #ifdef RTR_CONTOUR_LIGHT_SET
     const bool useFootprint = rtrUseContourLights;
     uint footprintIndex = 0;
     while(useFootprint ? footprintIndex < rtrContourLights.count : next != 0xffffffffu){
 #else
     while(next!=0xffffffff){
+#endif
 #endif
         // A losing shadow can still classify direct alpha. Once fallback is
         // required, the receiver alone determines the final coverage code.
@@ -1748,11 +1946,13 @@ void RtrTraverseSparse(RtrReceiver receiver,uint root,uint count,bool separateDy
 #endif
         {
 #ifdef RTR_WORLD_AUDIT
-        PatchNode(next);RTR_TIME_BEGIN(nodeTime,rtrTimingLane)
+        PatchNode(next);
 #endif
+        RTR_TIME_BEGIN(nodeTime,rtrTimingLane)
         RtrNode node=t_SourceTree[next];RtrCount(4);bool supported=RtrSupport(node,receiver.position,linearL1);
-#ifdef RTR_WORLD_AUDIT
         RTR_TIME_END(nodeTime,WorldTreeNode)
+#ifdef RTR_WORLD_AUDIT
+        FocusNode(next,supported,node.upper.w<0);
         if(!supported)AuditSum(337,1);
 #endif
         bool nodeDynamic=trackDynamic&&(asuint(node.right.z)&0x80000000u)!=0;
@@ -1763,43 +1963,91 @@ void RtrTraverseSparse(RtrReceiver receiver,uint root,uint count,bool separateDy
                 RTR_TIME_BEGIN(prune,rtrTimingLane)
                 float3 upper=RtrNodeUpperBound(node,receiver.position,linearL1);
                 supported=RtrNodeCanImprove(mask,upper,allSources,bounded)||(nodeDynamic&&RtrNodeCanImprove(mask,upper,dynamicSources,bounded));if(!supported)RtrLocalSkipped(node);
-                RTR_TIME_END(prune,RTR_DETAIL(SourcePrune))}}
+                RTR_TIME_END(prune,RTR_DETAIL(SourcePrune))
+#ifdef RTR_WORLD_AUDIT
+                FocusSample(792+uint(supported));
+#endif
+            }}
         if(supported&&node.upper.w<0){
+            RTR_TIME_BEGIN(sortClock,rtrTimingLane)
             uint left=uint(node.lower.w),right=uint(node.left.w);bool leftFirst=false;
+            bool takeLeft=true,takeRight=true;
             if(bounded){RtrNode a=t_SourceTree[left],b=t_SourceTree[right];
                 float3 da=max(max(a.lower.xyz-receiver.position,receiver.position-a.left.xyz),0);
                 float3 db=max(max(b.lower.xyz-receiver.position,receiver.position-b.left.xyz),0);
+#if defined(RTR_WORLD_RECEIVER) && !defined(RTR_DIAG_KEEP_CHILDREN)
+                // Both child bounds were already fetched for near-first order.
+                // Use the identical conservative support test before pushing a
+                // sibling. Do NOT skip the parent level: the return walk needs it.
+                takeLeft=RtrBoundsSupport(da,a.upper.z,linearL1);
+                takeRight=RtrBoundsSupport(db,b.upper.z,linearL1);
+#ifdef RTR_WORLD_AUDIT
+                FocusUniform(1020,uint(!takeLeft)+uint(!takeRight));
+#endif
+#endif
                 leftFirst=(linearL1?dot(da,float3(1,1,1)):dot(da,da))<(linearL1?dot(db,float3(1,1,1)):dot(db,db));}
-            uint bit=1u<<depth;pending|=bit;deferredLeft=(deferredLeft&~bit)|(leftFirst?0:bit);++depth;
-            next=leftFirst?left:right;continue;
+            RTR_TIME_END(sortClock,WorldTreeOrder)
+            if(takeLeft||takeRight){
+                uint bit=1u<<depth;
+                pending=(pending&~bit)|((takeLeft&&takeRight)?bit:0u);
+                deferredLeft=(deferredLeft&~bit)|(leftFirst?0:bit);++depth;
+                next=takeLeft&&(!takeRight||leftFirst)?left:right;continue;
+            }
+            supported=false;
         }
         if(supported)slot=uint(node.upper.w);
+        RTR_TIME_BEGIN(upClock,rtrTimingLane)
         next=0xffffffff;uint parent=asuint(node.right.z)&0x7fffffffu;
         while(depth!=0){
             uint bit=1u<<--depth;RtrNode ancestor=t_SourceTree[parent];
+#ifdef RTR_WORLD_AUDIT
+            FocusSample(794);
+#endif
             if((pending&bit)!=0){pending&=~bit;next=(deferredLeft&bit)!=0?uint(ancestor.lower.w):uint(ancestor.left.w);++depth;break;}
             parent=asuint(ancestor.right.z)&0x7fffffffu;
         }
+        RTR_TIME_END(upClock,WorldTreeReturn)
         }
         if(slot<count){
 #if defined(RTR_CONTOUR_LIGHT_SET) && RTR_MAX_COMPOSITION == 2 && RTR_LIGHT_GROUP_CAPACITY == 1
             if(!RtrContourSeedContains(slot))
 #endif
             {RTR_TIME_BEGIN(eval,rtrTimingLane)
+#ifdef RTR_PAGE_PIPELINE
+                RtrPrepareSource(receiver,slot,trackDynamic,allSources,dynamicSources,staticCovered,needStaticCoverage);
+#else
                 RtrCount(5);RtrEvaluateSource(receiver,slot,trackDynamic,allSources,dynamicSources,staticCovered,needStaticCoverage);
+#endif
                 RTR_TIME_END(eval,RTR_DETAIL(SourceEval))}
         }
+#ifdef RTR_PAGE_PIPELINE
+        }
+        if(rtrPending.ready){RtrBatchSum(29,1);RtrFinishSource(receiver,allSources,dynamicSources);}
+#endif
     }
 #else
     uint stack[32],pending=0,next=root;
+#ifdef RTR_PAGE_PIPELINE
+    uint ordinal=0;
+    [loop]while(ordinal<remainingRoots||next!=0xffffffffu){
+        rtrPending.ready=false;
+        [loop]while(!rtrPending.ready&&(ordinal<remainingRoots||next!=0xffffffffu)){
+            if(next==0xffffffffu){
+                next=RtrRegionWord(tableBase,ordinal<globals?ordinal:regionalStart+ordinal-globals);
+                ordinal++;pending=0;
+            }
+#else
     while(next!=0xffffffff)
     {
-#ifdef RTR_WORLD_AUDIT
-        PatchNode(next);RTR_TIME_BEGIN(nodeTime,rtrTimingLane)
 #endif
-        RtrNode node=t_SourceTree[next];RtrCount(4);bool supported=RtrSupport(node,receiver.position,linearL1);
 #ifdef RTR_WORLD_AUDIT
+        PatchNode(next);
+#endif
+        RTR_TIME_BEGIN(nodeTime,rtrTimingLane)
+        RtrNode node=t_SourceTree[next];RtrCount(4);bool supported=RtrSupport(node,receiver.position,linearL1);
         RTR_TIME_END(nodeTime,WorldTreeNode)
+#ifdef RTR_WORLD_AUDIT
+        FocusNode(next,supported,node.upper.w<0);
         if(!supported)AuditSum(337,1);
 #endif
         bool nodeDynamic=separateDynamic&&(asuint(node.right.z)&0x80000000u)!=0;
@@ -1818,7 +2066,15 @@ void RtrTraverseSparse(RtrReceiver receiver,uint root,uint count,bool separateDy
         if(pending>0)next=stack[--pending];else next=0xffffffff;
         if(!supported)continue;
         uint slot=uint(node.upper.w);if(slot>=count)continue;RtrCount(5);
+        RTR_TIME_BEGIN(stackEval,rtrTimingLane)
+#ifdef RTR_PAGE_PIPELINE
+        RtrPrepareSource(receiver,slot,separateDynamic,allSources,dynamicSources,staticCovered,needStaticCoverage);
+        }
+        if(rtrPending.ready){RtrBatchSum(29,1);RtrFinishSource(receiver,allSources,dynamicSources);}
+#else
         RtrEvaluateSource(receiver,slot,separateDynamic,allSources,dynamicSources,staticCovered,needStaticCoverage);
+#endif
+        RTR_TIME_END(stackEval,RTR_DETAIL(SourceEval))
     }
 #endif
 }
@@ -1845,25 +2101,37 @@ bool RtrRegionLookup(float3 position,out uint start,out uint count)
 #endif
 #if defined(RTR_WORLD_RECEIVER) && RTR_MAX_COMPOSITION == 2 && RTR_LIGHT_GROUP_CAPACITY == 1 && !defined(RTR_CONTOUR_LIGHT_SET)
 #define RTR_WORLD_WAVE_ROOTS
-// One lane per regional root. The distance to the Wave AABB is a lower
+// One lane per regional root per round. The distance to the cohort AABB is a lower
 // bound for every receiver, including discontinuous and reordered pixels.
 // Collect leaf *nodes*, not a winner or visibility result. A packet is
 // accepted atomically before any colour, coverage or shadow side effects.
-bool RtrWorldCollectLeaves(uint root,float3 lo,float3 hi,bool l1,out uint4 leaves,out uint n){
-    leaves=0xffffffffu;n=0;
+bool RtrWorldCollectLeaves(uint root,float3 lo,float3 hi,bool l1,inout uint4 leaves,inout uint n){
     uint next=root,depth=0,pending=0;
     [loop]for(uint i=0;i<32;++i){
         RtrNode node=t_SourceTree[next];
+#ifdef RTR_WORLD_AUDIT
+        ++auditCollectSteps;
+#endif
         float3 delta=max(0,max(node.lower.xyz-hi,lo-node.left.xyz));
         float radius=node.upper.z;
         bool possible=radius>0&&(l1?dot(delta,float3(1,1,1))<=radius*1.000008:
             dot(delta,delta)<=radius*radius*1.000008);
         if(possible){
             if(node.upper.w<0){
-                if(depth>=31)return false;
+                if(depth>=31){
+#ifdef RTR_WORLD_AUDIT
+                    auditCollectFailure=1;
+#endif
+                    return false;
+                }
                 pending|=1u<<depth;++depth;next=uint(node.left.w);continue;
             }
-            if(n==4)return false;
+            if(n==4){
+#ifdef RTR_WORLD_AUDIT
+                auditCollectFailure=2;
+#endif
+                return false;
+            }
             leaves[n++]=next;
         }
         if(!pending)return true;
@@ -1874,12 +2142,18 @@ bool RtrWorldCollectLeaves(uint root,float3 lo,float3 hi,bool l1,out uint4 leave
             parent=asuint(ancestor.right.z)&0x7fffffffu;
         }
     }
+#ifdef RTR_WORLD_AUDIT
+    auditCollectFailure=3;
+#endif
     return false;
 }
 #endif
 void RtrSparseLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3 dynamic,out bool staticCovered,bool needDynamic=true,bool primary=false,bool needStaticCoverage=false,bool hostTargetOnly=false)
 {
     local=dynamic=0;staticCovered=false;uint count=uint(t_Sources[0].position.x);if(count==0)return;
+#if defined(RTR_WORLD_TRIAL) && defined(RTR_WORLD_OPTICAL_LIBRARY)
+    if(WorldTrial()==25)return; // isolate sparse search including its shadows
+#endif
 #if defined(RTR_ALL_DYNAMIC) && RTR_ALL_DYNAMIC
     bool allDynamic=true,separateDynamic=false;
 #else
@@ -1946,13 +2220,41 @@ void RtrSparseLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3
     // Resolve lookup before evaluating any roots. A fallback therefore cannot
     // accumulate an already visited region a second time.
     RTR_TIME_BEGIN(region,rtrTimingLane&&regional)
+#ifdef RTR_BATCH_NATIVE
+    // Elect one lookup per identical, finite 3D cell, not per hash slot.
+    // Sender and recipients see precisely the same scene and source table.
+    bool found=false;
+    if(regional){
+        float3 cell=floor(receiver.position/t_Sources[0].cone.w);
+        if((world.bounceReady.w&64u)!=0&&primary&&WaveGetLaneCount()<=32&&
+           all(isfinite(cell))&&all(abs(cell)<1048576)){
+            uint peers=WaveMatch(asuint(cell)).x;
+            uint leader=firstbitlow(peers);
+            if(WaveGetLaneIndex()==leader)found=RtrRegionLookup(receiver.position,start,regionalCount);
+            uint3 list=WaveReadLaneAt(uint3(start,regionalCount,uint(found)),leader);
+            start=list.x;regionalCount=list.y;found=list.z!=0;
+        }else found=RtrRegionLookup(receiver.position,start,regionalCount);
+    }
+#else
     bool found=regional&&RtrRegionLookup(receiver.position,start,regionalCount);
+#endif
     RTR_TIME_END(region,RTR_DETAIL(RegionLookup))
     RTR_TIME_BEGIN(tree,rtrTimingLane)
+#ifdef RTR_WORLD_AUDIT
+    ++auditLocalQueries;AuditSum(510,1);AuditSum(511,uint(primary));
+    focusNodeCount=focusEvalCount=focusShadowCount=0;
+    uint pressureRoute=0,pressureRoots=found?regionalCount+uint(t_Sources[0].extent.y):1;
+    uint pressureTasks=pressureRoots,pressureSteps=0;
+    PressureWave(156);
+    pressurePacket=false;
+    FocusSample(992+uint(found)+2*uint(primary)+4*uint(auditReceiverQuery));
+    FocusWave(1000,start);
+    AuditDetail(2,uint4(start,regionalCount,count,uint(primary)|(uint(found)<<1)|(uint(auditReceiverQuery)<<2)));
+#endif
 #ifdef RTR_ORDERED_CHANNEL_LIGHTS
     RtrOrderedChannels(receiver,count,found,start,regionalCount,separateDynamic,bounded,linearL1,
         allSources,dynamicSources,staticCovered,needStaticCoverage,hostChannelMax);
-#elif defined(RTR_CONTOUR_LIGHT_SET) || defined(RTR_WORLD_OPTICAL_LIBRARY) || defined(RTR_WORLD_WAVE_ROOTS)
+#elif defined(RTR_CONTOUR_LIGHT_SET) || defined(RTR_WORLD_OPTICAL_LIBRARY) || defined(RTR_WORLD_WAVE_ROOTS) || defined(RTR_BATCH_NATIVE)
 #ifdef RTR_CONTOUR_LIGHT_SET
     found=found&&!rtrUseContourLights;
 #endif
@@ -1963,31 +2265,189 @@ void RtrSparseLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3
     if(found){RtrCount(7);if(regionalCount==0)RtrCount(8);roots=globalCount+regionalCount;}
     else {RtrCount(9);}
     uint tasks=roots;
+    RTR_TIME_BEGIN(gatherClock,rtrTimingLane)
+#ifdef RTR_PAGE_PIPELINE
+    // With streaming disabled the identical cursor drains one root at a
+    // time. Both orders visit global roots before the regional suffix.
+    uint stride=(world.bounceReady.w&8192u)?max(1u,roots):1u;
+    [loop]for(uint k=0;k<roots;k+=stride){
+        uint first=found?0xffffffffu:uint(t_Sources[0].position.y);
+        if(stride==1&&found)first=RtrRegionWord(base,k<globalCount?k:start+k-globalCount);
+        RtrTraverseSparse(receiver,first,count,separateDynamic,bounded,linearL1,allSources,dynamicSources,
+            staticCovered,needStaticCoverage,hostChannelMax,found&&stride>1?roots:0,start,globalCount,base);
+    }
+#else
+#ifdef RTR_BATCH_NATIVE
+    // Broad filtered/edge receivers cannot use the reordered leaf collector:
+    // they need the original candidate order and every material side effect.
+    // Stripe a short common regional list across the wave instead. Each lane
+    // reads at most two roots and broadcasts positive roots in original order.
+    // No partial list is replayed, and no illumination is shared.
+    uint2 commonRoots=0,commonMask=0;
+    uint lanes=WaveActiveBallot(true).x;
+    uint pop=countbits(lanes);
+    bool striped=false;
+    if((world.bounceReady.w&64u)!=0&&WaveGetLaneCount()<=32&&pop>=8){
+        bool uniformList=WaveActiveAllEqual(start)&&WaveActiveAllEqual(regionalCount)&&
+            WaveActiveAllTrue(primary&&found&&roots>0&&roots<=2*pop&&all(isfinite(receiver.position)));
 #ifdef RTR_WORLD_WAVE_ROOTS
-    uint active=WaveActiveCountBits(true),rank=WavePrefixCountBits(true);
-    // The ballot is one word. Other widths, heterogeneous regions, secondary
-    // and coverage-sensitive queries keep the original ordered traversal.
-    bool packet=WaveGetLaneCount()<=32&&active>=8&&WaveActiveAllEqual(start)&&WaveActiveAllEqual(regionalCount)&&
-        WaveActiveAllTrue(primary&&found&&roots>0&&roots<=active&&!rtrCoverageFiltering&&!rtrWatchLocal&&all(isfinite(receiver.position)));
-    uint4 leaves=0xffffffffu;uint owners=0,offset=0;
-    [branch]if(packet){
-        float3 lo=WaveActiveMin(receiver.position),hi=WaveActiveMax(receiver.position);
-        uint n=0;bool valid=true;
-        if(rank<roots){
-            uint node=RtrRegionWord(base,rank<globalCount?rank:start+rank-globalCount);
-            valid=RtrWorldCollectLeaves(node,lo,hi,linearL1,leaves,n);
-        }
-        uint total=WaveActiveSum(n);
-        packet=WaveActiveAllTrue(valid)&&total<=12;
-        owners=WaveActiveBallot(n!=0).x;
-        if(packet)tasks=total;
-#ifdef RTR_WORLD_AUDIT
-        if(WaveIsFirstLane()){AuditSum(460,1);AuditSum(packet?461u:462u,1);if(packet)AuditSum(463,total);}
+        uniformList=uniformList&&WaveActiveAnyTrue(rtrCoverageFiltering||rtrWatchLocal);
 #endif
+        if(uniformList){
+            float3 low=WaveActiveMin(receiver.position),high=WaveActiveMax(receiver.position);
+            striped=all(high-low<=t_Sources[0].cone.w);
+            if(striped){
+                uint rankInList=countbits(lanes&((1u<<(WaveGetLaneIndex()&31u))-1u));
+                [unroll]for(uint roundIndex=0;roundIndex<2;roundIndex++){
+                    uint ordinal=rankInList+roundIndex*pop;
+                    bool possible=false;
+                    if(ordinal<roots){
+                        uint index=RtrRegionWord(base,ordinal<globalCount?ordinal:start+ordinal-globalCount);
+                        commonRoots[roundIndex]=index;
+                        RtrNode n=t_SourceTree[index];
+                        float3 delta=max(0,max(n.lower.xyz-high,low-n.left.xyz));
+                        possible=!all(isfinite(delta))||!isfinite(n.upper.z)||RtrBoundsSupport(delta,n.upper.z,linearL1);
+                    }
+                    commonMask[roundIndex]=WaveActiveBallot(possible).x;
+                }
+                tasks=countbits(commonMask.x)+countbits(commonMask.y);
+            }
+        }
     }
 #endif
+#ifdef RTR_WORLD_WAVE_ROOTS
+    // At most two disjoint regional lists in one wave. No scratch queue,
+    // regrouping barrier or second evaluation loop. Region identity is the
+    // full (offset,count) pair; a hash bucket alone is not an identity.
+    const uint active=WaveActiveCountBits(true);
+    bool firstRegion=start==WaveReadLaneFirst(start)&&regionalCount==WaveReadLaneFirst(regionalCount);
+    uint firstMask=WaveActiveBallot(firstRegion).x,otherMask=WaveActiveBallot(!firstRegion).x;
+    uint cohort=firstRegion?firstMask:otherMask;
+    uint width=countbits(cohort),rank=countbits(cohort&((1u<<(WaveGetLaneIndex()&31u))-1u));
+    bool twoRegions=otherMask!=0;
+    bool paired=true;
+    if(twoRegions){
+        uint leader=firstbitlow(otherMask);
+        uint otherStart=WaveReadLaneAt(start,leader),otherCount=WaveReadLaneAt(regionalCount,leader);
+        paired=WaveActiveAllTrue(firstRegion||(start==otherStart&&regionalCount==otherCount));
+    }
+    bool wideEnough=WaveActiveAllTrue(width>=4);
+    bool boundedRoots=WaveActiveAllTrue(roots<=4*width);
+    bool packet=WaveGetLaneCount()<=32&&wideEnough&&paired&&boundedRoots&&
+        WaveActiveAllTrue(primary&&found&&roots>0&&!rtrCoverageFiltering&&!rtrWatchLocal&&all(isfinite(receiver.position)));
+#ifdef RTR_BATCH_NATIVE
+    // Never begin speculative collection when a long regional list or a
+    // spatially wide pair would force a second, independent traversal.
+    if((world.bounceReady.w&64u)!=0){
+        bool localBatch=WaveActiveAllTrue(roots<=2*width&&width>=8);
+        float3 span=WaveActiveMax(receiver.position)-WaveActiveMin(receiver.position);
+        packet=packet&&localBatch&&all(span<=t_Sources[0].cone.w);
+    }
+#endif
+#ifdef RTR_WORLD_TRIAL
+    if(WorldTrial()==16)packet=false;
+    if(WorldTrial()==26&&(twoRegions||!WaveActiveAllTrue(roots<=width)||active<8))packet=false;
+#endif
+#ifdef RTR_WORLD_AUDIT
+    if(pressureSolo)packet=false;
+    // Elect one mutually exclusive reason per wave; collect masks separately.
+    uint reject=uint(WaveGetLaneCount()>32)|(uint(!wideEnough)<<1)|(uint(!paired)<<2)|
+        (uint(!WaveActiveAllTrue(primary))<<4)|
+        (uint(!WaveActiveAllTrue(found))<<5)|(uint(WaveActiveAnyTrue(roots==0))<<6)|
+        (uint(!boundedRoots)<<7)|(uint(WaveActiveAnyTrue(rtrCoverageFiltering))<<8)|
+        (uint(WaveActiveAnyTrue(rtrWatchLocal))<<9)|(uint(!WaveActiveAllTrue(all(isfinite(receiver.position))))<<10);
+    if(pressureSolo)reject|=8u;
+    auditCollectFailure=auditCollectSteps=0;uint unionCount=0;
+    AuditSum(481,1);AuditSum(482,roots);
+#endif
+    uint4 leaves=0xffffffffu;uint owners=0,offset=0,emptyRoots=0;
+    [branch]if(packet){
+        float3 lo,hi;
+        if(!twoRegions){lo=WaveActiveMin(receiver.position);hi=WaveActiveMax(receiver.position);}
+        else{
+            float3 farPoint=3.40282346e38f;
+            float3 aMin=WaveActiveMin(firstRegion?receiver.position:farPoint);
+            float3 aMax=WaveActiveMax(firstRegion?receiver.position:-farPoint);
+            float3 bMin=WaveActiveMin(firstRegion?farPoint:receiver.position);
+            float3 bMax=WaveActiveMax(firstRegion?-farPoint:receiver.position);
+            lo=firstRegion?aMin:bMin;hi=firstRegion?aMax:bMax;
+        }
+        uint n=0;bool valid=true;
+        [loop]for(uint j=rank;j<roots&&valid;j+=width){
+            uint node=RtrRegionWord(base,j<globalCount?j:start+j-globalCount);
+            uint before=n;
+            valid=RtrWorldCollectLeaves(node,lo,hi,linearL1,leaves,n);
+            // Only a COMPLETE, empty walk is a negative certificate for all
+            // receivers in this cohort. Never reuse an incomplete prefix.
+            if(valid&&n==before&&j<32u)emptyRoots|=1u<<(j&31u);
+        }
+        uint allLeaves=WaveActiveSum(n),firstLeaves=allLeaves;
+        if(twoRegions)firstLeaves=WaveActiveSum(firstRegion?n:0u);
+        uint total=firstRegion?firstLeaves:allLeaves-firstLeaves;
+        bool overflow=total>12;
+        uint failedLanes=WaveActiveBallot(!valid).x;
+        // No cross-region veto. All lanes of ONE region must commit or
+        // fallback together, including lanes with no leaf of their own.
+        packet=(failedLanes&cohort)==0&&!overflow;
+#ifdef RTR_DIAG_UNSPLIT
+        packet=WaveActiveAllTrue(packet);
+#endif
+        owners=WaveActiveBallot(n!=0).x&cohort;
+        if(packet){tasks=total;emptyRoots=0;}
+        else{
+            // Both regions can fail independently; mask each reduction even
+            // when the other region has a different number of regional roots.
+            uint a=WaveActiveBitOr(firstRegion?emptyRoots:0u);
+            uint b=WaveActiveBitOr(firstRegion?0u:emptyRoots);
+            emptyRoots=firstRegion?a:b;
+#ifdef RTR_DIAG_REWALK
+            emptyRoots=0;
+#endif
+        }
+#ifdef RTR_WORLD_AUDIT
+        unionCount=total;
+        pressureRoute=packet?1u:2u;pressureTasks=tasks-countbits(emptyRoots);pressureSteps=auditCollectSteps;pressurePacket=packet;
+        reject|=(uint((WaveActiveBallot(auditCollectFailure==1).x&cohort)!=0)<<11)|
+                (uint((WaveActiveBallot(auditCollectFailure==2).x&cohort)!=0)<<12)|
+                (uint((WaveActiveBallot(auditCollectFailure==3).x&cohort)!=0)<<13)|(uint(overflow)<<14);
+        AuditSum(483,auditCollectSteps);AuditSum(484,uint(packet));AuditSum(485,packet?total:0);
+        bool accepted=WaveActiveAnyTrue(packet),both=WaveActiveAllTrue(packet);
+        uint committed=WaveActiveSum(packet?n:0u);
+        if(WaveIsFirstLane()){
+            AuditOne(460);AuditOne(accepted?461u:462u);if(accepted)AuditSum(463,committed);
+            FocusAdd(1017,uint(accepted&&!both));
+        }
+        FocusUniform(1021,countbits(emptyRoots));
+        if(WaveGetLaneIndex()==firstbitlow(cohort)){
+            FocusAdd(1005+(roots-1)/width,1);FocusAdd(1009+(roots-1)/width,uint(packet));
+            FocusAdd(1013,uint(twoRegions));FocusAdd(1014,uint(twoRegions&&both));
+            FocusAdd(1015,uint(packet)*roots);FocusAdd(1016,uint(packet)*total);
+        }
+#endif
+    }
+#ifdef RTR_WORLD_AUDIT
+    auditWaveReason=reject;
+    bool anyPacket=WaveActiveAnyTrue(packet);
+    if(WaveIsFirstLane()){AuditOne(480);AuditOne(anyPacket?479u:464u+firstbitlow(reject));}
+    AuditDetail(3,uint4(active,roots,unionCount,reject));
+    AuditSum(486,uint(packet!=(reject==0)));AuditSum(487,uint(packet&&tasks==0));
+#endif
+#endif
+    RTR_TIME_END(gatherClock,WorldRootGather)
     [loop]for(uint i=0;i<tasks;i++){
+#ifdef RTR_WORLD_WAVE_ROOTS
+        if(i<32u&&(emptyRoots&(1u<<(i&31u))))continue;
+#endif
+        RTR_TIME_BEGIN(selectClock,rtrTimingLane)
         uint root=uint(t_Sources[0].position.y);
+#ifdef RTR_BATCH_NATIVE
+        if(striped){
+            uint part=commonMask.x?0u:1u;
+            uint activeRoots=commonMask[part];
+            root=WaveReadLaneAt(commonRoots[part],firstbitlow(activeRoots));
+            commonMask[part]=activeRoots&(activeRoots-1u);
+        }else
+#endif
 #ifdef RTR_WORLD_WAVE_ROOTS
         if(packet){
             // All participants execute the same sequence of broadcasts. The
@@ -1999,8 +2459,12 @@ void RtrSparseLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3
 #endif
         if(found){bool globalRoot=i<globalCount;root=RtrRegionWord(base,globalRoot?i:start+i-globalCount);
             RtrCount(10);if(globalRoot)RtrCount(11);}
+        RTR_TIME_END(selectClock,WorldRootSelect)
+        RTR_TIME_BEGIN(walkClock,rtrTimingLane)
         RtrTraverseSparse(receiver,root,count,separateDynamic,bounded,linearL1,allSources,dynamicSources,staticCovered,needStaticCoverage,hostChannelMax);
+        RTR_TIME_END(walkClock,WorldTreeWalk)
     }
+#endif
 #else
     if(found){
         RtrCount(7);if(regionalCount==0)RtrCount(8);
@@ -2015,6 +2479,10 @@ void RtrSparseLocalWithCoverage(RtrReceiver receiver,out float3 local,out float3
     }
 #endif
     RTR_TIME_END(tree,RTR_DETAIL(SourceTree))
+#ifdef RTR_WORLD_AUDIT
+    PressureQuery(pressureRoute,pressureRoots,pressureTasks,pressureSteps);
+    FocusQueryEnd();
+#endif
 #if RTR_SOURCE_HISTORY
     if(history){[unroll]for(uint group=0;group<RTR_LIGHT_GROUP_CAPACITY;group++)u_SourceWinners[uint3(rtrSourcePixel,group)]=allSources.slots[group];}
 #endif
@@ -2114,7 +2582,7 @@ void RtrLocal(RtrReceiver receiver,out float3 local,out float3 dynamic,bool need
 {
     bool ignored;RtrLocalWithCoverage(receiver,local,dynamic,ignored,needDynamic,primary,false);
 }
-float3 RtrVertexBaselineResponse(RtrReceiver receiver)
+float3 RtrVertexBaselineResponse(RtrReceiver receiver,bool displaySky=false)
 {
 #ifdef RTR_DIRECT_ONLY
     return receiver.vertexResponse;
@@ -2129,7 +2597,19 @@ float3 RtrVertexBaselineResponse(RtrReceiver receiver)
         uint2 a=uint2(q),b=min(a+1,15);float2 f=frac(q);
         float2 resolved=lerp(lerp(t_BaselineLookup[a.y*16+a.x],t_BaselineLookup[a.y*16+b.x],f.x),
             lerp(t_BaselineLookup[b.y*16+a.x],t_BaselineLookup[b.y*16+b.x],f.x),f.y);
-        result+=RtrHostResponseSampleRgb(resolved)*bary[corner];
+        float3 response=RtrHostResponseSampleRgb(resolved);
+#ifdef RTR_WORLD_OPTICAL_LIBRARY
+        // Only adjust the displayed sky component. Native direct gain is
+        // measured against the unmodified installed lightmap, even at night.
+        if(displaySky&&world.minerals.z>0&&q.y>0){
+            float2 lampCoord=lerp(t_BaselineLookup[a.x],t_BaselineLookup[b.x],f.x);
+            float3 skyOnly=max(0,response-RtrHostResponseSampleRgb(lampCoord));
+            float diffuse=dot(skyOnly,float3(.213,.715,.072));
+            float3 moon=lerp(diffuse,skyOnly,.15)*float3(.42,.45,.50);
+            response+=(moon-skyOnly)*world.minerals.z;
+        }
+#endif
+        result+=response*bary[corner];
     }
     return result;
 #endif
@@ -2425,7 +2905,7 @@ static float rtrWorldSunConfidence=0;
 float3 RtrDirectVisibility(RtrReceiver receiver,float3 direction,uint light)
 {
 #ifdef RTR_WORLD_TRIAL
-    if(WorldTrial()==5)return 1;
+    if(WorldTrial()==5||WorldTrial()==17)return 1;
 #endif
 #ifdef RTR_WORLD_AUDIT
     uint savedKind=auditKind;auditKind=2+light;auditSlot=0xffffffffu;
@@ -2482,7 +2962,12 @@ float3 RtrDirectVisibility(RtrReceiver receiver,float3 direction,uint light)
 #endif
 #ifdef RTR_WORLD_AUDIT
     RTR_TIME_END(diskSun,WorldSun) RTR_TIME_END(diskMoon,WorldMoon)
+    AuditVisibilityBin(light==0?500:504,visibility);
+    AuditDetail(14+min(light,1u),uint4(asuint(direction),AuditVisibility(visibility)));
     auditKind=savedKind;
+#endif
+#ifdef RTR_WORLD_RECEIVER
+    rtrWorldPartialShadow|=!all(visibility==0)&&!all(visibility==1);
 #endif
     return visibility;
 }
@@ -2606,6 +3091,36 @@ RTR_TIME_BEGIN(sunLight,rtrTimingLane)
 #endif
         RTR_TIME_BEGIN(sky,rtrTimingLane) float3 skyBlocked=RtrDiffuseSkyBlocked(receiver); RTR_TIME_END(sky,RTR_DETAIL(Sky))
         RTR_TIME_BEGIN(response,rtrTimingLane)
+#ifdef RTR_GRID_BATCH
+        // Mode 3/4 uses a scalar baseline times a per-channel blocker.
+        // Retain that basis only when the blocker is achromatic. A static
+        // zero must still replace baked local light, hence the separate bit.
+#ifdef RTR_PAGE_PIPELINE
+        rtrResponsePair=0;
+        if(response&&(world.bounceReady.w&32u)!=0&&g.style.moonAndMode.w>=3&&
+           receiver.scattering==0&&receiver.diffuseWeight>0&&receiver.transmission==0&&g.fogControl.z==0){
+            float3 loss=g.style.correction.z*g.sun.w*(1-sunVisibility)+
+                g.style.correction.w*g.moon.w*g.style.moonAndMode.rgb*(1-moonVisibility)+skyBlocked;
+            float3 level=staticCovered?local:dynamic;
+            if(all(isfinite(level))&&all(isfinite(loss))&&all(loss>=0)&&all(loss<=65504)){
+                rtrResponsePair=(f32tof16(saturate(level))&0x7fffu)|((f32tof16(loss)&0x7fffu)<<16);
+                rtrResponsePair.x|=0x80000000u|(uint(staticCovered)<<15);
+            }
+        }
+#else
+        if((world.bounceReady.w&32u)!=0&&RtrCompactWorld()&&g.style.moonAndMode.w>=3&&
+           receiver.scattering==0&&receiver.diffuseWeight>0&&receiver.transmission==0&&g.fogControl.z==0){
+            float3 loss=g.style.correction.z*g.sun.w*(1-sunVisibility)+
+                g.style.correction.w*g.moon.w*g.style.moonAndMode.rgb*(1-moonVisibility)+skyBlocked;
+            float3 level=staticCovered?local:dynamic;
+            if(all(isfinite(level))&&all(loss==loss.xxx)&&loss.x>=0&&loss.x<=2){
+                uint3 rgb=uint3(round(saturate(level)*127));
+                rtrWorldDiffuseBasis=0x80000000u|(uint(staticCovered)<<30)|(uint(round(loss.x*255.5))<<21)|
+                    (rgb.z<<14)|(rgb.y<<7)|rgb.x;
+            }
+        }
+#endif
+#endif
         float3 gain=response?RtrHostResponseGain(receiver,local,dynamic,staticCovered,sunVisibility,moonVisibility,skyBlocked)
             :RtrStyleGain(g.style,receiver.baseline,receiver.visibility,receiver.fog,local,dynamic,g.sun.w,sunVisibility,g.moon.w,moonVisibility);
         if(!response)gain=max(g.style.limits.x,gain-skyBlocked*receiver.baseline.y*(1-receiver.baseline.x)*receiver.visibility*(1-receiver.fog));
@@ -2650,8 +3165,16 @@ float3 RtrDirectGain(RtrReceiver receiver)
 #endif
     RTR_TIME_BEGIN(dir,rtrTimingLane) float3 result=RtrGainFromLocalLight(receiver,local,dynamic,staticCovered); RTR_TIME_END(dir,RTR_DETAIL(GainDirectional)) return result;
 }
-void RtrEvaluateReceiver(RtrReceiver receiver,out float3 gain,out float3 indirect)
+void RtrEvaluateReceiver(RtrReceiver receiver,out float3 gain,out float3 indirect,
+                         uint retain=0,float3 retainedSignal=float3(0,0,0))
 {
+#ifdef RTR_WORLD_RECEIVER
+    // Only certified mask points with zero specular can enter this branch.
+    // Clear all per-receiver state just as the full direct path would.
+    [branch]if(retain==1u){
+        RtrResetDirectEvidence();rtrCoverageFiltering=false;gain=retainedSignal;
+    }else
+#endif
     gain=RtrDirectGain(receiver);
 #ifdef RTR_WORLD_AUDIT
     uint bounceStart=RtrTimingClock();
@@ -2659,6 +3182,9 @@ void RtrEvaluateReceiver(RtrReceiver receiver,out float3 gain,out float3 indirec
 #ifdef RTR_WORLD_TRIAL
     trialList=0;
     if(WorldTrial()==6){indirect=0;return;}
+#endif
+#ifdef RTR_WORLD_RECEIVER
+    [branch]if(retain==2u){indirect=retainedSignal;return;}
 #endif
 #ifdef RTR_WORLD_AUDIT
     auditKind=4;RTR_TIME_BEGIN(bounceAudit,rtrTimingLane)

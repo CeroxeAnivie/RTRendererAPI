@@ -98,8 +98,9 @@ final class RtxptNative {
     static native void nativeLightingRelease(long handle,int slot,long generation,long sequence,boolean imported);
     static native void resetHistory(long handle);
     static native int frame(long handle);
-    static native long[] worldFrame(long handle,long sequence,long revision,long resources,
-            int width,int height,int lightingWidth,int lightingHeight,float[] projection,float[] origin,float[] fogColor,long[] draws);
+    static native long[] worldFrameWithField(long handle,long sequence,long revision,long resources,
+            int width,int height,int lightingWidth,int lightingHeight,float[] projection,float[] origin,float[] fogColor,long[] draws,
+            long fieldVersion,int x,int y,int z,int[] cells,int[] surfaceFrame,long[] brickVersions,int[][] bricks);
     static native void releaseWorldFrame(long handle,int slot,long generation,long sequence,boolean imported);
     static native long allocateMeshInputs(int[] sizes);
     static native ByteBuffer meshInputBuffer(long ticket,int index);

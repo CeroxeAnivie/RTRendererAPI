@@ -30,6 +30,8 @@ DYNAMIC_INCLUDE_LINE = re.compile(r'^\s*#\s*include\s+(?![<"]).+', flags=re.MULT
 WORLD_SHADER_MODEL = {
     'RtrWorldVisibilityVS', 'RtrWorldVisibilityPS', 'RtrWorldLayersPS',
     'RtrWorldLighting', 'RtrWorldShading',
+    'RtrWorldAligned', 'RtrWorldPackedLighting', 'RtrWorldTile16', 'RtrWorldTile32',
+    'RtrWorldClassify', 'RtrWorldOrdinary', 'RtrWorldLayered', 'RtrWorldAdaptive', 'RtrWorldStream',
     'RtrWorldFluxDeposit', 'RtrWorldFluxResolve',
 }
 

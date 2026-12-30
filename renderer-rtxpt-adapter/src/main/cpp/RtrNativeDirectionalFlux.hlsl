@@ -9,13 +9,16 @@
 
 // Native raster already answered the primary visibility question. Only an
 // invalid opaque record requests the original full receiver query.
-bool RtrWorldFluxReceiver(float2 gridPosition,float3 direction,out RtrReceiver receiver){
-    uint2 pixel=min(uint2(gridPosition*world.view.xy/g.grid.xy),world.view.xy-1);
+bool RtrWorldFluxPixel(uint2 pixel,float3 direction,out RtrReceiver receiver){
     RtrWorldLayer layer=RtrWorldOpaqueLayer(pixel);
     if(RtrWorldLoad(layer,direction,receiver))return true;
     if(layer.ids.x==RtrWorldNull)return false;
     if(!RtrTrace(g.cameraNear.xyz,direction,1e20,RtrReceiverRole,receiver))return false;
     return all(uint3(receiver.instance,receiver.geometry,receiver.primitive)==layer.ids.xyz);
+}
+bool RtrWorldFluxReceiver(float2 gridPosition,float3 direction,out RtrReceiver receiver){
+    uint2 pixel=min(uint2(gridPosition*world.view.xy/g.grid.xy),world.view.xy-1);
+    return RtrWorldFluxPixel(pixel,direction,receiver);
 }
 #endif
 
@@ -37,6 +40,7 @@ struct RtrDirectionalFluxParameters {
     uint4 grid; // finest bin extent, resolve phase, column packing
 #ifdef RTR_WORLD_FLUX
     RtrMediumProjection coverage[5];
+    uint4 fine[1024]; // two 256x256 projections, same domain and dilation
 #endif
 };
 struct RtrOpticalTriangleEmitter {
@@ -44,6 +48,42 @@ struct RtrOpticalTriangleEmitter {
     uint4 volumeSlots;
 };
 ConstantBuffer<RtrDirectionalFluxParameters> f : register(b1);
+#ifdef RTR_AUDIT_FLUX
+// v3 extension: 2 x 256 counters, 32 job records, 5 masks and 256 ray records.
+static const uint fluxAuditBase=208896+2048*1280;
+static uint fluxWitness=0;
+void FluxEvent(uint key){
+    uint64_t old;u_Work.InterlockedAdd64(fluxAuditBase+(f.finite.x?2048:0)+8*key,uint64_t(1),old);
+}
+void FluxSample(uint field,uint4 value){if(fluxWitness)u_Work.Store4(fluxWitness+16*field,value);}
+void FluxLaunch(uint source,uint2 cell,RayDesc ray){
+    RtrDirectionalFluxJob j=f.jobs[source];
+    if(all(cell==0)){
+        uint a=fluxAuditBase+4096+source*128;
+        u_Work.Store4(a,uint4(world.view.zw,source,0x334a4f42));u_Work.Store4(a+16,j.extentSeed);
+        u_Work.Store4(a+32,asuint(j.originReach));u_Work.Store4(a+48,asuint(j.stepXArea));
+        u_Work.Store4(a+64,asuint(j.stepY));u_Work.Store4(a+80,asuint(j.direction));
+        u_Work.Store4(a+96,asuint(j.fluxPerArea));u_Work.Store4(a+112,asuint(j.lattice));
+    }
+    uint tid=cell.x+cell.y*j.extentSeed.x;
+    uint size=j.extentSeed.x*j.extentSeed.y;
+    if(!source) [loop]for(uint part=tid;part<165;part+=size){
+        uint k=part/33,i=part%33,base=fluxAuditBase+8192+560*k;
+        if(!i){u_Work.Store4(base,asuint(f.coverage[k].u));u_Work.Store4(base+16,asuint(f.coverage[k].v));u_Work.Store4(base+32,asuint(f.coverage[k].scale));}
+        else u_Work.Store4(base+48+16*(i-1),f.coverage[k].bits[i-1]);
+    }
+    uint index=(tid+world.view.z*2654435761u%size)%size;
+    if(index<8){
+        fluxWitness=fluxAuditBase+16384+128*(source*8+index);
+        FluxSample(0,uint4(cell,source,0x33524159));FluxSample(1,asuint(float4(ray.Origin,ray.TMin)));
+        FluxSample(2,asuint(float4(ray.Direction,ray.TMax)));
+    }
+    FluxEvent(64+source);FluxEvent(48+uint(source>=(f.finite.w>>1)));
+}
+#else
+#define FluxEvent(key)
+#define FluxSample(field,value)
+#endif
 #ifdef RTR_WORLD_FLUX
 float3 RtrFluxCameraRay(float2 pixel);
 // Always keep uncertain paths. A straight ray must intersect a medium
@@ -57,7 +97,11 @@ bool RtrMayReachMedium(uint index,float3 p){
     if(any(cell<0)||any(cell>=64))return false;
     uint2 xy=uint2(cell);
     uint word=xy.y*2+(xy.x>>5);
-    return (f.coverage[index].bits[word>>2][word&3]&(1u<<(xy.x&31)))!=0;
+    if((f.coverage[index].bits[word>>2][word&3]&(1u<<(xy.x&31)))==0)return false;
+    if(index>=2)return true;
+    uint2 sub=uint2(cell*4);
+    uint fineWord=min(index,1u)*2048+sub.y*8+(sub.x>>5);
+    return (f.fine[fineWord>>2][fineWord&3]&(1u<<(sub.x&31)))!=0;
 }
 
 // Use the same triangle, interpolation and facing as RtrLoad. This gate
@@ -318,17 +362,30 @@ void RtrDepositOpticalFlux(RayDesc ray,float3 flux,float projectedArea,RtrDielec
     // Directional straight paths are evaluated at the receiver. Diffuse
     // output mode only selects whether to apply albedo after resolving flux.
     const bool separateStraight=!finite;
+#ifdef RTR_AUDIT_FLUX
+    bool arrived=RtrTraceTransmittedLight(ray,stack,terminalRoles,receiver,hitPosition,travel,power,straight,planarEntry,separateStraight,false);
+    FluxEvent(fluxTraceReason);if(fluxCrossings)FluxEvent(10);if(fluxReflections)FluxEvent(11);
+    FluxSample(3,fluxFirst);FluxSample(4,uint4(fluxTraceReason,fluxCrossings,fluxReflections,straight));
+    if(arrived){FluxSample(5,uint4(receiver.instance,receiver.geometry,receiver.primitive,receiver.surface));
+        FluxSample(6,asuint(float4(hitPosition,projectedArea)));FluxSample(7,asuint(float4(power,1)));}
+    if(!arrived)return;
+#else
     if(!RtrTraceTransmittedLight(ray,stack,terminalRoles,receiver,hitPosition,travel,power,straight,planarEntry,separateStraight,false))return;
+#endif
     if(separateStraight&&straight)return;
+    FluxEvent(12);
     float2 pixel;
     if(!RtrFluxProject(hitPosition,finite,pixel))return;
+    FluxEvent(13);
     RtrFluxWork(1);
     const float3 relativePosition=hitPosition-g.cameraNear.xyz;
     float3 normal=RtrOpticalOutward(receiver.instance,receiver.geometry,receiver.primitive);
     if(dot(normal,relativePosition)>0)normal=-normal;
     if(!finite&&RtrSamePlanarNormal(normal,planarEntry))return;
+    FluxEvent(14);
     const float incidence=-dot(normal,travel);
     if(!(incidence>0))return;
+    FluxEvent(15);
     const float tolerance=RtrFluxPlaneTolerance(relativePosition);
     [branch]if(finite){
         const float3 samplePower=flux*power;
@@ -368,8 +425,10 @@ void RtrDepositOpticalFlux(RayDesc ray,float3 flux,float projectedArea,RtrDielec
     // The emission plane is just upstream of the medium bounds, not at the
     // boundary of the scene. Account for blockers on its light-facing side.
     RayDesc upstream=ray;upstream.Direction=-ray.Direction;
+    FluxEvent(16);
     power*=RtrShadowRay(upstream);
     if(!any(power>0))return;
+    FluxEvent(17);
     const float3 samplePower=flux*(projectedArea*power);
     bool hasGuide=false;
     if(coarseWeight<1)hasGuide=RtrDepositFluxFootprint(center,extent,offset,halfWidth,receiver.instance,relativePosition,
@@ -380,6 +439,7 @@ void RtrDepositOpticalFlux(RayDesc ray,float3 flux,float projectedArea,RtrDielec
         hasGuide=hasGuide||hasCoarseGuide;
     }
     // The full-resolution fallback handles a missed receiver with bounded visibility work.
+    if(hasGuide){FluxEvent(18);}
     if(!hasGuide){
         // Restrict visibility work to the central patch. Keep the original beam's
         // flux density when clipping its support to this smaller receiver footprint.
@@ -409,14 +469,22 @@ void RtrDepositDirectionalFlux(uint group,uint2 lane)
     RayDesc ray=RtrEmitDirectionalLatticeFlux(originReach.xyz,stepXArea.xyz,f.jobs[source].stepY.xyz,
         f.jobs[source].direction.xyz,latticeCell,extentSeed.z,g.gi.z,originReach.w);
 #ifdef RTR_WORLD_FLUX
+#ifdef RTR_AUDIT_FLUX
+    FluxLaunch(source,cell,ray);
+#endif
     if(!RtrMayReachMedium(uint(source>=(f.finite.w>>1)),ray.Origin)){
 #ifdef RTR_AUDIT_FLUX
         RtrFluxWork(18);
+        FluxEvent(96+source);FluxSample(4,uint4(10,0,0,0));
 #endif
         return;
     }
 #endif
     RtrDepositOpticalFlux(ray,f.jobs[source].fluxPerArea.xyz,stepXArea.w,RtrDielectricEmptyStack(),false);
+#ifdef RTR_AUDIT_FLUX
+    if(fluxCrossings)FluxEvent(128+source);
+    if(!fluxTraceReason)FluxEvent(160+source);
+#endif
 }
 
 float2 RtrFluxSamplePair(uint seed)
@@ -656,8 +724,12 @@ void RtrResolveDirectionalFlux(uint2 pixel)
     }
 #endif
     RtrFluxWork(7);
+    FluxEvent(20+paths);
 #ifdef RTR_WORLD_FLUX
-    if(!RtrWorldFluxReceiver(center,RtrFluxCameraRay(center),receiver))return;
+    // Guide rays have their own lattice. Final resolve, however, belongs to
+    // exactly the same integer raster sample (including ties) as lighting.
+    uint2 anchor=RtrWorldCenter(pixel);
+    if(!RtrWorldFluxPixel(anchor,RtrFluxCameraRay(RtrWorldLightingPosition(anchor)),receiver))return;
 #else
     if(!RtrTrace(g.cameraNear.xyz,RtrFluxCameraRay(center),1e20,RtrReceiverRole,receiver))return;
 #endif
@@ -678,27 +750,42 @@ void RtrResolveDirectionalFlux(uint2 pixel)
         if(any(flux>0))RtrFluxWork(15);
 #endif
         const uint sourceSplit=f.finite.w>>1;
+#ifdef RTR_AUDIT_FLUX
+        if(paths&1){float3 straight0=RtrStraightDirectionalSource(receiver,0,sourceSplit);flux+=straight0;if(any(straight0>0)){FluxEvent(28);}}
+        if(paths&2){float3 straight1=RtrStraightDirectionalSource(receiver,sourceSplit,f.finite.z);flux+=straight1;if(any(straight1>0)){FluxEvent(29);}}
+#else
         if(paths&1)flux+=RtrStraightDirectionalSource(receiver,0,sourceSplit);
         if(paths&2)flux+=RtrStraightDirectionalSource(receiver,sourceSplit,f.finite.z);
+#endif
         RtrDielectricStack medium;
         if((paths&4)!=0){
         if(RtrFindPlanarReceiverMedium(receiver,medium)){
 #ifdef RTR_AUDIT_FLUX
             RtrFluxWork(16);
 #endif
+#ifdef RTR_AUDIT_FLUX
+            float3 plane0=RtrPlanarDirectionalSource(receiver,medium,0,sourceSplit);
+            float3 plane1=RtrPlanarDirectionalSource(receiver,medium,sourceSplit,f.finite.z);
+            flux+=plane0;flux+=plane1;
+            if(any(plane0>0)){FluxEvent(30);}if(any(plane1>0)){FluxEvent(31);}
+#else
             flux+=RtrPlanarDirectionalSource(receiver,medium,0,sourceSplit);
             flux+=RtrPlanarDirectionalSource(receiver,medium,sourceSplit,f.finite.z);
+#endif
         }
         }
     }
     const float inversePi=0.3183098861837907f;
     const float3 albedo=separateAlbedo?float3(1,1,1):receiver.albedo;
     float3 radiance=flux*(albedo*(inversePi*receiver.diffuseWeight))*receiver.visibility*(1-receiver.fog);
-    if(!all(isfinite(radiance)))return;
+    if(!all(isfinite(radiance))){FluxEvent(32);return;}
 #ifdef RTR_AUDIT_FLUX
     if(!any(radiance>0))RtrFluxWork(17);
 #endif
     if(any(radiance>0)){RtrFluxWork(8);}
+#ifdef RTR_WORLD_FLUX
+    if(!any(radiance>0))return; // never erase the other source's contribution
+#endif
     float4 value=u_Indirect[pixel];
     u_Indirect[pixel]=float4(min(value.rgb+max(radiance,0),65504),receiver.opacity);
 }

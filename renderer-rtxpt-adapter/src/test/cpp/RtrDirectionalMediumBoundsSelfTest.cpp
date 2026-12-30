@@ -40,6 +40,38 @@ int main(){
     require(dm::all(transformed.m_maxs==dm::float3(8.5f,-6.5f,4)),"incorrect transformed maximum");
     require(TransformDirectionalMediumBounds(local,pose,.25f).m_maxs.x==9,"epsilon did not enter world bounds");
 
+    // Two disconnected faces and a triangle spanning multiple bins. The
+    // coarse outer box is unchanged when an interior vertex moves.
+    uint32_t ids[]={0,1,2,3,4,5,0,5,6};
+    struct Input {
+        struct {const uint8_t* data;uint32_t count;} canonicalIndices;
+        std::array<float,21> positions;
+    } source{{reinterpret_cast<const uint8_t*>(ids),9},
+        {-1,-2,-3, -.9f,-2,-3, -1,-1,-3, 1,2,3, 1,1,3, .8f,2,3, 0,0,0}};
+    const auto build=[&]{return rtr::optical::DirectionalTriangleBoxes(source,local,pose,.001f);};
+    const auto parts=build();require(parts.size()==3,"triangle buckets not separated");
+    for(unsigned i=0;i<9;i+=3){
+        bool found=false;
+        for(const auto& box:parts){
+            bool covers=true;
+            for(unsigned j=i;j<i+3;++j){
+                const auto* p=source.positions.data()+3*ids[j];
+                dm::float3 transformedPoint(4-2*p[1],3*p[0]-10,2+.5f*p[2]);
+                covers&=dm::all(transformedPoint>=box.m_mins)&&dm::all(transformedPoint<=box.m_maxs);
+            }
+            found|=covers;
+        }
+        require(found,"bucket cropped a transformed triangle");
+    }
+    DirectionalMediumBounds detailed;
+    detailed.Set("a",transformed,parts);const auto before=detailed.Revision();
+    detailed.Set("a",transformed,build());require(detailed.Revision()==before,"stable detail invalidated");
+    source.positions[3]=-.7f;detailed.Set("a",transformed,build());
+    require(detailed.Revision()!=before,"interior change missed");
+    ids[7]=99;require(build().empty(),"bad index kept partial evidence");
+    detailed.Set("a",transformed,build());
+    require(detailed.Rows().size()==1&&detailed.Rows()[0].parts.empty(),"missing detail lost outer bound");
+
     DirectionalMediumBounds media;
     media.Set("stationary",local);
     const auto stableRevision=media.Revision();

@@ -14,6 +14,13 @@ struct RtrWorldVisibility {
     uint32_t width=0,height=0,layerCapacity=0;
     uint64_t sequence=0,revision=0;
     nvrhi::TextureHandle ids,bary,heads;
+    nvrhi::TextureHandle irradiance;
+    uint64_t irradianceVersion=0;
+    std::array<float,4> irradianceOrigin{};
+    RtrWorldFrame::SurfaceFrame surface{};
+    nvrhi::BufferHandle bounceCells;
+    std::array<uint64_t,75> bounceVersions{};
+    std::array<uint32_t,4> bounceReady{};
     nvrhi::BufferHandle layers,drawMask;
 
     void Ensure(nvrhi::IDevice* device,const RtrWorldFrame& frame){
@@ -102,6 +109,41 @@ struct RtrWorldVisibility {
             if(!drawMask)throw std::runtime_error("World draw membership allocation failed");
         }
         commands->writeBuffer(drawMask,view.membership.data(),bytes);
+        // The volume is a retained world resource, not a screen-space history.
+        // A disabled field always publishes zero support, even after a world switch.
+        constexpr auto side=RtrWorldFrame::Irradiance::Side;
+        if(!irradiance){
+            nvrhi::TextureDesc d;d.width=d.height=d.depth=side;d.dimension=nvrhi::TextureDimension::Texture3D;
+            d.format=nvrhi::Format::RGBA8_UNORM;d.debugName="World diffuse irradiance";
+            d.keepInitialState=true;d.initialState=nvrhi::ResourceStates::ShaderResource;
+            irradiance=device->createTexture(d);
+            if(!irradiance)throw std::runtime_error("Cannot allocate world irradiance volume");
+            irradianceVersion=0;
+        }
+        irradianceOrigin={};
+        surface=frame.surface;
+        if(!bounceCells){
+            nvrhi::BufferDesc d;d.structStride=4;d.byteSize=frame.nearby.size()*4100*4;d.debugName="Near diffuse properties";
+            d.enableAutomaticStateTracking(nvrhi::ResourceStates::ShaderResource);bounceCells=device->createBuffer(d);
+            if(!bounceCells)throw std::runtime_error("Cannot allocate near diffuse properties");
+            bounceVersions={};
+        }
+        bounceReady={};
+        for(size_t i=0;i<frame.nearby.size();++i){
+            const auto& brick=frame.nearby[i];if(!brick)continue;
+            if(brick->version!=bounceVersions[i]){
+                commands->writeBuffer(bounceCells,brick->words.data(),sizeof(brick->words),i*sizeof(brick->words));
+                bounceVersions[i]=brick->version;
+            }
+            bounceReady[i>>5]|=1u<<(i&31);bounceReady[3]=1;
+        }
+        if(frame.field){
+            if(irradianceVersion!=frame.field->version){
+                commands->writeTexture(irradiance,0,0,frame.field->cells.data(),side*4,side*side*4);
+                irradianceVersion=frame.field->version;
+            }
+            irradianceOrigin=frame.field->origin;
+        }
         struct Projection {std::array<float,16> matrix;std::array<float,3> origin;uint32_t capacity;};
         static_assert(sizeof(Projection)==80);
         const Projection projection{frame.viewProjection,frame.origin,layerCapacity};

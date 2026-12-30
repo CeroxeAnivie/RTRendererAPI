@@ -70,6 +70,7 @@ void RtrWriteProbeResult(uint2 pixel,float4 signal){
 RWTexture2D<float4> u_Dielectric : register(u15);
 #ifdef RTR_WORLD_OPTICAL_LIBRARY
 Texture2D<float4> t_DielectricSky : register(t5,space5);
+#include "RtrWorldBounce.hlsli"
 #else
 Texture2D<float4> t_DielectricSky : register(t15);
 #endif
@@ -155,6 +156,14 @@ RtrDielectricInterface RtrTraceInterface(RayDesc ray,RtrOpticalHit hit,float3 ge
             }
         }
         if(!hit.entering)normal=-normal;
+#ifdef RTR_WORLD_OPTICAL_LIBRARY
+        // Keep the true ray and volume even when fine interface detail is off.
+        // Reduce sub-cell normal variation to the actual light-grid footprint.
+        if((uint(world.minerals.w)&2u)==0&&any(world.view.xy!=g.grid.xy)){
+            float2 rate=float2(g.grid.xy)/world.view.xy;
+            normal=RtrNormalize(lerp(geometric,normal,min(rate.x,rate.y)));
+        }
+#endif
         float alignment=dot(normal,geometric);
         if(alignment>0.70710678f){
             normal=RtrLimitReflectionSlope(-ray.Direction,geometric,normal,alignment);
@@ -170,11 +179,13 @@ RtrDielectricInterface RtrTraceInterface(RayDesc ray,RtrOpticalHit hit,float3 ge
     return RtrDielectricEvaluateInterface(ray.Direction,geometric,incidentIor,transmittedIor);
 }
 
-float3 RtrOpticalTerminal(RayDesc ray,RtrOpticalHit hit,uint path,uint depth,out float skyAccess)
+float3 RtrOpticalTerminal(RayDesc ray,RtrOpticalHit hit,uint path,uint depth,out float skyAccess,out float3 terminalAlbedo,out float3 terminalNormal)
 {
     RtrReceiver receiver=RtrLoad(hit.instance,hit.geometry,hit.primitive,hit.barycentrics,
         ray.Origin,ray.Direction,hit.distance,hit.worldToObject);
     skyAccess=saturate(receiver.baseline.y);
+    terminalAlbedo=receiver.albedo;
+    terminalNormal=receiver.geometricNormal;
     uint index=t_Instances[hit.instance].firstGeometryIndex+hit.geometry;
     RtrGeometryAttributes mapping=t_GeometryBaselines[index];
     MaterialConstants material=RtrMaterial(t_Geometry[index],hit.primitive,mapping);
@@ -422,7 +433,26 @@ float4 RtrTraceDielectric(uint2 pixel,uint2 extent,float2 subpixel
                 }
                 RTR_PROBE_INCREMENT(rtrProbeTerminals);
                 float skyAccess;
-                float3 terminal=RtrOpticalTerminal(ray,hit,path,depth,skyAccess);
+                float3 bedAlbedo,bedNormal;
+                float3 terminal=RtrOpticalTerminal(ray,hit,path,depth,skyAccess,bedAlbedo,bedNormal);
+#ifdef RTR_WORLD_OPTICAL_LIBRARY
+                // Sample real off-screen as well as visible bed hits. Air and
+                // interface power are already in the path. Scatter is added
+                // before Beer attenuation, bed diffuse is attenuated once.
+                bool waterBed=false;
+                [branch]if(ballistic&&stack.count>0&&hit.distance<12&&world.irradianceOrigin.w>0)
+                    waterBed=any(t_InstanceAttributes[stack.entries[0].volumeId].surfaceVisibility.yz!=0);
+                if(waterBed){
+                    float3 bed=ray.Origin+ray.Direction*hit.distance;
+                    float3 ambient=RtrIncidentField(bed-world.irradianceOrigin.xyz).rgb;
+                    float3 fill=sqrt(saturate(bedAlbedo))*(ambient+RtrNearFill(bed,bedNormal,length(bed-g.cameraNear.xyz)));
+                    float3 display=fill/(1+fill);
+                    float3 diffuse=lerp(display/12.92,pow((display+.055)/1.055,2.4),step(.04045,display));
+                    float fade=1-smoothstep(8.,12.,hit.distance);
+                    terminal+=diffuse*fade;
+                    radiance+=power*(eta*eta)*ambient*float3(.015,.09,.14)*(1-exp(-.22*hit.distance))*fade;
+                }
+#endif
                 // The final air segment receives much less source light when it
                 // terminates in a sheltered cavity. Extinction and the actual
                 // terminal/reflected radiance are independent of this source term.

@@ -18,8 +18,11 @@ class RtrInternalGpuTiming {
     };
     static constexpr unsigned Prefix=48, Count=sizeof(stages)/sizeof(Stage), Bytes=Prefix+Count*2*16;
     static constexpr unsigned AuditBytes=12288+2*96*1024;
-    static constexpr unsigned NeighborhoodBytes=2048*1024;
-    std::ofstream patches;
+    static constexpr unsigned NeighborhoodBytes=2048*(1024+256)+65536;
+    static constexpr unsigned FocusBytes=16384,FocusOffset=AuditBytes+NeighborhoodBytes-FocusBytes;
+    static constexpr unsigned PressureBytes=2*1024*8;
+    unsigned pressureOffset=0;
+    std::ofstream patches,focus,pressure;
     uint32_t width=0,height=0;
     unsigned bufferBytes=Bytes;
     struct Frame {nvrhi::BufferHandle staging;nvrhi::TimerQueryHandle done;uint64_t sequence=0,revision=0;bool pending=false;unsigned extra=0;};
@@ -32,8 +35,21 @@ class RtrInternalGpuTiming {
         // Fixed-sized, numbered chunks. Reconstruction fails closed on a lost
         // chunk, incomplete frame, counter mismatch or missing producer bank.
         const auto* raw=reinterpret_cast<const unsigned char*>(data);
+        // Versioned fixed-length extension: unlike the rotating neighborhoods,
+        // both per-pass banks are present on *every* instrumented audit frame.
+        if(focus.is_open()){
+            const uint64_t header[]={0x31444f4d53554346ull,f.sequence,f.revision,width,height,FocusBytes};
+            focus.write(reinterpret_cast<const char*>(header),sizeof(header));
+            focus.write(reinterpret_cast<const char*>(raw+FocusOffset),FocusBytes);
+            if(!focus)throw std::runtime_error("World focus export failed");
+            const unsigned size=PressureBytes+(f.extra>NeighborhoodBytes?4*width*height:0);
+            const uint64_t record[]={0x3152535345525057ull,f.sequence,f.revision,width,height,size};
+            pressure.write(reinterpret_cast<const char*>(record),sizeof(record));
+            pressure.write(reinterpret_cast<const char*>(raw+pressureOffset),size);
+            if(!pressure)throw std::runtime_error("World pressure export failed");
+        }
         if(f.extra){
-            const uint64_t header[]={0x3252545241554449ull,f.sequence,f.revision,width,height,f.extra};
+            const uint64_t header[]={0x3352545241554449ull,f.sequence,f.revision,width,height,f.extra};
             patches.write(reinterpret_cast<const char*>(header),sizeof(header));
             patches.write(reinterpret_cast<const char*>(raw+AuditBytes),f.extra);
             patches.flush();
@@ -72,11 +88,17 @@ public:
         if(output)return;
         if(auditPath&&*auditPath){
             if(!w||!h||uint64_t(w)*h>16777216)throw std::runtime_error("Unsupported diagnostic image size");
-            width=w;height=h;bufferBytes=AuditBytes+NeighborhoodBytes+w*h*4;
+            width=w;height=h;pressureOffset=AuditBytes+NeighborhoodBytes+((w*h*4+7u)&~7u);
+            bufferBytes=pressureOffset+PressureBytes+w*h*4;
             patches.open(std::string(auditPath)+".tiles",std::ios::binary|std::ios::trunc);
             if(!patches)throw std::runtime_error("Cannot open world neighborhood export");
+            if(std::getenv("RTR_WORLD_CLOCK_PROFILE")){
+                focus.open(std::string(auditPath)+".focus",std::ios::binary|std::ios::trunc);
+                pressure.open(std::string(auditPath)+".pressure",std::ios::binary|std::ios::trunc);
+                if(!focus||!pressure)throw std::runtime_error("Cannot open world diagnostic exports");
+            }
             audit=std::make_unique<RtrAsyncOutput>(auditPath);
-            audit->Write("# world_audit_v2 little_endian bank=4096 rows=96 stride=1024\nsequence,revision,offset,raw\n");
+            audit->Write("# world_audit_v3 little_endian bank=4096 rows=96 stride=1024 sidecarExtra=256\nsequence,revision,offset,raw\n");
         }
         nvrhi::BufferDesc gpu;gpu.byteSize=bufferBytes;gpu.canHaveRawViews=gpu.canHaveUAVs=true;
         gpu.initialState=nvrhi::ResourceStates::UnorderedAccess;gpu.keepInitialState=true;gpu.debugName="Internal shader timing counters";
@@ -126,7 +148,11 @@ public:
     }
     void End(nvrhi::ICommandList* list,nvrhi::IBuffer* shared=nullptr){
         if(!current)return;
-        auto& f=*current;list->beginTimerQuery(f.done);list->copyBuffer(f.staging,0,shared?shared:counters.Get(),0,audit?AuditBytes+f.extra:bufferBytes);list->endTimerQuery(f.done);
+        auto& f=*current;list->beginTimerQuery(f.done);list->copyBuffer(f.staging,0,shared?shared:counters.Get(),0,audit?AuditBytes+f.extra:bufferBytes);
+        if(focus.is_open()&&!f.extra)list->copyBuffer(f.staging,FocusOffset,counters.Get(),FocusOffset,FocusBytes);
+        if(pressure.is_open())list->copyBuffer(f.staging,pressureOffset,counters.Get(),pressureOffset,
+            PressureBytes+(f.extra>NeighborhoodBytes?4*width*height:0));
+        list->endTimerQuery(f.done);
         f.pending=true;current=nullptr;
     }
 };

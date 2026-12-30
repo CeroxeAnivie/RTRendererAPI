@@ -66,16 +66,49 @@ void RtrRememberWall(uint instanceIndex,uint geometryIndex,uint primitive){
         float2(max(p[u],r[u]),max(p[v],r[v])));
 }
 
-bool RtrWallBlocks(RayDesc ray){
-    if(rtrWallAxis>=3)return false;
-    uint axis=rtrWallAxis,u=(axis+1)%3,v=(axis+2)%3;
+bool RtrSegmentInsideWall(RayDesc ray,uint axis,float plane,float2 lo,float2 hi){
+    if(axis>=3)return false;
+    uint u=(axis+1)%3,v=(axis+2)%3;
     float along=ray.Direction[axis];if(abs(along)<1e-5)return false;
-    float t=(rtrWallPlane-ray.Origin[axis])/along;
-    float epsilon=2e-6*max(1.,max(abs(ray.Origin[axis]),abs(rtrWallPlane)))/abs(along);
+    float t=(plane-ray.Origin[axis])/along;
+    float epsilon=2e-6*max(1.,max(abs(ray.Origin[axis]),abs(plane)))/abs(along);
     if(!(t>ray.TMin+epsilon&&t<ray.TMax-epsilon))return false;
     float2 origin=float2(ray.Origin[u],ray.Origin[v]);
     float2 slope=float2(ray.Direction[u],ray.Direction[v]);
     float2 at=origin+t*slope;
     float2 inset=abs(slope)*epsilon+2e-6*max(max(abs(origin),abs(slope*t)),max(1.,abs(at)));
-    return all(at>rtrWallMin+inset)&&all(at<rtrWallMax-inset);
+    return all(at>lo+inset)&&all(at<hi-inset);
 }
+bool RtrWallBlocks(RayDesc ray){
+    return RtrSegmentInsideWall(ray,rtrWallAxis,rtrWallPlane,rtrWallMin,rtrWallMax);
+}
+#ifdef RTR_BATCH_NATIVE
+// A convex rectangle supports a beam iff both trimmed endpoint envelopes
+// straddle its plane strictly and the envelope at the plane fits the wall.
+// Use a sufficient test (the projected hull of BOTH endpoints); on a miss
+// the cheaper-to-certify individual segments are still considered.
+bool RtrWorldBeamInside(RayDesc ray,uint axis,float plane,float4 bounds){
+    uint u=(axis+1u)%3u,v=(axis+2u)%3u;
+    float3 a=ray.Origin+ray.Direction*ray.TMin,b=ray.Origin+ray.Direction*ray.TMax;
+    float3 err=1.6e-5*max(1.,abs(ray.Origin)+abs(ray.Direction)*ray.TMax);
+    float3 lo=WaveActiveMin(min(a,b)-err),hi=WaveActiveMax(max(a,b)+err);
+    bool valid=all(isfinite(a))&&all(isfinite(b))&&all(isfinite(err))&&ray.TMax>ray.TMin&&
+        min(a[axis],b[axis])+err[axis]<plane&&max(a[axis],b[axis])-err[axis]>plane&&
+        abs(ray.Direction[axis])>=1e-5;
+    bool crossed=WaveActiveAllTrue(valid)&&WaveActiveAllEqual(uint(ray.Direction[axis]>0));
+    return crossed&&all(float2(lo[u],lo[v])>bounds.xy)&&all(float2(hi[u],hi[v])<bounds.zw);
+}
+bool RtrWorldWallBlocks(RayDesc ray){
+    // Only share geometry, never a neighbour's hit result. Every ray tests
+    // its own interval and numerical inset, even for the same emitter.
+    uint donor=WaveActiveMin(rtrWallAxis<3?WaveGetLaneIndex():0xffffffffu);
+    if(donor==0xffffffffu)return false;
+    uint axis=WaveReadLaneAt(rtrWallAxis,donor);
+    float plane=WaveReadLaneAt(rtrWallPlane,donor);
+    float4 bounds=WaveReadLaneAt(float4(rtrWallMin,rtrWallMax),donor);
+    if((world.bounceReady.w&1024u)!=0&&WaveActiveCountBits(true)>=4&&
+       RtrWorldBeamInside(ray,axis,plane,bounds))return true;
+    return RtrSegmentInsideWall(ray,axis,plane,bounds.xy,bounds.zw)||
+           (donor!=WaveGetLaneIndex()&&RtrWallBlocks(ray));
+}
+#endif

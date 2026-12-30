@@ -24,6 +24,7 @@ public final class MaterialAsset {
     private final MotionVectorBlocking motionVectorBlocking;
     private final boolean mediumContinuation;
     private final boolean labPbr;
+    private final boolean surfaceRelief;
 
 
 
@@ -33,7 +34,7 @@ public final class MaterialAsset {
             long emissiveTextureId, Rgb emissiveRadiance, float alphaCutoff, AlphaTestSource alphaTestSource,
             float roughness, float metallic, float transmission, float indexOfRefraction,
             boolean doubleSided, PathDecomposition pathDecomposition,
-            MotionVectorBlocking motionVectorBlocking, boolean mediumContinuation, boolean labPbr
+            MotionVectorBlocking motionVectorBlocking, boolean mediumContinuation, boolean labPbr, boolean surfaceRelief
     ) {
         requireId(id, "id");
         this.blendMode = java.util.Objects.requireNonNull(blendMode, "blendMode");
@@ -41,6 +42,8 @@ public final class MaterialAsset {
         this.motionVectorBlocking = java.util.Objects.requireNonNull(motionVectorBlocking, "motionVectorBlocking");
         this.mediumContinuation = mediumContinuation;
         this.labPbr = labPbr;
+        if(surfaceRelief&&(labPbr||normalTextureId<0))throw new IllegalArgumentException("Surface relief requires a dedicated normal slot");
+        this.surfaceRelief=surfaceRelief;
         requireOptionalId(baseColorTextureId, "baseColorTextureId");
         requireOptionalId(normalTextureId, "normalTextureId");
         requireOptionalId(metallicRoughnessTextureId, "metallicRoughnessTextureId");
@@ -269,6 +272,7 @@ public final class MaterialAsset {
 
     /** @return true for extended independent-lighting texture channels */
     public boolean labPbr() { return labPbr; }
+    public boolean surfaceRelief() { return surfaceRelief; }
 
     /**
      * Copies this material into an independent builder.
@@ -300,6 +304,7 @@ public final class MaterialAsset {
                 && motionVectorBlocking == material.motionVectorBlocking
                 && mediumContinuation == material.mediumContinuation
                 && labPbr == material.labPbr
+                && surfaceRelief == material.surfaceRelief
                 && blendMode == material.blendMode;
     }
 
@@ -310,7 +315,7 @@ public final class MaterialAsset {
                 baseColorTextureId, normalTextureId, metallicRoughnessTextureId,
                 emissiveTextureId, emissiveRadiance,
                 alphaCutoff, alphaTestSource, roughness, metallic, transmission, indexOfRefraction,
-                doubleSided, pathDecomposition, motionVectorBlocking, mediumContinuation, labPbr
+                doubleSided, pathDecomposition, motionVectorBlocking, mediumContinuation, labPbr, surfaceRelief
         );
     }
 
@@ -335,6 +340,7 @@ public final class MaterialAsset {
                 + ", motionVectorBlocking=" + motionVectorBlocking
                 + ", mediumContinuation=" + mediumContinuation
                 + ", labPbr=" + labPbr
+                + ", surfaceRelief=" + surfaceRelief
                 + ']';
     }
 
@@ -420,6 +426,7 @@ public final class MaterialAsset {
         private MotionVectorBlocking motionVectorBlocking = MotionVectorBlocking.OFF;
         private boolean mediumContinuation;
         private boolean labPbr;
+        private boolean surfaceRelief;
 
         private Builder(long id) {
             requireId(id, "id");
@@ -447,6 +454,7 @@ public final class MaterialAsset {
             motionVectorBlocking = source.motionVectorBlocking;
             mediumContinuation = source.mediumContinuation;
             labPbr = source.labPbr;
+            surfaceRelief = source.surfaceRelief;
         }
 
         /**
@@ -729,6 +737,8 @@ public final class MaterialAsset {
          * @return this builder
          */
         public Builder labPbr(boolean value) { labPbr=value; return this; }
+        /** The normal slot encodes signed slopes, finish class and local height/clearance. */
+        public Builder surfaceRelief(boolean value){surfaceRelief=value;return this;}
 
 
 
@@ -748,7 +758,7 @@ public final class MaterialAsset {
                     baseColorTextureId, normalTextureId, metallicRoughnessTextureId,
                     emissiveTextureId, emissiveRadiance,
                     alphaCutoff, alphaTestSource, roughness, metallic, transmission, indexOfRefraction,
-                    doubleSided, pathDecomposition, motionVectorBlocking, mediumContinuation, labPbr
+                    doubleSided, pathDecomposition, motionVectorBlocking, mediumContinuation, labPbr, surfaceRelief
             );
         }
     }

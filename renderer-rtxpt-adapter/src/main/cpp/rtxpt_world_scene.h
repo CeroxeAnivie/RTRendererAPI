@@ -35,7 +35,7 @@ struct RtrWorldSceneView {
             const uint32_t flags=uint32_t(encoded>>56);
             const auto id=encoded&0x00ffffffffffffffull;
             const bool primitive=(flags&16u)!=0;
-            if((flags&~31u)||!(flags&1u)||(!primitive&&!id)||(flags&12u)==12u)
+            if((flags&~63u)||!(flags&1u)||(!primitive&&!id)||(flags&12u)==12u||((flags&32u)&&(flags&24u)!=8u))
                 throw std::invalid_argument("World instance namespace or flags invalid");
             // Never cache a dense slot. Removing a node can swap the last live
             // row into its place even when its mesh itself was not updated.

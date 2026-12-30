@@ -2,6 +2,13 @@
 #define RTR_NATIVE_TRANSMITTED_LIGHT_HLSLI
 
 #include "RtrNativeOpticalQueries.hlsli"
+#ifdef RTR_AUDIT_FLUX
+static uint fluxTraceReason=0,fluxCrossings=0,fluxReflections=0;
+static uint4 fluxFirst=0;
+#define RTR_FLUX_EXIT(code) {fluxTraceReason=code;return false;}
+#else
+#define RTR_FLUX_EXIT(code) return false
+#endif
 
 // Trace the transmitted branch of an emitted flux sample. Unlike camera
 // radiance, flux already represents the sample's projected area, so a crossing
@@ -20,28 +27,37 @@ bool RtrTraceTransmittedLight(RayDesc ray,RtrDielectricStack stack,uint terminal
     uint3 previousBoundary=uint3(RtrNoPreviousBoundary,0,0);
     [loop]for(uint step=0;step<=MaxInterfaces;++step){
         RtrOpticalHit hit;
+#ifdef RTR_AUDIT_FLUX
+        if(!RtrFindOpticalHit(ray,terminalRoles|RtrMediumRole,hit,previousBoundary))RTR_FLUX_EXIT(1);
+        if(hit.blocked)RTR_FLUX_EXIT(2);
+#else
         if(!RtrFindOpticalHit(ray,terminalRoles|RtrMediumRole,hit,previousBoundary)||hit.blocked)return false;
+#endif
         float3 outward=0;
         RtrOpticalEvent event;
         if(hit.surface!=0){
-            if(t_SurfaceMaterials[hit.surface-1].mediumPriorityPlusOne==0)return false;
+            if(t_SurfaceMaterials[hit.surface-1].mediumPriorityPlusOne==0)RTR_FLUX_EXIT(3);
+#ifdef RTR_AUDIT_FLUX
+            if(!fluxCrossings)fluxFirst=uint4(hit.instance,hit.geometry,hit.primitive,hit.surface);
+            ++fluxCrossings;
+#endif
             outward=RtrOpticalOutward(hit.instance,hit.geometry,hit.primitive);
             hit.entering=dot(outward,ray.Direction)<0;
             RtrOpticalHit contact;
-            if(!RtrOpticalGather(ray,hit,terminalRoles,event,contact)||contact.blocked)return false;
+            if(!RtrOpticalGather(ray,hit,terminalRoles,event,contact)||contact.blocked)RTR_FLUX_EXIT(4);
             if(contact.distance>0)hit=contact;
         }
         power*=RtrDielectricSegmentTransmittance(stack,hit.distance);
-        if(!any(power>0))return false;
+        if(!any(power>0))RTR_FLUX_EXIT(5);
         const float3 hitPosition=ray.Origin+hit.distance*ray.Direction;
         if(hit.surface==0){
-            if(!transited)return false;
+            if(!transited)RTR_FLUX_EXIT(6);
             receiver=hit;position=hitPosition;incidentDirection=ray.Direction;powerFraction=power;
             return true;
         }
-        if(step==MaxInterfaces||RtrUnpairedContinuation(hit.surface,event))return false;
+        if(step==MaxInterfaces||RtrUnpairedContinuation(hit.surface,event))RTR_FLUX_EXIT(7);
         RtrDielectricStack crossed;
-        if(!RtrOpticalCross(stack,event,crossed))return false;
+        if(!RtrOpticalCross(stack,event,crossed))RTR_FLUX_EXIT(8);
         const RtrDielectricMedium before=RtrDielectricActiveMedium(stack),after=RtrDielectricActiveMedium(crossed);
         const float3 normal=hit.entering?outward:-outward;
         const RtrDielectricInterface scatter=RtrDielectricEvaluateInterface(ray.Direction,normal,before.ior,after.ior);
@@ -67,8 +83,11 @@ bool RtrTraceTransmittedLight(RayDesc ray,RtrDielectricStack stack,uint terminal
         ray.Origin=hitPosition;
         ray.TMin=RtrOpticalContinuationMin;
         ray.TMax-=hit.distance;
-        if(ray.TMax<=ray.TMin)return false;
+        if(ray.TMax<=ray.TMin)RTR_FLUX_EXIT(9);
         if(scatter.totalInternalReflection){
+#ifdef RTR_AUDIT_FLUX
+            ++fluxReflections;
+#endif
             ray.Direction=RtrNormalize(scatter.reflectedDirection);
         }else{
             power*=1-scatter.reflectance;
@@ -80,4 +99,5 @@ bool RtrTraceTransmittedLight(RayDesc ray,RtrDielectricStack stack,uint terminal
     return false;
 }
 
+#undef RTR_FLUX_EXIT
 #endif

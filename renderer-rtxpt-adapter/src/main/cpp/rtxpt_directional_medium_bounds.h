@@ -2,9 +2,11 @@
 
 #include <donut/core/math/math.h>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -37,6 +39,45 @@ inline donut::math::box3 TransformDirectionalMediumBounds(const donut::math::box
     return bounds;
 }
 
+// Bucket by centroid only for locality. Each occupied box contains ALL three
+// corners, even for a triangle spanning the entire mesh. Never discard an
+// interface on the basis of its normal, its material or on-screen visibility.
+// Invalid/missing geometry returns an empty refinement, i.e. the outer bound.
+template<class Inputs>
+inline std::vector<donut::math::box3> DirectionalTriangleBoxes(const Inputs& input,
+        const donut::math::box3& local,const float (&pose)[12],float epsilon){
+    namespace dm=donut::math;
+    const auto& idx=input.canonicalIndices;
+    const auto& pos=input.positions;
+    if(!idx.data||!idx.count||idx.count%3||pos.size()%3||!ValidDirectionalMediumBounds(local))return {};
+    std::array<dm::box3,64> bins;bins.fill(dm::box3::empty());
+    const auto extent=local.diagonal();
+    for(size_t i=0;i<idx.count;i+=3){
+        uint32_t t[3];std::memcpy(t,idx.data+i*4,sizeof(t));
+        auto tri=dm::box3::empty();
+        for(uint32_t v:t){
+            if(v>=pos.size()/3)return {};
+            size_t off=size_t(v)*3;dm::float3 p(pos[off],pos[off+1],pos[off+2]);
+            if(!dm::all(dm::isfinite(p))||dm::any(p<local.m_mins)||dm::any(p>local.m_maxs))return {};
+            tri|=p;
+        }
+        const auto mid=tri.center();unsigned k=0;
+        for(unsigned a=0;a<3;++a){
+            const auto x=extent[a]>0?(mid[a]-local.m_mins[a])/extent[a]:0.f;
+            if(!std::isfinite(x))return {};
+            k=k*4+unsigned(std::clamp(x*4.f,0.f,3.f));
+        }
+        bins[k]|=tri;
+    }
+    std::vector<dm::box3> result;
+    for(const auto& box:bins)if(!box.isempty()){
+        auto world=TransformDirectionalMediumBounds(box,pose,epsilon);
+        if(!ValidDirectionalMediumBounds(world))return {};
+        result.push_back(world);
+    }
+    return result;
+}
+
 // Rows are owned by authored identity. Their compact iteration order is
 // independent of native scene slot migration and has no holes on retirement.
 class DirectionalMediumBounds {
@@ -44,6 +85,7 @@ public:
     struct Row {
         donut::math::box3 bounds;
         const std::string* name; // points into the index, stable on rehash
+        std::vector<donut::math::box3> parts;
     };
 
     DirectionalMediumBounds()=default;
@@ -71,16 +113,17 @@ public:
         rows.pop_back();slots.erase(found);++revision;
     }
 
-    void Set(const std::string& name,const donut::math::box3& bounds){
+    void Set(const std::string& name,const donut::math::box3& bounds,std::vector<donut::math::box3> parts={}){
         if(!ValidDirectionalMediumBounds(bounds)){Erase(name);return;}
         auto [slot,inserted]=slots.try_emplace(name,rows.size());
         if(inserted){
-            try{rows.push_back({bounds,&slot->first});}
+            try{rows.push_back({bounds,&slot->first,std::move(parts)});}
             catch(...){slots.erase(slot);throw;}
         }else{
-            auto& previous=rows[slot->second].bounds;
-            if(SamePoint(previous.m_mins,bounds.m_mins)&&SamePoint(previous.m_maxs,bounds.m_maxs))return;
-            previous=bounds;
+            auto& previous=rows[slot->second];
+            const auto equal=[](const auto& a,const auto& b){return SamePoint(a.m_mins,b.m_mins)&&SamePoint(a.m_maxs,b.m_maxs);};
+            if(equal(previous.bounds,bounds)&&std::ranges::equal(previous.parts,parts,equal))return;
+            previous.bounds=bounds;previous.parts=std::move(parts);
         }
         ++revision;
     }

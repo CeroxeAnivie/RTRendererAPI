@@ -7,8 +7,7 @@ struct RtrWorldLayer {
     float coverage;
     uint next;
 };
-struct RtrWorldParameters {float4 fogColor;uint4 view;column_major float4x4 viewProjection;float4 origin;};
-ConstantBuffer<RtrWorldParameters> world : register(b0,space5);
+#include "RtrWorldParameters.hlsli"
 #ifdef RTR_WORLD_TRIAL
 uint WorldTrial(){return uint(world.origin.w);}
 #endif
@@ -25,13 +24,75 @@ static const uint RtrWorldCurrent=8u,RtrWorldSupport=16u,RtrWorldOpaque=32u;
 // Flags[31:16] are a row-major 4x4 connected footprint, [11:8] its
 // representative. Never read bank 1 unless bank 0 advertises it this frame.
 static const uint RtrWorldSubset=64u,RtrWorldExtra=128u,RtrWorldJoinedEdge=4096u;
+// A solid point on cutout geometry may represent nearby certified points,
+// never a continuous footprint, interpolation neighbour or diagonal bridge.
+static const uint RtrWorldBaseOnly=8192u;
+// Primary header only. Presence belongs to the raster centre, not to the
+// joined sheet, the second bank, or a neighbouring interpolation source.
+static const uint RtrWorldFluxPresent=16384u;
+#ifdef RTR_PAGE_PIPELINE
+// One optional third bank slot per 2x2 block of *cells*. Ownership is
+// advertised by exactly one primary header, never inferred from the address.
+static const uint RtrWorldSpare=32768u;
+uint RtrSpareIndex(uint2 cell){return 2*g.grid.x*g.grid.y+(cell.y/2)*((g.grid.x+1)/2)+cell.x/2;}
+#endif
+bool RtrWorldHasFlux(){return (world.bounceReady.w&4u)!=0;}
 struct RtrWorldEvidence {
+#ifdef RTR_PAGE_PIPELINE
+    uint3 responsePair;
+#endif
+#ifdef RTR_BATCH_NATIVE
+    uint basis;       // optional compact host-light basis, never a colour
+#endif
     uint4 ownerFlags;
-    float4 direct;    // gain.rgb, signed directional edge class plus confidence
+    float4 direct;    // gain.rgb, edge class/confidence (BaseOnly: texel anchor)
     float4 indirect;  // unit-albedo RGB, validity independent of its value
     float4 specular;  // directional and reflected radiance, not premultiplied
     float4 support;   // normal.xyz, support radius in world units
 };
+#ifdef RTR_DISPLAY_TILE
+// Re-evaluate the host lookup with this fragment's own coordinates. Only
+// diffuse compact packets with independently valid support can supply it.
+bool RtrRebaseDiffuse(RtrReceiver r,inout RtrWorldEvidence e){
+#ifdef RTR_PAGE_PIPELINE
+    if((e.responsePair.x&0x80000000u)==0||any(e.specular.rgb!=0)||r.transmission!=0||
+       r.scattering!=0||r.diffuseWeight<=0||(e.ownerFlags.w&RtrWorldDirect)==0)return false;
+    float3 local=f16tof32(e.responsePair&0x7fffu);
+    if((e.responsePair.x&32768u)==0)local=max(r.baseline.x,local);
+    float3 loss=f16tof32((e.responsePair>>16)&0x7fffu);
+    float3 sky=r.baseline.y*(1-saturate((1-r.baseline.x)*loss));
+#else
+    if((world.bounceReady.w&32u)==0||(e.basis&0x80000000u)==0||
+       (e.ownerFlags.w&RtrWorldDirect)==0||r.scattering!=0||r.diffuseWeight<=0||
+       !RtrCompactWorld()||any(e.specular.rgb!=0)||r.transmission!=0)return false;
+    float3 local=float3(e.basis&127u,(e.basis>>7)&127u,(e.basis>>14)&127u)/127.;
+    if((e.basis&0x40000000u)==0)local=max(r.baseline.x,local);
+    float loss=float((e.basis>>21)&511u)/255.5;
+    float3 sky=r.baseline.y*(1-saturate((1-r.baseline.x)*loss));
+#endif
+    float3 base=g.style.moonAndMode.w==4?RtrVertexBaselineResponse(r):RtrHostResponseSampleRgb(r.baseline);
+    float3 gain;
+    [unroll]for(uint i=0;i<3;i++){
+        float value=RtrHostResponseSample(i,float2(local[i],sky[i]));
+        gain[i]=base[i]>0?value/base[i]:1;
+    }
+    if(!all(isfinite(gain)))return false;
+    e.direct.rgb=clamp(lerp(1,gain,saturate(r.visibility)*(1-saturate(r.fog))),g.style.limits.x,g.style.limits.y);
+    return true;
+}
+#endif
+// Compact mode has no transmitted diffuse plane. Reuse its lanes for the
+// encoded gain while keeping all ownership, anchor and support bits lossless.
+uint RtrPacketStart(uint index){return index*(RtrCompactWorld()?4u:5u);}
+uint RtrPackResponse(float3 gain){
+    float3 code=lerp(gain*128,128+log2(max(1.,gain))*(127./log2(255.)),step(1.,gain));
+    uint3 rgb=uint3(round(clamp(code,0,255)));
+    return rgb.x|(rgb.y<<8)|(rgb.z<<16);
+}
+float3 RtrUnpackResponse(uint word){
+    float3 code=float3(word&255,(word>>8)&255,(word>>16)&255);
+    return lerp(code/128.,exp2((code-128)*(log2(255.)/127.)),step(128.,code));
+}
 
 uint2 RtrWorldCell(uint2 pixel){return ((2u*pixel+1u)*g.grid.xy)/(2u*world.view.xy);}
 uint2 RtrWorldCenter(uint2 cell){return ((2u*cell+1u)*world.view.xy)/(2u*g.grid.xy);}
@@ -127,17 +188,19 @@ float3 RtrWorldFinite(float3 color,float fallback){
     return float3(isfinite(color.x)?clamp(color.x,0,65504):fallback,
         isfinite(color.y)?clamp(color.y,0,65504):fallback,isfinite(color.z)?clamp(color.z,0,65504):fallback);
 }
-RtrWorldEvidence RtrWorldEvaluate(RtrReceiver r,uint2 pixel,bool fullPixel){
+RtrWorldEvidence RtrWorldEvaluate(RtrReceiver r,uint2 pixel,bool fullPixel,uint retain=0,float3 retainedSignal=float3(0,0,0)){
     // Receiver and caster footprints serve different purposes. Keep a small
     // display footprint for a strict recovery; the regular worker integrates
     // correlated caster coverage over the actual coarse-grid footprint.
     RTR_TIME_BEGIN(worldEval,rtrTimingLane)
+    RtrBatchWave(10);
     RTR_TIME_BEGIN(worldCov,rtrTimingLane)
     RtrSetSourcePixel(RtrWorldCell(pixel));
     RtrPrepareCoverageAt(r,RtrWorldLightingPosition(pixel),fullPixel?float2(g.grid.xy)/world.view.xy:float2(1,1));
     RTR_TIME_END(worldCov,WorldCoverage)
 #ifdef RTR_WORLD_AUDIT
-    AuditSum(9,1);AuditSum(10,uint(fullPixel));
+    ++auditIntegrations;AuditSum(9,1);AuditSum(10,uint(fullPixel));
+    AuditDetail(1,uint4(pixel,fullPixel,auditIntegrations));
     AuditF(20,float4(rtrReceiverDx,rtrCoverageFiltering));AuditF(21,float4(rtrReceiverDy,fullPixel));
     if(!rtrCoverageFiltering)AuditSum(11,1);
     if(length(rtrReceiverDx)+length(rtrReceiverDy)==0)AuditSum(12,1);
@@ -145,10 +208,23 @@ RtrWorldEvidence RtrWorldEvaluate(RtrReceiver r,uint2 pixel,bool fullPixel){
 #endif
 #ifdef RTR_WORLD_RECEIVER
     rtrWorldSunConfidence=0;
-    rtrWorldRefineDirectional=!fullPixel&&dot(r.geometricNormal,r.geometricNormal)>0&&
+    rtrWorldPartialShadow=false;
+    rtrWorldRefineDirectional=(uint(world.minerals.w)&4u)!=0&&!fullPixel&&dot(r.geometricNormal,r.geometricNormal)>0&&
         max(length(rtrReceiverDx),length(rtrReceiverDy))>g.gi.z;
+#ifdef RTR_GRID_BATCH
+    // H drops only the extra offset tap on coarse, fully supported cells.
+    // The centre footprint, its correlated alpha rays and all point samples
+    // keep the original visibility evaluation.
+    if((world.bounceReady.w&512u)!=0)rtrWorldRefineDirectional=false;
+#endif
 #endif
     float3 direct,indirect;
+#ifdef RTR_BATCH_NATIVE
+    rtrWallAxis=3;rtrWorldDiffuseBasis=0;
+#if defined(RTR_PAGE_PIPELINE) && defined(RTR_GRID_BATCH)
+    rtrResponsePair=0;
+#endif
+#endif
     RTR_TIME_BEGIN(worldIntegrator,rtrTimingLane)
 #ifdef RTR_WORLD_TRIAL
     // Only a single opaque receiver owns a replay list; layered, submerged
@@ -159,7 +235,13 @@ RtrWorldEvidence RtrWorldEvaluate(RtrReceiver r,uint2 pixel,bool fullPixel){
         listBase=64+64*(pixel.y*world.view.x+pixel.x);trialList=listBase;trialCount=0;
     }
 #endif
-    RtrEvaluateReceiver(r,direct,indirect);
+#ifdef RTR_WORLD_AUDIT
+    auditReceiverQuery=true;
+#endif
+    RtrEvaluateReceiver(r,direct,indirect,retain,retainedSignal);
+#ifdef RTR_WORLD_AUDIT
+    auditReceiverQuery=false;
+#endif
 #ifdef RTR_WORLD_TRIAL
     if(listBase&&WorldTrial()==13){
         u_Work.Store(listBase,trialCount);
@@ -173,6 +255,12 @@ RtrWorldEvidence RtrWorldEvaluate(RtrReceiver r,uint2 pixel,bool fullPixel){
 #endif
     RTR_TIME_END(worldIntegrator,WorldIntegrate)
     RtrWorldEvidence e=(RtrWorldEvidence)0;
+#ifdef RTR_GRID_BATCH
+    e.basis=rtrWorldDiffuseBasis;
+#ifdef RTR_PAGE_PIPELINE
+    e.responsePair=rtrResponsePair;
+#endif
+#endif
     e.ownerFlags=uint4(r.instance,r.geometry,r.primitive,RtrWorldCurrent|
         (((g.grid.z&1u)!=0&&all(isfinite(direct)))?RtrWorldDirect:0u)|
         (((g.grid.z&2u)!=0&&all(isfinite(indirect)))?RtrWorldIndirect:0u)|
@@ -192,6 +280,16 @@ RtrWorldEvidence RtrWorldEvaluate(RtrReceiver r,uint2 pixel,bool fullPixel){
     return e;
 }
 
+// The normal slot also transports display-only finish/coat detail. RtrLoad
+// bypasses RtrMappedNormal for policy 16; policy 8 still owns real relief.
+// Use the resolved per-primitive policy, never the mesh's default policy.
+bool RtrWorldLightingNormal(uint flags,uint policy){
+    return (flags&MaterialFlags_UseNormalTexture)!=0&&(policy&24u)!=16u;
+}
+bool RtrWorldLightingMaps(uint flags,uint policy){
+    return RtrWorldLightingNormal(flags,policy)||(flags&(MaterialFlags_UseMetalRoughOrSpecularTexture|
+        MaterialFlags_UseTransmissionTexture|MaterialFlags_UseOpacityTexture))!=0;
+}
 // Eligibility is independent of the packet's current validity. Do not extend
 // support over alpha-tested geometry, mapped normals, or optical interfaces.
 bool RtrWorldCanShare(RtrReceiver r){
@@ -200,8 +298,44 @@ bool RtrWorldCanShare(RtrReceiver r){
     uint geometry=t_Instances[r.instance].firstGeometryIndex+r.geometry;
     RtrGeometryAttributes mapping=t_GeometryBaselines[geometry];
     MaterialConstants material=RtrMaterial(t_Geometry[geometry],r.primitive,mapping);
-    return (material.flags&(MaterialFlags_UseNormalTexture|MaterialFlags_UseMetalRoughOrSpecularTexture|
-        MaterialFlags_UseTransmissionTexture|MaterialFlags_UseOpacityTexture))==0;
+    return !RtrWorldLightingMaps(material.flags,mapping.normalPolicy);
+}
+
+// The raster winner already proves solid coverage at this sample. Require
+// the original alpha, corners, stationary instance and simple material too.
+// Mip zero is the exact level used by RtrWorldCoverage and RtrLoad.
+bool RtrWorldMaskAnchor(RtrReceiver r,out uint2 anchor,out int textureIndex,out bool linearFilter){
+    anchor=0;textureIndex=-1;linearFilter=false;
+    if((r.coverageTraits&RtrSolidMaskHit)==0||r.opacity!=1||r.visibility!=1||r.transmission!=0||
+        r.reliefTexture>=0||r.porosity>=0||!(dot(r.normal,r.geometricNormal)>.99999)||g.fogControl.z>0)return false;
+    RtrInstance inst=t_InstanceAttributes[r.instance];
+    if(inst.rolesVisibility.w!=0||inst.surfaceVisibility.x!=1)return false;
+    uint gi=t_Instances[r.instance].firstGeometryIndex+r.geometry;
+    RtrGeometryAttributes attrs=t_GeometryBaselines[gi];
+    if(r.primitive>=attrs.triangles||attrs.maskedOpacity!=1)return false;
+    MaterialConstants m=RtrMaterial(t_Geometry[gi],r.primitive,attrs);
+    if(m.domain!=MaterialDomain_AlphaTested||m.transmissionFactor!=0||
+        RtrWorldLightingMaps(m.flags,attrs.normalPolicy)||
+        (m.flags&MaterialFlags_UseBaseOrDiffuseTexture)==0||m.baseOrDiffuseTextureIndex<0)return false;
+    textureIndex=m.baseOrDiffuseTextureIndex;linearFilter=(attrs.basePolicy&4)==0;
+    uint w,h,levels;t_Textures[NonUniformResourceIndex(textureIndex)].GetDimensions(0,w,h,levels);
+    float2 texel=r.uv*float2(w,h)-(linearFilter?.5:0);
+    if(!all(isfinite(texel))||any(texel<0)||any(texel>=float2(w,h)-(linearFilter?1:0))||max(w,h)>16384)return false;
+    anchor=uint2(texel);return true;
+}
+
+bool RtrWorldMaskBridge(RtrReceiver r,uint packed){
+    uint2 texel;int textureIndex;bool linearFilter;
+    if(!RtrWorldMaskAnchor(r,texel,textureIndex,linearFilter))return false;
+    uint2 center=uint2(packed&16383u,(packed>>14)&16383u);
+    uint2 lo=min(texel,center),hi=max(texel,center)+uint(linearFilter);
+    // A long or wrapped interval is deliberately unresolved. Inspect the
+    // entire UV rectangle (including both linear-filter footprints), not
+    // interpolated alpha or only the two endpoints.
+    if(any(hi-lo>2u))return false;
+    [loop]for(uint y=lo.y;y<=hi.y;++y)[loop]for(uint x=lo.x;x<=hi.x;++x)
+        if(t_Textures[NonUniformResourceIndex(textureIndex)].Load(int3(x,y,0)).a!=1)return false;
+    return true;
 }
 
 #endif

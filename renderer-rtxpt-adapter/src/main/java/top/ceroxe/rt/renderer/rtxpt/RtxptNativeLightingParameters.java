@@ -9,7 +9,7 @@ final class RtxptNativeLightingParameters {
         boolean skyActive=sky!=null&&sky.strength()>0;
         boolean separateAlbedo=plan.diffuseOutput()==NativeLightingPlan.DiffuseOutput.MATERIAL_INDEPENDENT;
         var fog=frame.fog();
-        boolean exterior=fog.exteriorExtinction()>0 && plan.signals().contains(NativeLightingPlan.Signal.DIELECTRIC_RADIANCE);
+        boolean exterior=fog.exteriorExtinction()>0;
         float[] values=new float[exterior?103:separateAlbedo?99:98];var camera=frame.camera();
         if(exterior){
             values[99]=fog.exteriorRed();values[100]=fog.exteriorGreen();values[101]=fog.exteriorBlue();

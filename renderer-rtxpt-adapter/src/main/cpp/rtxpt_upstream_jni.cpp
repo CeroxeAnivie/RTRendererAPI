@@ -57,6 +57,8 @@ struct Renderer {
     std::unique_ptr<rtr::upstream::Session> session;
     RtrSignalFrames signals;
     RtrWorldFrames world;
+    std::shared_ptr<const RtrWorldFrame::Irradiance> field;
+    RtrWorldFrame::BounceWindow nearby{};
     uint64_t sequence = 0, revision = 0;
 };
 // Transfer tickets contain one independently owned allocation per mesh. No JVM
@@ -858,9 +860,10 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_frame(JNIEnv* env,jclass,jlong han
     } catch (const std::exception& error) { Throw(env, error); return 0; }
 }
 extern "C" JNIEXPORT jlongArray JNICALL
-Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_worldFrame(JNIEnv* env,jclass,jlong handle,
+Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_worldFrameWithField(JNIEnv* env,jclass,jlong handle,
         jlong sequence,jlong revision,jlong resources,jint width,jint height,jint lightingWidth,jint lightingHeight,
-        jfloatArray matrix,jfloatArray origin,jfloatArray fog,jlongArray instances){
+        jfloatArray matrix,jfloatArray origin,jfloatArray fog,jlongArray instances,
+        jlong version,jint x,jint y,jint z,jintArray cells,jintArray surface,jlongArray versions,jobjectArray bricks){
     std::shared_ptr<Renderer> renderer;
     try{
         renderer=Get(handle);
@@ -877,10 +880,50 @@ Java_top_ceroxe_rt_renderer_rtxpt_RtxptNative_worldFrame(JNIEnv* env,jclass,jlon
         std::copy(projection.begin(),projection.end(),frame.viewProjection.begin());
         std::copy(camera.begin(),camera.end(),frame.origin.begin());
         std::copy(fogColor.begin(),fogColor.end(),frame.fogColor.begin());
+        if(versions||bricks){
+            const auto slots=jsize(frame.nearby.size());
+            if(!versions||!bricks||env->GetArrayLength(versions)!=slots||env->GetArrayLength(bricks)!=slots)
+                throw std::invalid_argument("Invalid bounce volume window");
+            const auto ids=Longs(env,versions);
+            for(jsize i=0;i<slots;i++){
+                if(!ids[i])continue;
+                auto& cache=renderer->nearby[i];
+                if(!cache||cache->version!=uint64_t(ids[i])){
+                    auto words=static_cast<jintArray>(env->GetObjectArrayElement(bricks,i));
+                    if(env->ExceptionCheck())return nullptr;
+                    auto tile=std::make_shared<RtrWorldFrame::BounceBrick>();
+                    if(!words||env->GetArrayLength(words)!=jsize(tile->words.size()))throw std::invalid_argument("Invalid bounce volume section");
+                    env->GetIntArrayRegion(words,0,jsize(tile->words.size()),reinterpret_cast<jint*>(tile->words.data()));
+                    env->DeleteLocalRef(words);
+                    if(env->ExceptionCheck())return nullptr;
+                    tile->version=uint64_t(ids[i]);cache=std::move(tile);
+                }
+                frame.nearby[i]=cache;
+            }
+        }
+        if(surface){
+            const jsize size=env->GetArrayLength(surface);
+            if(size!=20&&size!=jsize(frame.surface.size()))throw std::invalid_argument("Invalid surface frame");
+            env->GetIntArrayRegion(surface,0,size,reinterpret_cast<jint*>(frame.surface.data()));
+            if(env->ExceptionCheck())return nullptr;
+        }
+        if(version){
+            using Field=RtrWorldFrame::Irradiance;
+            if(version<0||!cells||env->GetArrayLength(cells)!=Field::Side*Field::Side*Field::Side)
+                throw std::invalid_argument("Invalid world irradiance");
+            if(!renderer->field||renderer->field->version!=uint64_t(version)){
+                auto grid=std::make_shared<Field>();grid->version=uint64_t(version);
+                grid->origin={float(x),float(y),float(z),1.f};
+                env->GetIntArrayRegion(cells,0,jsize(grid->cells.size()),reinterpret_cast<jint*>(grid->cells.data()));
+                if(env->ExceptionCheck())return nullptr;
+                renderer->field=std::move(grid);
+            }
+            frame.field=renderer->field;
+        }
         for(auto entry:Longs(env,instances)){
             const auto value=uint64_t(entry);
             const auto flags=value>>56;
-            if(((value&0x00ffffffffffffffull)==0&&(flags&16)==0)||(flags&1)==0||flags>31||(flags&12)==12)
+            if(((value&0x00ffffffffffffffull)==0&&(flags&16)==0)||(flags&1)==0||flags>63||(flags&12)==12||((flags&32)&&(flags&24)!=8))
                 throw std::invalid_argument("Invalid unified world draw identity or material class");
             frame.drawIds.push_back(value);
         }

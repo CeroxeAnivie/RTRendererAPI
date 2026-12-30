@@ -28,6 +28,7 @@ class RtrDirectionalFlux {
         std::array<uint32_t,128> bits{};
     };
     static_assert(sizeof(Projection)==560);
+    using FineMask=std::array<uint32_t,256*256/32>;
     struct alignas(16) Parameters {
         dm::float4x4 worldToClip;
         dm::float4 scale,inverseScale;
@@ -35,8 +36,10 @@ class RtrDirectionalFlux {
         std::array<uint32_t,4> finite{}; // finite emitter count, finite grid width, directional job count, resolve flags and first source's job count
         std::array<uint32_t,4> grid{}; // finest bin extent, resolve phase, column packing
         std::array<Projection,5> coverage{};
+        std::array<FineMask,2> fine{};
     };
-    static_assert(sizeof(Job)==112&&sizeof(Parameters)==128+MaxJobs*sizeof(Job)+5*sizeof(Projection));
+    static_assert(sizeof(Job)==112&&sizeof(Parameters)==128+MaxJobs*sizeof(Job)+5*sizeof(Projection)+2*sizeof(FineMask));
+    static_assert(sizeof(Parameters)<=65536);
     static constexpr uint32_t BinSlot=16,ExactBinSlot=17,GuideSlot=18,EmitterSlot=16,ConstantSlot=1,IndirectSlot=1;
     // The light-space lattice controls launched paths. The receiver grid has
     // a separate screen-space budget so changing path density preserves edges.
@@ -55,6 +58,7 @@ class RtrDirectionalFlux {
         std::array<rtr::optical::DirectionalEmissionBounds,rtr::optical::MaxDirectionalTiles> tiles{};
         rtr::optical::DirectionalEmissionGrid lattice;
         Projection coverage{};
+        FineMask fine{};
         std::array<float,3> direction{};
         uint64_t mediumRevision=0;
         uint32_t epsilonBits=0,pathBudget=0;
@@ -64,8 +68,9 @@ class RtrDirectionalFlux {
     std::array<Projection,3> normalCoverage{};
     uint64_t normalRevision=~uint64_t(0);
 
-    static Projection Project(const rtr::optical::DirectionalMediumBounds& media,dm::float3 u,dm::float3 v){
+    static Projection Project(const rtr::optical::DirectionalMediumBounds& media,dm::float3 u,dm::float3 v,FineMask* fine=nullptr){
         Projection out{};
+        if(fine)fine->fill(0);
         auto bounds=dm::box3::empty();
         for(const auto& row:media.Rows())bounds|=row.bounds;
         if(!rtr::optical::ValidDirectionalMediumBounds(bounds))return out;
@@ -80,16 +85,24 @@ class RtrDirectionalFlux {
         if(!(sx>0&&sy>0&&std::isfinite(sx+sy+pad)))return out;
         out.u=dm::float4(u,x.x-2*pad);out.v=dm::float4(v,y.x-2*pad);
         out.scale=dm::float4(sx,sy,1.f,pad);
-        const auto cell=[](float p){return unsigned(std::clamp(p,0.f,63.f));};
+        const auto raster=[&](const dm::box3& box){
+            const auto a=axisBounds(box,u),b=axisBounds(box,v);
+            if(!dm::all(dm::isfinite(a))||!dm::all(dm::isfinite(b)))return false;
+            const auto mark=[&](auto& bits,unsigned side){
+                const auto cell=[&](float p){return unsigned(std::clamp(p*float(side/64),0.f,float(side-1)));};
+                const unsigned x0=cell((a.x-out.u.w-pad)*sx),x1=cell((a.y-out.u.w+pad)*sx);
+                const unsigned y0=cell((b.x-out.v.w-pad)*sy),y1=cell((b.y-out.v.w+pad)*sy);
+                for(unsigned j=y0;j<=y1;++j)for(unsigned word=x0/32;word<=x1/32;++word){
+                    const unsigned first=word==x0/32?x0%32:0,last=word==x1/32?x1%32:31;
+                    bits[j*(side/32)+word]|=(~0u<<first)&(~0u>>(31-last));
+                }
+            };
+            mark(out.bits,64);if(fine)mark(*fine,256);
+            return true;
+        };
         for(const auto& row:media.Rows()){
-            const auto a=axisBounds(row.bounds,u),b=axisBounds(row.bounds,v);
-            if(!dm::all(dm::isfinite(a))||!dm::all(dm::isfinite(b)))return Projection{};
-            const unsigned x0=cell((a.x-out.u.w-pad)*sx),x1=cell((a.y-out.u.w+pad)*sx);
-            const unsigned y0=cell((b.x-out.v.w-pad)*sy),y1=cell((b.y-out.v.w+pad)*sy);
-            for(unsigned j=y0;j<=y1;++j)for(unsigned word=x0/32;word<=x1/32;++word){
-                const unsigned first=word==x0/32?x0%32:0,last=word==x1/32?x1%32:31;
-                out.bits[j*2+word]|=(~0u<<first)&(~0u>>(31-last));
-            }
+            if(row.parts.empty()){if(!raster(row.bounds))return Projection{};}
+            else for(const auto& box:row.parts)if(!raster(box))return Projection{};
         }
         return out;
     }
@@ -123,7 +136,7 @@ class RtrDirectionalFlux {
         const auto epsilonBits=std::bit_cast<uint32_t>(epsilon);
         if(!aperture.ready||aperture.pathBudget!=pathBudget||aperture.mediumRevision!=media.Revision()||aperture.epsilonBits!=epsilonBits
             ||std::memcmp(directional,aperture.direction.data(),3*sizeof(float))!=0){
-            aperture.coverage=Project(media,axisX,axisY);
+            aperture.coverage=Project(media,axisX,axisY,&aperture.fine);
             projectedVolumes.clear();
             {
                 RtrDiagnostics::Scope projectionScope(RtrDiagnostics::LightingDirectionalProjection,media.Rows().size(),0,2);
@@ -285,6 +298,7 @@ public:
                 }
                 params.coverage={apertures[0].coverage,apertures[1].coverage,
                     normalCoverage[0],normalCoverage[1],normalCoverage[2]};
+                params.fine={apertures[0].fine,apertures[1].fine};
             }
         }
         if(materialIndependent)params.finite[3]|=1u;

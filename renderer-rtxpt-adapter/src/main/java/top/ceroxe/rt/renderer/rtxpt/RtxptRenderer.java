@@ -247,6 +247,9 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
             // Select the external direct pass before importing materials with explicit sampler policies.
             if(nativeLightingPlan!=null){
                 var parameters=RtxptNativeLightingParameters.pack(nativeLightingPlan,frame);
+                // Unified lighting evaluates penumbra from current receiver evidence,
+                // without allocating a standalone contour pass or exporting its texture.
+                if(world!=null)parameters[85]=(float)Math.tan(nativeLightingPlan.sunAngularRadius());
                 var containment=frame.cameraMediumInstanceIds();
                 if(containment.isEmpty()||!nativeLightingPlan.signals().contains(NativeLightingPlan.Signal.DIELECTRIC_RADIANCE))
                     RtxptNative.nativeLighting(handle,parameters);
@@ -344,8 +347,21 @@ final class RtxptRenderer implements Renderer, RtxptAccess,
             }
             begin=recorder.clock();failed=true;
             try{
-                if(world!=null)worldPacket[0]=RtxptNative.worldFrame(handle,frame.sequence(),revision,world.resourceGeneration(),
-                        world.width(),world.height(),nativeWidth,nativeHeight,world.viewProjection(),world.origin(),world.fogColor(),world.draws());
+                if(world!=null){
+                    var field=world.field();
+                    var near=world.nearby();
+                    long[] versions=null;int[][] bricks=null;
+                    if(near!=null){
+                        versions=new long[near.length];bricks=new int[near.length][];
+                        for(int i=0;i<near.length;i++)if(near[i]!=null){
+                            versions[i]=near[i].version;bricks[i]=near[i].nativeWords();
+                        }
+                    }
+                    worldPacket[0]=RtxptNative.worldFrameWithField(handle,frame.sequence(),revision,world.resourceGeneration(),
+                            world.width(),world.height(),nativeWidth,nativeHeight,world.viewProjection(),world.origin(),world.fogColor(),world.draws(),
+                            field==null?0:field.version,field==null?0:field.x,field==null?0:field.y,field==null?0:field.z,
+                            field==null?null:field.nativeCells(),world.surfaceFrame(),versions,bricks);
+                }
                 else if(RtxptNative.frame(handle)==0){windowClosed=true;throw new IllegalStateException("RTXPT window closed before frame completion");}
                 failed=false;
             }
